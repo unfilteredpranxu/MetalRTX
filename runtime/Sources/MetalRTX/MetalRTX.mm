@@ -63,7 +63,7 @@
 @property (nonatomic, strong) id<MTLRenderPipelineState> kawaseDownPSO;
 @property (nonatomic, strong) id<MTLRenderPipelineState> kawaseUpPSO;
 @property (nonatomic, strong) id<MTLRenderPipelineState> compositePSO;
-@property (nonatomic, strong) id<MTLRenderPipelineState> copyPSO;
+@property (nonatomic, strong) id<MTLRenderPipelineState> quadCopyPSO;
 @property (nonatomic, assign) MTLPixelFormat psoColorFormat;
 @property (nonatomic, assign) BOOL pipelinesReady;
 @property (nonatomic, assign) BOOL compileFailed;
@@ -769,13 +769,13 @@ BOOL ensurePostProcessPipelines(id<MTLDevice> device, MTLPixelFormat outputColor
         if (res.kawaseDownPSO && !res.kawaseUpPSO) {
             res.kawaseUpPSO = buildFullscreenPSO(res, vs, @"mrtx_kawase_up_fs", MTLPixelFormatRGBA16Float, @"MRTX_KawaseUp", &addedToArchive, &psoErr);
         }
-        if (res.kawaseUpPSO && (!res.compositePSO || !res.copyPSO || res.psoColorFormat != outputColorFormat)) {
+        if (res.kawaseUpPSO && (!res.compositePSO || !res.quadCopyPSO || res.psoColorFormat != outputColorFormat)) {
             res.compositePSO = buildFullscreenPSO(res, vs, @"mrtx_composite_fs", outputColorFormat, @"MRTX_Composite", &addedToArchive, &psoErr);
-            res.copyPSO = buildFullscreenPSO(res, vs, @"mrtx_copy_fs", outputColorFormat, @"MRTX_Copy", &addedToArchive, &psoErr);
+            res.quadCopyPSO = buildFullscreenPSO(res, vs, @"mrtx_copy_fs", outputColorFormat, @"MRTX_Copy", &addedToArchive, &psoErr);
             res.psoColorFormat = outputColorFormat;
         }
 
-        if (!res.bloomExtractPSO || !res.kawaseDownPSO || !res.kawaseUpPSO || !res.compositePSO || !res.copyPSO) {
+        if (!res.bloomExtractPSO || !res.kawaseDownPSO || !res.kawaseUpPSO || !res.compositePSO || !res.quadCopyPSO) {
             res.compileFailed = YES;
             writeErrorLogAsync([NSString stringWithFormat:@"Pipeline creation failed: %@", psoErr.localizedDescription ?: @"unknown"]);
             return NO;
@@ -1027,7 +1027,7 @@ void executePostProcessOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
     if (useMetalFX) {
         if (@available(iOS 16.0, *)) {
             id<MTLFXSpatialScaler> scaler = res.spatialScaler;
-            if (scaler && res.copyPSO) {
+            if (scaler && res.quadCopyPSO) {
                 if (!res.upscaleOut || res.upscaleOut.width != realDrawableColor.width ||
                     res.upscaleOut.height != realDrawableColor.height ||
                     res.upscaleOut.pixelFormat != realDrawableColor.pixelFormat) {
@@ -1051,7 +1051,7 @@ void executePostProcessOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
 
                     // Upright fullscreen triangle copy pass -> realDrawableColor.
                     metalrtx::PostProcessUniforms copyU{};
-                    encodeFullscreenPass(cmdBuf, realDrawableColor, res.copyPSO,
+                    encodeFullscreenPass(cmdBuf, realDrawableColor, res.quadCopyPSO,
                                          res.upscaleOut, nil, nil,
                                          res.linearSampler, nil, copyU, @"MRTX_UpscaleCopy");
                 }
