@@ -1,5 +1,5 @@
 // MRTXPackManager.mm — Universal Native Metal `.mclpack` Loader, 8-Target MRT Ping-Pong Pool,
-// Native 2D/3D LUT Loader, Async Compiler & Bundled MetalRTX_Cinema v2.1.0 (v0.5.2).
+// Native 2D/3D LUT Loader, Async Compiler & Bundled MetalRTX_Cinema v2.1.0 (v0.5.3).
 //
 // Strictly ARC-safe, zero non-trivial C++ global constructors, zero UI-thread stalls,
 // sandbox-relative paths via NSSearchPathForDirectoriesInDomains only.
@@ -767,6 +767,61 @@ fragment float4 cinema_composite_fs(
 // ---------------------------------------------------------------------------
 
 static os_unfair_lock g_debugLogLock = OS_UNFAIR_LOCK_INIT;
+static os_unfair_lock g_sessionLogLock = OS_UNFAIR_LOCK_INIT;
+static uint64_t g_compiledPackSeq = 0;
+
+static NSString *sessionLogPath(void) {
+    NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    if (!docs.firstObject) return nil;
+    return [docs.firstObject stringByAppendingPathComponent:@"metalrtx_session_log.txt"];
+}
+
+extern "C" void MRTXSessionLogReset(NSString *banner) {
+    os_unfair_lock_lock(&g_sessionLogLock);
+    NSString *path = sessionLogPath();
+    if (path) {
+        NSString *payload = [NSString stringWithFormat:@"%@\n", banner ?: @"=== MetalRTX v0.5.3 Session Log ==="];
+        [payload writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+    os_unfair_lock_unlock(&g_sessionLogLock);
+}
+
+extern "C" void MRTXSessionLogAppend(NSString *text) {
+    if (!text.length) return;
+    os_unfair_lock_lock(&g_sessionLogLock);
+    NSString *path = sessionLogPath();
+    if (path) {
+        NSString *line = [text hasSuffix:@"\n"] ? text : [text stringByAppendingString:@"\n"];
+        NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if (![fm fileExistsAtPath:path]) {
+            [data writeToFile:path atomically:YES];
+        } else {
+            NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
+            unsigned long long fsz = [attrs[NSFileSize] unsignedLongLongValue];
+            // Cap session log at ~1 MB to stay lightweight on device.
+            if (fsz > (1024ULL * 1024ULL)) {
+                NSData *tailNote = [@"[SESSION LOG TRUNCATED >1MB]\n" dataUsingEncoding:NSUTF8StringEncoding];
+                NSMutableData *buf = [NSMutableData dataWithData:tailNote];
+                if (data) [buf appendData:data];
+                [buf writeToFile:path atomically:YES];
+            } else if (data) {
+                NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+                if (fh) {
+                    @try {
+                        [fh seekToEndOfFile];
+                        [fh writeData:data];
+                    } @catch (NSException *ex) {
+                        // Ignore transient IO failures.
+                    } @finally {
+                        [fh closeFile];
+                    }
+                }
+            }
+        }
+    }
+    os_unfair_lock_unlock(&g_sessionLogLock);
+}
 
 static NSString *packsRootDir(void) {
     NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
@@ -904,11 +959,12 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
                                              NSUInteger w,
                                              NSUInteger h,
                                              MTLPixelFormat fmt,
-                                             NSString *label) {
+                                             NSString *label,
+                                             BOOL mipmapped = NO) {
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
                                                                                   width:(w > 0 ? w : 1)
                                                                                  height:(h > 0 ? h : 1)
-                                                                              mipmapped:NO];
+                                                                              mipmapped:mipmapped];
     td.storageMode = MTLStorageModePrivate;
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     id<MTLTexture> tex = [device newTextureWithDescriptor:td];
@@ -1040,7 +1096,8 @@ static id<MTLTexture> loadPNGLut2D(id<MTLDevice> device, NSString *fullPath, NSS
 
     size_t w = CGImageGetWidth(cgImg);
     size_t h = CGImageGetHeight(cgImg);
-    if (w == 0 || h == 0 || w > 4096 || h > 4096) {
+    // Support tall sprite-sheet LUTs such as SEUS-Renewed RippleAnimation*.png (128x7680).
+    if (w == 0 || h == 0 || w > 16384 || h > 16384 || ((uint64_t)w * (uint64_t)h) > (16ULL * 1024ULL * 1024ULL)) {
         CGImageRelease(cgImg);
         return nil;
     }
@@ -1892,7 +1949,9 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                 uint32_t referencedColortexMask = 0;
                 uint32_t writtenSoFarMask = 0;
                 uint32_t seedColorMask = 0;
+                uint32_t mipmappedColortexMask = 0;
                 BOOL needsSynthGBuffer = NO;
+                NSMutableArray<NSString *> *compileErrors = [NSMutableArray array];
                 NSMutableArray<MRTXCompiledPass *> *compiledPasses = [NSMutableArray arrayWithCapacity:rawPasses.count];
 
                 for (id pObj in rawPasses) {
@@ -1902,7 +1961,9 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                     NSString *shaderFile = [pdDict[@"shader_file"] isKindOfClass:[NSString class]] ? pdDict[@"shader_file"] : @"shaders.metal";
                     NSString *fragName = [pdDict[@"fragment_function"] isKindOfClass:[NSString class]] ? pdDict[@"fragment_function"] : nil;
                     if (!fragName.length) {
-                        writePackErrorLog(info.packId, [NSString stringWithFormat:@"Pass '%@' missing fragment_function (bypassed)", passName]);
+                        NSString *msg = [NSString stringWithFormat:@"Pass '%@' missing fragment_function (bypassed)", passName];
+                        [compileErrors addObject:msg];
+                        writePackErrorLog(info.packId, msg);
                         skippedPassCount++;
                         continue;
                     }
@@ -1927,8 +1988,10 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                         fs = [lib newFunctionWithName:fragName];
                     }
                     if (!vs || !fs) {
-                        writePackErrorLog(info.packId, [NSString stringWithFormat:@"Pass '%@' function '%@' error (bypassed): %@",
-                                                        passName, fragName, fnErr.localizedDescription ?: @"not found"]);
+                        NSString *msg = [NSString stringWithFormat:@"Pass '%@' function '%@' error (bypassed): %@",
+                                         passName, fragName, fnErr.localizedDescription ?: @"not found"];
+                        [compileErrors addObject:msg];
+                        writePackErrorLog(info.packId, msg);
                         skippedPassCount++;
                         continue;
                     }
@@ -1978,8 +2041,10 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                         pso = [device newRenderPipelineStateWithDescriptor:rpd error:&psoErr];
                     }
                     if (!pso) {
-                        writePackErrorLog(info.packId, [NSString stringWithFormat:@"Pass '%@' PSO error (bypassed): %@",
-                                                        passName, psoErr.localizedDescription ?: @"unknown"]);
+                        NSString *msg = [NSString stringWithFormat:@"Pass '%@' PSO error (bypassed): %@",
+                                         passName, psoErr.localizedDescription ?: @"unknown"];
+                        [compileErrors addObject:msg];
+                        writePackErrorLog(info.packId, msg);
                         skippedPassCount++;
                         continue;
                     }
@@ -1991,6 +2056,28 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                             }
                         } @catch (NSException *ex) {
                             NSLog(@"[MetalRTXPack] BinaryArchive add exception: %@", ex);
+                        }
+                    }
+
+                    // Detect colortexN slots sampled with explicit non-zero mip level() so we allocate mips safely.
+                    if (srcText.length > 0 && [srcText containsString:@"level("]) {
+                        for (int ci = 0; ci < 8; ++ci) {
+                            NSString *tok = [NSString stringWithFormat:@"_mrtx_tex_colortex%d.sample(", ci];
+                            NSRange searchRange = NSMakeRange(0, srcText.length);
+                            while (searchRange.location < srcText.length) {
+                                NSRange hit = [srcText rangeOfString:tok options:0 range:searchRange];
+                                if (hit.location == NSNotFound) break;
+                                NSUInteger end = std::min<NSUInteger>(srcText.length, hit.location + 240);
+                                NSString *snippet = [srcText substringWithRange:NSMakeRange(hit.location, end - hit.location)];
+                                NSRange semi = [snippet rangeOfString:@";"];
+                                if (semi.location != NSNotFound) snippet = [snippet substringToIndex:semi.location];
+                                if ([snippet containsString:@"level("] && ![snippet containsString:@"level(0.0)"]) {
+                                    mipmappedColortexMask |= (1u << (uint32_t)ci);
+                                    break;
+                                }
+                                searchRange.location = hit.location + tok.length;
+                                searchRange.length = srcText.length - searchRange.location;
+                            }
                         }
                     }
 
@@ -2077,31 +2164,54 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                 id<MTLTexture> fb2D = makeFallback2DLUT(device);
                 id<MTLTexture> fb3D = makeFallback3DLUT(device);
                 NSMutableDictionary<NSString *, id<MTLTexture>> *lutTexMap = [NSMutableDictionary dictionary];
+                NSMutableArray<NSString *> *lutLogLines = [NSMutableArray array];
                 NSUInteger loadedLUTCount = 0;
                 for (MRTXLUTInfo *lut in info.luts) {
                     if (!lut.samplerName.length) continue;
                     id<MTLTexture> loaded = nil;
+                    NSString *resolvedPath = @"";
+                    BOOL fileExists = NO;
                     if (isSafeRelativeAssetPath(lut.path)) {
-                        NSString *fullPath = [packDir stringByAppendingPathComponent:lut.path];
-                        if ([[NSFileManager defaultManager] fileExistsAtPath:fullPath]) {
-                            NSString *ext = fullPath.pathExtension.lowercaseString;
+                        NSString *cand1 = [packDir stringByAppendingPathComponent:lut.path];
+                        NSString *cand2 = [packDir stringByAppendingPathComponent:[@"textures" stringByAppendingPathComponent:lut.path.lastPathComponent]];
+                        if ([[NSFileManager defaultManager] fileExistsAtPath:cand1]) {
+                            resolvedPath = cand1;
+                            fileExists = YES;
+                        } else if (lut.path.lastPathComponent.length && [[NSFileManager defaultManager] fileExistsAtPath:cand2]) {
+                            resolvedPath = cand2;
+                            fileExists = YES;
+                        } else {
+                            resolvedPath = cand1;
+                        }
+                        if (fileExists) {
+                            NSString *ext = resolvedPath.pathExtension.lowercaseString;
                             NSString *lbl = [NSString stringWithFormat:@"MRTX_LUT_%@", lut.samplerName];
                             if ([ext isEqualToString:@"png"]) {
-                                loaded = loadPNGLut2D(device, fullPath, lbl);
+                                loaded = loadPNGLut2D(device, resolvedPath, lbl);
                             } else if ([ext isEqualToString:@"dat"]) {
-                                loaded = loadRawDatLUT(device, fullPath, lut, lbl);
+                                loaded = loadRawDatLUT(device, resolvedPath, lut, lbl);
                             }
                         }
+                    } else {
+                        resolvedPath = lut.path ?: @"(unsafe/empty)";
                     }
                     if (loaded) {
                         lutTexMap[lut.samplerName] = loaded;
                         loadedLUTCount++;
+                        [lutLogLines addObject:[NSString stringWithFormat:@"    - %@ (%@): LOADED (%lux%lu) from %@",
+                                                lut.samplerName, lut.dimension ?: @"2d",
+                                                (unsigned long)loaded.width, (unsigned long)loaded.height,
+                                                resolvedPath]];
                     } else {
                         BOOL is3D = [lut.dimension isEqualToString:@"3d"];
                         id<MTLTexture> fb = is3D ? fb3D : fb2D;
                         if (fb) lutTexMap[lut.samplerName] = fb;
-                        MRTXPackManagerLogDebug([NSString stringWithFormat:@"lut_fallback id=%@ sampler=%@ path=%@ dim=%@",
-                                                 info.packId, lut.samplerName, lut.path ?: @"", lut.dimension ?: @"2d"]);
+                        NSString *statusTag = fileExists ? @"DECODE_FAILED" : @"MISSING";
+                        [lutLogLines addObject:[NSString stringWithFormat:@"    - %@ (%@): %@ at %@",
+                                                lut.samplerName, lut.dimension ?: @"2d",
+                                                statusTag, resolvedPath]];
+                        MRTXPackManagerLogDebug([NSString stringWithFormat:@"lut_fallback id=%@ sampler=%@ status=%@ path=%@ dim=%@",
+                                                 info.packId, lut.samplerName, statusTag, lut.path ?: @"", lut.dimension ?: @"2d"]);
                     }
                 }
 
@@ -2110,6 +2220,7 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                 compiled.passes = compiledPasses;
                 compiled.referencedColortexMask = referencedColortexMask;
                 compiled.seedColorMask = seedColorMask;
+                compiled.mipmappedColortexMask = mipmappedColortexMask;
                 compiled.needsSynthGBuffer = useSynth;
                 compiled.mrtPassCount = mrtPassCount;
                 compiled.skippedPassCount = skippedPassCount;
@@ -2134,6 +2245,7 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                 BOOL swapped = NO;
                 os_unfair_lock_lock(&self->_lock);
                 if (myGen == self->_compileGen && [self.selectedPackId isEqualToString:info.packId]) {
+                    compiled.compileToken = ++g_compiledPackSeq;
                     previousPack = self.compiledPack;
                     self.compiledPack = compiled;
                     swapped = YES;
@@ -2157,7 +2269,7 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                                              (unsigned long)loadedLUTCount,
                                              (unsigned long)info.luts.count,
                                              (unsigned long)fallbackLUTCount]);
-                    MRTXPackManagerLogDebug([NSString stringWithFormat:@"pack_compiled id=%@ profile=%@ passes=%lu mrt=%lu luts=%lu(%lu loaded) skipped=%lu hasFinal=%d poolMask=0x%02x seedMask=0x%02x synth=%d ms=%.1f",
+                    MRTXPackManagerLogDebug([NSString stringWithFormat:@"pack_compiled id=%@ profile=%@ passes=%lu mrt=%lu luts=%lu(%lu loaded) skipped=%lu hasFinal=%d poolMask=0x%02x seedMask=0x%02x mipMask=0x%02x synth=%d ms=%.1f",
                                              info.packId, profLabel,
                                              (unsigned long)compiledPasses.count,
                                              (unsigned long)mrtPassCount,
@@ -2167,8 +2279,47 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                                              hasFinal ? 1 : 0,
                                              referencedColortexMask,
                                              seedColorMask,
+                                             mipmappedColortexMask,
                                              useSynth ? 1 : 0,
                                              elapsedMs]);
+
+                    NSMutableString *blk = [NSMutableString string];
+                    [blk appendString:@"\n============================================================\n"];
+                    [blk appendFormat:@"[%@] [PACK] id=%@ name=%@ version=%@ profile=%@ type=%@ target=%@ token=%llu\n",
+                                      [NSDate date], info.packId, info.name ?: info.packId,
+                                      info.version ?: @"?", profLabel, info.packType ?: @"?",
+                                      info.runtimeTarget ?: @"v0.5",
+                                      (unsigned long long)compiled.compileToken];
+                    [blk appendFormat:@"  poolMask=0x%02x seedMask=0x%02x mipMask=0x%02x synth=%d mrtPasses=%lu skipped=%lu hasFinal=%d compileMs=%.1f\n",
+                                      referencedColortexMask, seedColorMask, mipmappedColortexMask,
+                                      useSynth ? 1 : 0, (unsigned long)mrtPassCount,
+                                      (unsigned long)skippedPassCount, hasFinal ? 1 : 0, elapsedMs];
+                    if (compileErrors.count > 0) {
+                        [blk appendFormat:@"  compileErrors (%lu):\n", (unsigned long)compileErrors.count];
+                        for (NSString *ce in compileErrors) {
+                            [blk appendFormat:@"    ! %@\n", ce];
+                        }
+                    } else {
+                        [blk appendString:@"  compileErrors: none\n"];
+                    }
+                    [blk appendFormat:@"  LUTs (%lu/%lu):\n",
+                                      (unsigned long)loadedLUTCount, (unsigned long)info.luts.count];
+                    if (lutLogLines.count > 0) {
+                        for (NSString *ll in lutLogLines) [blk appendFormat:@"%@\n", ll];
+                    } else {
+                        [blk appendString:@"    (none)\n"];
+                    }
+                    [blk appendFormat:@"  Passes (%lu):\n", (unsigned long)compiledPasses.count];
+                    for (NSUInteger pi = 0; pi < compiledPasses.count; ++pi) {
+                        MRTXCompiledPass *cp = compiledPasses[pi];
+                        [blk appendFormat:@"    [%lu] %@ fn=%@ mrt=%d scale=%.2f isFinal=%d inputs=[%@] outputs=[%@]\n",
+                                          (unsigned long)pi, cp.name, cp.fragmentFunction,
+                                          cp.isMRT ? 1 : 0, cp.scale, cp.isFinal ? 1 : 0,
+                                          [cp.inputNames componentsJoinedByString:@", "],
+                                          [cp.outputTargets componentsJoinedByString:@", "]];
+                    }
+                    MRTXSessionLogAppend(blk);
+
                     [self emitStatus:formatTelemetryStatus(compiled, profLabel) compiling:NO hasError:NO];
                 }
             } @catch (NSException *ex) {
@@ -2230,10 +2381,11 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                 pack.colortexPingB[i] = [NSNull null];
                 continue;
             }
+            BOOL wantMips = ((pack.mipmappedColortexMask & (1u << (uint32_t)i)) != 0);
             id<MTLTexture> texA = makePackPrivateTexture(device, baseW, baseH, MTLPixelFormatRGBA16Float,
-                                                         [NSString stringWithFormat:@"MRTX_Colortex%d_A", i]);
+                                                         [NSString stringWithFormat:@"MRTX_Colortex%d_A", i], wantMips);
             id<MTLTexture> texB = makePackPrivateTexture(device, baseW, baseH, MTLPixelFormatRGBA16Float,
-                                                         [NSString stringWithFormat:@"MRTX_Colortex%d_B", i]);
+                                                         [NSString stringWithFormat:@"MRTX_Colortex%d_B", i], wantMips);
             if (!texA || !texB) return NO;
             pack.colortexPingA[i] = texA;
             pack.colortexPingB[i] = texB;

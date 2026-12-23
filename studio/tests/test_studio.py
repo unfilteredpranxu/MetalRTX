@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -489,7 +490,7 @@ class EndToEndConversionTests(unittest.TestCase):
             self.assertTrue(res.success, f"{zp.name} failed: {res.validation.errors} / {res.report['passes']}")
             self.assertEqual(res.validation.error_count if hasattr(res.validation, "error_count") else len(res.validation.errors), 0)
             self.assertEqual(res.manifest["device_target"]["id"], target)
-            self.assertEqual(res.report["studio_version"], "0.4.1")
+            self.assertEqual(res.report["studio_version"], "0.4.2")
             self.assertEqual(res.manifest["runtime_target"], "v0.5")
 
             if "MakeUp" in zp.name:
@@ -653,6 +654,53 @@ class EndToEndConversionTests(unittest.TestCase):
         self.assertIn("world1/final", deferred_names)
 
 
+    def test_exposure_varying_default_and_validator_rejects_black_final(self) -> None:
+        # 1. Verify `varying float exposure;` defaults to 1.0 (not 0.0) so final.metal keeps live texture sampling.
+        pack_root = self.tmpdir / "exposure_pack"
+        (pack_root / "shaders").mkdir(parents=True)
+        (pack_root / "shaders" / "final.fsh").write_text(
+            "#version 120\n"
+            "uniform sampler2D colortex1;\n"
+            "varying vec2 texcoord;\n"
+            "varying float exposure;\n"
+            "void main() {\n"
+            "    vec3 c = texture2D(colortex1, texcoord).rgb * vec3(exposure);\n"
+            "    gl_FragData[0] = vec4(c, 1.0);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        res = convert_pack(pack_root, self.tmpdir / "out_exp", make_zip=False, enable_spirv_opt=True)
+        self.assertTrue(res.success, f"Conversion failed: {res.validation.errors}")
+        final_msl = (Path(res.output_dir) / "shaders" / "final.metal").read_text(encoding="utf-8")
+        self.assertIn("_mrtx_tex_colortex1", final_msl)
+        self.assertNotIn("_mrtx_unused_tex_colortex1", final_msl)
+
+        # 2. Verify validator rejects constant-black final.metal with 0 used texture inputs.
+        bad_dir = self.tmpdir / "bad_black_final"
+        (bad_dir / "shaders").mkdir(parents=True)
+        bad_final = (
+            Path(res.output_dir) / "shaders" / "final.metal"
+        ).read_text(encoding="utf-8")
+        bad_final = re.sub(
+            r"fragment\s+float4\s+mrtx_final_fs\s*\(.*?\)\s*\{.*\}",
+            "fragment float4 mrtx_final_fs(\n"
+            "    FullscreenOut in [[stage_in]],\n"
+            "    constant MRTXFrameUniforms& mrtx_u [[buffer(0)]],\n"
+            "    texture2d<float> _mrtx_unused_tex_colortex1 [[texture(0)]]\n"
+            ") {\n"
+            "    return float4(0.0, 0.0, 0.0, 1.0);\n"
+            "}",
+            bad_final,
+            flags=re.DOTALL,
+        )
+        (bad_dir / "shaders" / "final.metal").write_text(bad_final, encoding="utf-8")
+        manifest = json.loads((Path(res.output_dir) / "manifest.json").read_text(encoding="utf-8"))
+        (bad_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        val = validate_mclpack(bad_dir)
+        self.assertFalse(val.passed)
+        self.assertTrue(any("0 used texture inputs" in e or "constant black" in e for e in val.errors), val.errors)
+
+
 class WebServerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tc = detect_toolchain()
@@ -680,7 +728,7 @@ class WebServerTests(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             health = json.loads(resp.read().decode("utf-8"))
             self.assertTrue(health["toolchain"]["ready"])
-            self.assertEqual(health["studio_version"], "0.4.1")
+            self.assertEqual(health["studio_version"], "0.4.2")
             self.assertIn("glslang_version", health["toolchain"])
             self.assertEqual(len(health["device_targets"]), 3)
             self.assertEqual(health["runtime_targets"], ["v0.5", "v0.4"])

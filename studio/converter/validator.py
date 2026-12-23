@@ -420,6 +420,38 @@ def validate_mclpack(pack_dir: str | Path) -> ValidationResult:
         if f"[[buffer({FRAME_UNIFORMS_BUFFER_SLOT})]]" not in sig:
             errors.append(f"{sf}: pass '{pass_name}' missing MRTXFrameUniforms [[buffer({FRAME_UNIFORMS_BUFFER_SLOT})]].")
 
+        # Hard check on final pass: reject constant-black outputs or passes with 0 used texture inputs.
+        if p.get("is_final") is True:
+            all_tex_vars = re.findall(
+                r"\b(?:depth2d|texture2d)<float>\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\[texture\(\d+\)\]\]",
+                sig,
+            )
+            used_tex_vars = [v for v in all_tex_vars if not v.startswith("_mrtx_unused_tex_")]
+            body_close = _find_matching_brace(clean_msl, fm.end() - 1)
+            frag_body = clean_msl[fm.end() : body_close] if body_close != -1 else ""
+            is_const_black = bool(
+                re.search(
+                    r"\breturn\s+float4\s*\(\s*0(?:\.0+)?\s*,\s*0(?:\.0+)?\s*,\s*0(?:\.0+)?\s*,\s*1(?:\.0+)?\s*\)\s*;",
+                    frag_body,
+                )
+                or (
+                    re.search(
+                        r"\b(?:out\.)?[A-Za-z_][A-Za-z0-9_]*\s*=\s*float4\s*\(\s*0(?:\.0+)?\s*,\s*0(?:\.0+)?\s*,\s*0(?:\.0+)?\s*,\s*1(?:\.0+)?\s*\)\s*;",
+                        frag_body,
+                    )
+                    and ".sample(" not in frag_body
+                )
+            )
+            if not used_tex_vars:
+                errors.append(
+                    f"{sf}: final pass '{pass_name}' has 0 used texture inputs "
+                    "(all samplers eliminated as _mrtx_unused_tex_* or none bound)."
+                )
+            elif is_const_black:
+                errors.append(
+                    f"{sf}: final pass '{pass_name}' returns constant black float4(0.0, 0.0, 0.0, 1.0)."
+                )
+
         # Validate texture bindings match manifest.passes[i].inputs index-for-index.
         tex_matches = re.findall(
             r"\b(depth2d|texture2d)<float>\s+[A-Za-z_][A-Za-z0-9_]*\s*\[\[texture\((\d+)\)\]\]",

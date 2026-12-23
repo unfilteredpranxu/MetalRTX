@@ -11,11 +11,17 @@ extern "C" {
 /// Thread-safe append to <AppSandbox>/Documents/metalrtx_debug.txt.
 void MRTXPackManagerLogDebug(NSString *line);
 
+/// Truncates <AppSandbox>/Documents/metalrtx_session_log.txt fresh on launch and writes banner.
+void MRTXSessionLogReset(NSString *banner);
+
+/// Thread-safe continuous append to <AppSandbox>/Documents/metalrtx_session_log.txt.
+void MRTXSessionLogAppend(NSString *text);
+
 #ifdef __cplusplus
 }
 #endif
 
-// Universal Native Metal `.mclpack` Loader, MRT Ping-Pong Pool, LUT Loader & Async Compiler (v0.5.2).
+// Universal Native Metal `.mclpack` Loader, MRT Ping-Pong Pool, LUT Loader & Async Compiler (v0.5.3).
 // ARC-safety rule: NO @property names starting with copy/new/alloc/mutableCopy + [A-Z].
 
 @interface MRTXLUTInfo : NSObject
@@ -84,6 +90,8 @@ void MRTXPackManagerLogDebug(NSString *line);
 @property (nonatomic, strong) NSArray<MRTXCompiledPass *> *passes;
 @property (nonatomic, assign) uint32_t referencedColortexMask; // bits 0..7 for colortex0..colortex7
 @property (nonatomic, assign) uint32_t seedColorMask;          // bits 0..7 read before any active pass writes them
+@property (nonatomic, assign) uint32_t mipmappedColortexMask;  // bits 0..7 sampled with explicit mip level()
+@property (nonatomic, assign) uint64_t compileToken;           // monotonic id triggering 1-frame GPU probe
 @property (nonatomic, assign) BOOL needsSynthGBuffer;
 @property (nonatomic, assign) NSUInteger mrtPassCount;
 @property (nonatomic, assign) NSUInteger skippedPassCount;

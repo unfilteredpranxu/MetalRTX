@@ -3,7 +3,7 @@
 
 #include <cstdint>
 
-// Embedded Metal Shading Language (MSL) pipelines for MetalRTX v0.5.2.
+// Embedded Metal Shading Language (MSL) pipelines for MetalRTX v0.5.3.
 // Compiled once on-device via newLibraryWithSource: and cached in MTLBinaryArchive.
 // Strictly TBDR-friendly: full-screen triangle, zero ShaderWrite compute barriers,
 // zero raw blit-to-drawable, all working textures are Private (RenderTarget | ShaderRead).
@@ -48,7 +48,7 @@ struct MRTXFrameUniforms {
 static_assert(sizeof(MRTXFrameUniforms) == 368, "MRTXFrameUniforms must stay 368 bytes");
 
 // Extended live lighting, weather, and camera matrix block bound at [[buffer(1)]]
-// for MetalRTX v0.5.2 shaders (leaves [[buffer(0)]] 368-byte ABI untouched).
+// for MetalRTX v0.5.3 shaders (leaves [[buffer(0)]] 368-byte ABI untouched).
 struct MRTXExtendedUniforms {
     float gbufferProjection[16];
     float gbufferProjectionInverse[16];
@@ -228,7 +228,8 @@ static inline float3 safeFinalRGB(float3 c) {
 
 // Fullscreen copy / final presentation pass with NaN/Inf guard clamp.
 // When u.fogIntensity > 0.5, applies global Pack Exposure (u.exposure) and optional
-// Reinhard soft tonemap (u.vignetteSharpen > 0.5) for converted HDR .mclpack packs.
+// HDR shoulder rolloff (u.vignetteSharpen > 0.5) ONLY when peak > 1.0 so LDR [0..1]
+// scenes keep full crisp contrast while extreme HDR values never turn flat gray.
 // All raw copies (native_metal, MetalFX intermediates, colortex seeding) keep fogIntensity == 0.
 fragment float4 mrtx_copy_fs(
     FullscreenOut in [[stage_in]],
@@ -245,10 +246,42 @@ fragment float4 mrtx_copy_fs(
     if (u.fogIntensity > 0.5) {
         c *= max(u.exposure, 0.01);
         if (u.vignetteSharpen > 0.5) {
-            c = c / (1.0 + c);
+            float peak = max(c.r, max(c.g, c.b));
+            if (peak > 1.0) {
+                // Smooth ACES-style HDR shoulder compression (leaves LDR [0..1] untouched).
+                c = clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0);
+            }
         }
     }
     return float4(safeFinalRGB(c), 1.0);
+}
+
+// 1-frame GPU diagnostic pixel probe kernel (reads center + 4 quadrants into a Shared buffer).
+// Uses access::read (zero sampler needed, works on BGRA8Unorm, RGBA16Float, R32Float).
+kernel void mrtx_probe_cs(
+    texture2d<float, access::read> srcTex [[texture(0)]],
+    device float4 *outSamples [[buffer(0)]],
+    constant uint &baseIndex [[buffer(1)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    if (tid != 0u) return;
+    uint w = max(srcTex.get_width(), 1u);
+    uint h = max(srcTex.get_height(), 1u);
+    const float2 uvs[5] = {
+        float2(0.50, 0.50),
+        float2(0.25, 0.25),
+        float2(0.75, 0.25),
+        float2(0.25, 0.75),
+        float2(0.75, 0.75)
+    };
+    uint offset = baseIndex * 5u;
+    for (uint i = 0u; i < 5u; ++i) {
+        uint2 coord = uint2(
+            clamp(uint(uvs[i].x * float(w)), 0u, w - 1u),
+            clamp(uint(uvs[i].y * float(h)), 0u, h - 1u)
+        );
+        outSamples[offset + i] = srcTex.read(coord);
+    }
 }
 
 struct SynthGBufferOut {

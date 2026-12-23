@@ -199,6 +199,8 @@ def _default_for_varying(vtype: str, vname: str) -> str:
     if vtype == "vec2":
         return "vec2(0.0)"
     if vtype == "float":
+        if any(k in low for k in ("exposure", "gamma", "bright", "gain", "sky_luma", "visible")):
+            return "1.0"
         return "0.0"
     if vtype == "int":
         return "0"
@@ -1395,7 +1397,7 @@ def patch_fragment_pass(
     # Assemble final Vulkan GLSL 450 source.
     header_parts: list[str] = [
         "#version 450",
-        f"// Patched by MetalRTX Studio v0.4.1 (pass: {pass_name}, source GLSL: {source_version}, target: {runtime_target})",
+        f"// Patched by MetalRTX Studio v0.4.2 (pass: {pass_name}, source GLSL: {source_version}, target: {runtime_target})",
         "",
         "// Standard Iris / OptiFine built-in preprocessor macros",
         "#ifndef MC_VERSION",

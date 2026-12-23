@@ -1,4 +1,4 @@
-// MetalRTX.mm — Phase 1+2 Custom Metal Runtime, 8-Target MRT Pool, LUT Loader & Live Lighting/Weather (v0.5.2)
+// MetalRTX.mm — Phase 1+2 Custom Metal Runtime, 8-Target MRT Pool, LUT Loader, Live Lighting/Weather & Session GPU Probe (v0.5.3)
 //
 // Features:
 //   - Zero Vibrant Visuals dependency.
@@ -29,6 +29,7 @@
 #import <dlfcn.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#include <sys/utsname.h>
 
 #if __has_include(<MetalFX/MetalFX.h>)
 #import <MetalFX/MetalFX.h>
@@ -70,6 +71,7 @@
 @property (nonatomic, strong) id<MTLRenderPipelineState> depthCopyPSO;
 @property (nonatomic, strong) id<MTLRenderPipelineState> normalWaterPSO;
 @property (nonatomic, strong) id<MTLRenderPipelineState> synthGBufferPSO;
+@property (nonatomic, strong) id<MTLComputePipelineState> probePSO;
 @property (nonatomic, assign) MTLPixelFormat psoColorFormat;
 @property (nonatomic, assign) BOOL pipelinesReady;
 @property (nonatomic, assign) BOOL compileFailed;
@@ -340,6 +342,7 @@ std::unordered_map<uintptr_t, ActiveEncoderState> &activeEncoders() {
 std::atomic<bool> &isCapturingFrame() { static auto *v = new std::atomic<bool>(false); return *v; }
 std::atomic<int> &captureState() { static auto *v = new std::atomic<int>(0); return *v; }
 std::atomic<bool> &manualCaptureRequested() { static auto *v = new std::atomic<bool>(false); return *v; }
+std::atomic<bool> &manualProbeRequested() { static auto *v = new std::atomic<bool>(false); return *v; }
 std::atomic<bool> &hasScaledEncoders() { static auto *v = new std::atomic<bool>(false); return *v; }
 std::atomic<double> &drawableWidth() { static auto *v = new std::atomic<double>(0.0); return *v; }
 std::atomic<double> &drawableHeight() { static auto *v = new std::atomic<double>(0.0); return *v; }
@@ -350,6 +353,8 @@ std::atomic<uint32_t> &frameCounter() { static auto *v = new std::atomic<uint32_
 // Trivially initialized globals ONLY.
 static bool g_cametalLayerSwizzled = false;
 static bool g_finalizeOnNextEmptyEncoders = false;
+static bool g_sessionDrawableLogged = false;
+static uint64_t g_lastProbedCompileToken = 0;
 static dispatch_queue_t g_ioQueue = nullptr;
 static MRTXRenderResources *g_res = nil;
 static id<MTLDevice> (*orig_MTLCreateSystemDefaultDevice)(void) = nullptr;
@@ -880,6 +885,17 @@ BOOL ensurePostProcessPipelines(id<MTLDevice> device, MTLPixelFormat outputColor
                 }
             }
             res.psoColorFormat = outputColorFormat;
+        }
+
+        if (!res.probePSO && res.shaderLibrary) {
+            id<MTLFunction> probeFn = [res.shaderLibrary newFunctionWithName:@"mrtx_probe_cs"];
+            if (probeFn) {
+                NSError *cpErr = nil;
+                res.probePSO = [device newComputePipelineStateWithFunction:probeFn error:&cpErr];
+                if (!res.probePSO) {
+                    NSLog(@"[MetalRTX] mrtx_probe_cs PSO error: %@", cpErr.localizedDescription ?: @"unknown");
+                }
+            }
         }
 
         if (!res.bloomExtractPSO || !res.kawaseDownPSO || !res.kawaseUpPSO || !res.compositePSO ||
@@ -1631,6 +1647,58 @@ void encodeClearColorTexture(id<MTLCommandBuffer> cmdBuf,
     [enc endEncoding];
 }
 
+static constexpr uint32_t kMaxProbeCheckpoints = 64;
+
+static void encodeProbeCheckpoint(id<MTLCommandBuffer> cmdBuf,
+                                  id<MTLComputePipelineState> probePSO,
+                                  id<MTLBuffer> probeBuf,
+                                  NSMutableArray<NSDictionary *> *probeMeta,
+                                  id<MTLTexture> tex,
+                                  NSString *passId,
+                                  NSString *targetName) {
+    if (!cmdBuf || !probePSO || !probeBuf || !probeMeta || !tex) return;
+    if ((tex.usage & MTLTextureUsageShaderRead) == 0) return;
+    if (probeMeta.count >= kMaxProbeCheckpoints) return;
+
+    uint32_t idx = static_cast<uint32_t>(probeMeta.count);
+    id<MTLComputeCommandEncoder> ce = [cmdBuf computeCommandEncoder];
+    if (!ce) return;
+    ce.label = [NSString stringWithFormat:@"MRTX_Probe_%u_%@", idx, passId ?: @"pass"];
+    [ce setComputePipelineState:probePSO];
+    [ce setTexture:tex atIndex:0];
+    [ce setBuffer:probeBuf offset:0 atIndex:0];
+    [ce setBytes:&idx length:sizeof(idx) atIndex:1];
+    MTLSize grid = MTLSizeMake(1, 1, 1);
+    MTLSize tgrp = MTLSizeMake(1, 1, 1);
+    [ce dispatchThreads:grid threadsPerThreadgroup:tgrp];
+    [ce endEncoding];
+
+    [probeMeta addObject:@{
+        @"idx": @(idx),
+        @"passId": passId ?: @"pass",
+        @"target": targetName ?: @"?",
+        @"w": @(tex.width),
+        @"h": @(tex.height)
+    }];
+}
+
+static void encodeGenerateMipmapsSafe(id<MTLCommandBuffer> cmdBuf, id<MTLTexture> tex) {
+    if (!cmdBuf || !tex || tex.mipmapLevelCount <= 1) return;
+    id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
+    if (!blit) return;
+    blit.label = [NSString stringWithFormat:@"MRTX_GenMips_%@", tex.label ?: @"colortex"];
+    [blit generateMipmapsForTexture:tex];
+    [blit endEncoding];
+}
+
+static NSString *deviceModelString(void) {
+    struct utsname u{};
+    if (uname(&u) == 0 && u.machine[0] != '\0') {
+        return [NSString stringWithUTF8String:u.machine] ?: @"unknown";
+    }
+    return @"unknown";
+}
+
 BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                                 id<MTLTexture> realDrawableColor,
                                 const ActiveWorldFrame &frame,
@@ -1646,6 +1714,46 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
         return NO;
     }
 
+    // One-time drawable + pack discovery header appended to session log on first active frame.
+    if (!g_sessionDrawableLogged && g_ioQueue) {
+        g_sessionDrawableLogged = true;
+        NSString *fmtStr = pixelFormatName(realDrawableColor.pixelFormat);
+        NSUInteger dw = realDrawableColor.width;
+        NSUInteger dh = realDrawableColor.height;
+        NSUInteger rw = res.worldColor.width;
+        NSUInteger rh = res.worldColor.height;
+        dispatch_async(g_ioQueue, ^{
+            NSArray<MRTXPackInfo *> *packs = [[MRTXPackManager shared] availablePacks];
+            NSMutableArray<NSString *> *pids = [NSMutableArray arrayWithCapacity:packs.count];
+            for (MRTXPackInfo *pi in packs) [pids addObject:pi.packId ?: @"?"];
+            MRTXSessionLogAppend([NSString stringWithFormat:
+                @"[%@] [DISPLAY] drawable=%lux%lu fmt=%@ worldTarget=%lux%lu packs(%lu)=[%@]",
+                [NSDate date], (unsigned long)dw, (unsigned long)dh, fmtStr,
+                (unsigned long)rw, (unsigned long)rh, (unsigned long)pids.count,
+                pids.count ? [pids componentsJoinedByString:@", "] : @"none"]);
+        });
+    }
+
+    // Decide whether to run the automatic 1-frame GPU pixel readback probe.
+    const BOOL manualNow = manualProbeRequested().exchange(false, std::memory_order_acq_rel);
+    const BOOL runProbe = (res.probePSO != nil &&
+                           (manualNow || (pack.compileToken != 0 && pack.compileToken != g_lastProbedCompileToken)));
+    id<MTLBuffer> probeBuf = nil;
+    NSMutableArray<NSDictionary *> *probeMeta = nil;
+    NSMutableString *probeHeader = nil;
+    NSString *probePackLabel = pack.info.packId ?: @"?";
+    NSString *probeProfileLabel = [[MRTXPackManager shared] activeProfileName] ?: @"Default";
+    if (runProbe) {
+        g_lastProbedCompileToken = pack.compileToken;
+        NSUInteger bufLen = static_cast<NSUInteger>(kMaxProbeCheckpoints) * 5u * sizeof(float) * 4u;
+        probeBuf = [res.device newBufferWithLength:bufLen options:MTLResourceStorageModeShared];
+        if (probeBuf) {
+            std::memset(probeBuf.contents, 0, bufLen);
+            probeMeta = [NSMutableArray array];
+            probeHeader = [NSMutableString string];
+        }
+    }
+
     // If a converted pack's final pass failed to compile (e.g. skippedPassCount > 0 && !hasFinalPass),
     // fall back cleanly to presenting Bedrock's live scene color instead of showing magenta/black garbage.
     if (!pack.hasFinalPass && pack.skippedPassCount > 0) {
@@ -1657,6 +1765,11 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
             return YES;
         }
         return NO;
+    }
+
+    if (probeBuf) {
+        encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta,
+                              res.worldColor, @"worldColor", @"BedrockInput");
     }
 
     // Initialize 8-target ping-pong read state.
@@ -1681,12 +1794,20 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
             pingFlip[0] = true;
             pingFlip[1] = true;
             pingFlip[2] = true;
+            if (probeBuf) {
+                encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta, c0, @"synth_gbuffer", @"C0");
+                encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta, c1, @"synth_gbuffer", @"C1");
+                encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta, c2, @"synth_gbuffer", @"C2");
+            }
         }
     } else {
         // Preserve MetalRTX_Cinema v2.1.0 normal+water layout in colortex1.
         encodeGbufNormalWater(cmdBuf, frame);
         activeColortex[0] = res.worldColor;
         activeColortex[1] = res.gbufNormalWaterTex;
+        if (probeBuf) {
+            encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta, res.gbufNormalWaterTex, @"gbufNormalWater", @"C1");
+        }
     }
 
     if (!isNativePack) {
@@ -1703,6 +1824,11 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                                      [NSString stringWithFormat:@"MRTX_SeedLive_C%d", i]);
                 activeColortex[i] = ctA;
                 pingFlip[i] = true;
+                if ((pack.mipmappedColortexMask & bit) != 0) encodeGenerateMipmapsSafe(cmdBuf, ctA);
+                if (probeBuf) {
+                    encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta, ctA,
+                                          @"seedLive", [NSString stringWithFormat:@"C%d", i]);
+                }
             } else {
                 encodeClearColorTexture(cmdBuf, ctA, 0.0, 0.0, 0.0, 1.0,
                                         [NSString stringWithFormat:@"MRTX_Clear_C%d", i]);
@@ -1710,10 +1836,28 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
         }
     }
 
-    // Populate [[buffer(0)]] MRTXFrameUniforms (368 B) and [[buffer(1)]] MRTXExtendedUniforms (576 B).
+    // Populate [[buffer(0)]] MRTXFrameUniforms (368 B) and [[buffer(1)]] MRTXExtendedUniforms (592 B).
     metalrtx::MRTXFrameUniforms fu{};
     metalrtx::MRTXExtendedUniforms eu{};
     populateFrameAndExtendedUniforms(frame, res, fu, eu);
+
+    if (probeHeader) {
+        [probeHeader appendFormat:@"\n[%@] [FRAME_UNIFORMS %@/%@] res=(%.0f,%.0f) packExposure=%.2f softTonemap=%d worldTime=%.0f sunAngle=%.4f sunPos=(%.3f,%.3f,%.3f) rain=%.2f wet=%.2f proj00=%.3f mv00=%.3f\n",
+                                  [NSDate date], probePackLabel, probeProfileLabel,
+                                  fu.resolution[0], fu.resolution[1],
+                                  frame.settings.packExposureGain,
+                                  frame.settings.packSoftTonemap ? 1 : 0,
+                                  eu.worldTime, eu.sunAngle,
+                                  eu.sunPosition[0], eu.sunPosition[1], eu.sunPosition[2],
+                                  eu.rainStrength, eu.wetness,
+                                  eu.gbufferProjection[0], eu.gbufferModelView[0]];
+        NSMutableString *cpLine = [NSMutableString stringWithString:@"  customParams[0..15]=["];
+        for (int ci = 0; ci < 16; ++ci) {
+            [cpLine appendFormat:@"%@%.3f", (ci > 0 ? @", " : @""), fu.customParams[ci]];
+        }
+        [cpLine appendString:@"]\n"];
+        [probeHeader appendString:cpLine];
+    }
 
     const BOOL useMetalFX = (frame.isScaledDown && frame.settings.useMetalFXSpatial &&
                              res.spatialScaler != nil && res.postOut != nil);
@@ -1789,10 +1933,26 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
         [enc setRenderPipelineState:cp.pipelineState];
 
         NSUInteger texIdx = 0;
+        NSMutableArray<NSString *> *boundDesc = probeHeader ? [NSMutableArray array] : nil;
         for (NSString *inName in cp.inputNames) {
             id<MTLTexture> inTex = resolvePackInputTexture(inName, res, pack, activeColortex, outputs);
             if (inTex) [enc setFragmentTexture:inTex atIndex:texIdx];
+            if (boundDesc) {
+                [boundDesc addObject:[NSString stringWithFormat:@"t%lu:%@=%@(%lux%lu,m%lu)",
+                                      (unsigned long)texIdx, inName,
+                                      inTex.label ?: @"nil",
+                                      (unsigned long)inTex.width, (unsigned long)inTex.height,
+                                      (unsigned long)inTex.mipmapLevelCount]];
+            }
             texIdx++;
+        }
+        if (probeHeader && boundDesc) {
+            [probeHeader appendFormat:@"  [BIND %@] out=%@(%lux%lu) <- [%@]\n",
+                                      cp.name,
+                                      [cp.outputTargets componentsJoinedByString:@","],
+                                      (unsigned long)primaryTarget.width,
+                                      (unsigned long)primaryTarget.height,
+                                      [boundDesc componentsJoinedByString:@", "]];
         }
         if (res.linearSampler)  [enc setFragmentSamplerState:res.linearSampler atIndex:0];
         if (res.nearestSampler) [enc setFragmentSamplerState:res.nearestSampler atIndex:1];
@@ -1801,16 +1961,27 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
 
-        // Flip ping-pong slots for every written colortexN after pass completes.
+        // Flip ping-pong slots for every written colortexN after pass completes,
+        // and regenerate mipmaps only for slots sampled with explicit non-zero level().
         for (int i = 0; i < writtenCount; ++i) {
             NSInteger ctxIdx = writtenSlots[i];
             if (ctxIdx >= 0 && ctxIdx < 8) {
                 id<MTLTexture> writtenTex = pingFlip[ctxIdx]
                     ? getPoolSlotTex(pack.colortexPingB, ctxIdx)
                     : getPoolSlotTex(pack.colortexPingA, ctxIdx);
-                if (writtenTex) activeColortex[ctxIdx] = writtenTex;
+                if (writtenTex) {
+                    activeColortex[ctxIdx] = writtenTex;
+                    if ((pack.mipmappedColortexMask & (1u << (uint32_t)ctxIdx)) != 0) {
+                        encodeGenerateMipmapsSafe(cmdBuf, writtenTex);
+                    }
+                }
                 pingFlip[ctxIdx] = !pingFlip[ctxIdx];
             }
+        }
+        if (probeBuf) {
+            encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta,
+                                  primaryTarget, cp.name,
+                                  [cp.outputTargets componentsJoinedByString:@","]);
         }
         outputs[cp.outputName] = primaryTarget;
         if (cp.isFinal) {
@@ -1879,6 +2050,83 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
         encodeFullscreenPass(cmdBuf, realDrawableColor, res.quadCopyPSO,
                              finalSourceTex, nil, nil,
                              res.linearSampler, nil, presentU, @"MRTX_PackFinalPresent");
+    }
+
+    // Schedule readback of probe results asynchronously once the GPU finishes this frame.
+    if (probeBuf && probeMeta.count > 0) {
+        if ((realDrawableColor.usage & MTLTextureUsageShaderRead) != 0) {
+            encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta,
+                                  realDrawableColor, @"presented", @"drawable");
+        } else if (probeHeader) {
+            [probeHeader appendFormat:@"  [NOTE] drawable is RenderTarget-only (%lux%lu); final output probed at finalSourceTex above.\n",
+                                      (unsigned long)realDrawableColor.width, (unsigned long)realDrawableColor.height];
+        }
+        id<MTLBuffer> capturedBuf = probeBuf;
+        NSArray<NSDictionary *> *capturedMeta = [probeMeta copy];
+        NSString *capturedHeader = [probeHeader copy] ?: @"";
+        NSString *capturedPack = [probePackLabel copy];
+        NSString *capturedProfile = [probeProfileLabel copy];
+        [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+            dispatch_queue_t q = g_ioQueue;
+            if (!q) return;
+            MTLCommandBufferStatus st = cb.status;
+            dispatch_async(q, ^{
+                @autoreleasepool {
+                    if (st == MTLCommandBufferStatusError) {
+                        MRTXSessionLogAppend([NSString stringWithFormat:@"[PROBE %@/%@] GPU command buffer error!", capturedPack, capturedProfile]);
+                        return;
+                    }
+                    NSMutableString *out = [NSMutableString stringWithString:capturedHeader];
+                    const float *samples = static_cast<const float *>(capturedBuf.contents);
+                    if (samples) {
+                        for (NSDictionary *m in capturedMeta) {
+                            uint32_t idx = [m[@"idx"] unsignedIntValue];
+                            NSString *pid = m[@"passId"];
+                            NSString *tgt = m[@"target"];
+                            NSUInteger w = [m[@"w"] unsignedIntegerValue];
+                            NSUInteger h = [m[@"h"] unsignedIntegerValue];
+                            const float *p = samples + (idx * 5u * 4u);
+                            double sumR = 0.0, sumG = 0.0, sumB = 0.0;
+                            double minV = 1e30, maxV = -1e30;
+                            int validCount = 0, nanCount = 0, infCount = 0;
+                            for (int s = 0; s < 5; ++s) {
+                                float r = p[s * 4 + 0];
+                                float g = p[s * 4 + 1];
+                                float b = p[s * 4 + 2];
+                                for (int c = 0; c < 3; ++c) {
+                                    float v = p[s * 4 + c];
+                                    if (std::isnan(v)) nanCount++;
+                                    else if (std::isinf(v)) infCount++;
+                                }
+                                if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b)) {
+                                    sumR += r; sumG += g; sumB += b;
+                                    double lo = std::min(r, std::min(g, b));
+                                    double hi = std::max(r, std::max(g, b));
+                                    if (lo < minV) minV = lo;
+                                    if (hi > maxV) maxV = hi;
+                                    validCount++;
+                                }
+                            }
+                            double avgR = validCount ? (sumR / validCount) : 0.0;
+                            double avgG = validCount ? (sumG / validCount) : 0.0;
+                            double avgB = validCount ? (sumB / validCount) : 0.0;
+                            if (validCount == 0) { minV = 0.0; maxV = 0.0; }
+                            double avgLum = 0.2126 * avgR + 0.7152 * avgG + 0.0722 * avgB;
+                            NSString *flag = @"OK";
+                            if (nanCount > 0) flag = @"HAS_NAN";
+                            else if (infCount > 0) flag = @"HAS_INF";
+                            else if (maxV < 0.002) flag = @"BLACK";
+                            else if ((minV > 0.99 && maxV > 0.995) || avgLum > 0.98) flag = @"BLOWN_OUT";
+                            [out appendFormat:@"[PROBE %@/%@] PASS %u %@ -> out=%@ (%lux%lu) avgRGB=(%.4f,%.4f,%.4f) min=%.4f max=%.4f nan=%d inf=%d [FLAG: %@]\n",
+                                              capturedPack, capturedProfile, idx, pid, tgt,
+                                              (unsigned long)w, (unsigned long)h,
+                                              avgR, avgG, avgB, minV, maxV, nanCount, infCount, flag];
+                        }
+                    }
+                    MRTXSessionLogAppend(out);
+                }
+            });
+        }];
     }
 
     return YES;
@@ -3062,8 +3310,9 @@ static id<MTLDevice> getActiveMetalDevice(void) {
 
 extern "C" void MetalRTXRequestFrameDump(void) {
     manualCaptureRequested().store(true, std::memory_order_release);
+    manualProbeRequested().store(true, std::memory_order_release);
     MetalRTXMenuSetDumpStatus(@"Armed...");
-    NSLog(@"[MetalRTX] Manual 1-frame dump armed");
+    NSLog(@"[MetalRTX] Manual 1-frame dump + GPU probe armed");
 }
 
 __attribute__((constructor))
@@ -3072,6 +3321,21 @@ static void MetalRTXInit(void) {
     dispatch_once(&onceToken, ^{
         @autoreleasepool {
             g_ioQueue = dispatch_queue_create("com.metalrtx.runtime.io", DISPATCH_QUEUE_SERIAL);
+            NSOperatingSystemVersion osv = [[NSProcessInfo processInfo] operatingSystemVersion];
+            NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier] ?: @"unknown";
+            NSString *appVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?";
+            NSString *banner = [NSString stringWithFormat:
+                @"=== MetalRTX v0.5.3 Session Log ===\n"
+                @"Started: %@\n"
+                @"Device:  %@\n"
+                @"iOS:     %ld.%ld.%ld\n"
+                @"App:     %@ (%@)\n",
+                [NSDate date],
+                deviceModelString(),
+                (long)osv.majorVersion, (long)osv.minorVersion, (long)osv.patchVersion,
+                bundleId, appVer];
+            MRTXSessionLogReset(banner);
+
             MetalRTXMenuLoadSettings();
             registerCAMetalLayer();
 
@@ -3092,7 +3356,7 @@ static void MetalRTXInit(void) {
                 }
             };
             int rc = rebind_symbols(rebs, 1);
-            NSLog(@"[MetalRTX v0.5.2] initialized (fishhook rc=%d)", rc);
+            NSLog(@"[MetalRTX v0.5.3] initialized (fishhook rc=%d)", rc);
 
             MetalRTXMenuInstallWithRetry(15, MetalRTXRequestFrameDump, getActiveMetalDevice);
         }
