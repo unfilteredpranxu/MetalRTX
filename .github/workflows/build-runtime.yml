@@ -77,7 +77,7 @@ jobs:
             -isysroot "$SDK_PATH" \
             -miphoneos-version-min=16.0 \
             -dynamiclib \
-            -install_name @executable_path/MetalRTX.dylib \
+            -install_name @executable_path/Frameworks/MetalRTX.dylib \
             build/fishhook.o build/MRTXPackManager.o build/MetalRTXMenu.o build/MetalRTX.o \
             -framework Foundation \
             -framework UIKit \

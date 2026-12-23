@@ -228,7 +228,9 @@ fragment float4 mrtx_gbuf_normal_water_fs(
     // Choose the neighbor side with the smaller depth discontinuity to keep block edges razor-sharp.
     float3 dX = (abs(pR.z - pC.z) < abs(pC.z - pL.z)) ? (pR - pC) : (pC - pL);
     float3 dY = (abs(pD.z - pC.z) < abs(pC.z - pU.z)) ? (pD - pC) : (pC - pU);
-    float3 normal = isSky ? float3(0.0, 0.0, 1.0) : normalize(cross(dY, dX));
+    // Right-handed view space (+X right, +Y up, +Z away from camera):
+    // cross(dX, dY) yields upward normals on ground (+Y) and camera-facing normals on walls (-Z).
+    float3 normal = isSky ? float3(0.0, 0.0, -1.0) : normalize(cross(dX, dY));
 
     // Transparent/water mask: depthtex0 is noticeably closer than pre-water depthtex1.
     float waterMask = (!isSky && (nOpaque - nC) > 0.00012) ? 1.0 : 0.0;

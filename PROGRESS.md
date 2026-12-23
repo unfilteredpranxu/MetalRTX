@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 2 — Native `.mclpack` Loader, Live Pass-3 Matrices & Pack Picker Fix (`v0.4.1` ready for CI + LiveContainer test)
-- **Last updated:** 2026-12-23 (Prompt 007 — `MetalRTX v0.4.1`: fix `Built-in ▾` pack picker tap + `Bloom` clipping, log pack scan, wire live Pass-3 matrices into `MRTXFrameUniforms`)
+- **Active phase:** Phase 2 — Universal Sideload IPA, Lightweight UI, Inline Pack Picker & `MetalRTX_Cinema` v2.0.0 (`v0.4.2` ready for CI + sideload/LiveContainer test)
+- **Last updated:** 2026-12-23 (Prompt 008 — `MetalRTX v0.4.2`: universal `Frameworks/` IPA compatibility + `Info.plist` Files sharing, lightweight zero-blur UI with inline collapsible picker, auto-enabled `MetalRTX_Cinema v2.0.0`, guaranteed live uniforms & perspective fallback)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -110,8 +110,34 @@
   - [x] Sanity-checks `buf[38..39]` against `(fullW, fullH)` within `2.0 px` and finiteness of `buf[0..15]`, populates `MRTXFrameUniforms.viewProj`, guarded 4×4 `invViewProj` (identity fallback if `|det| < 1e-8`), and `frameTimeCounter` (`buf[43]`)
 - [x] Static verification passed (0 ARC-banned properties, 0 bare `typeof(`, 0 raw drawable blits, 0 `@R"`, 0 `contentEdgeInsets`, `invertMatrix4x4` unit test passed, balanced delimiters, 0 bad C++ globals)
 - [x] Write handoff log `docs/agent_logs/2026-12-23_007_gemini-hydrogen-high_fix_picker_and_live_matrices.md`
-- [ ] Push `main` so `.github/workflows/build-runtime.yml` compiles `MetalRTX v0.4.1` on `macos-15-intel`
-- [ ] Inject `build/MetalRTX-v0.4.1.ipa` via `scripts/inject_dylib.py --version v0.4.1` and test on A16 (`iPad15,7`): verify `Built-in ▾` opens cleanly on 1 tap, `Bloom` unclipped, `MetalRTX_Cinema` profiles + live `viewProj`/`frameTimeCounter`, and check `Documents/metalrtx_debug.txt`
+- [x] Push `main` so `.github/workflows/build-runtime.yml` compiles `MetalRTX v0.4.1` on `macos-15-intel`
+- [x] Inject `build/MetalRTX-v0.4.1.ipa` via `scripts/inject_dylib.py --version v0.4.1` and test on A16 (`iPad15,7`): captured `2ca2cd59.json` showing Pass-3 draw 0 can shift `(W, H)` to `[42..43]`; confirmed system `UIMenu`/`UIAlertController` popups remain unreliable under LiveContainer, motivating the `v0.4.2` plain-`UIButton` inline picker redesign
+
+### Prompt 008 — `MetalRTX v0.4.2` (Universal Sideload IPA, Lightweight UI, Inline Picker & `MetalRTX_Cinema v2.0.0`)
+
+- [x] **Universal Sideloader & LiveContainer IPA Compatibility (`scripts/inject_dylib.py`, `runtime/Package.swift`, `.github/workflows/build-runtime.yml`):**
+  - [x] Places `MetalRTX.dylib` at `Payload/<App>.app/Frameworks/MetalRTX.dylib` (`0o755`), patches `LC_ID_DYLIB` and injects single `LC_LOAD_DYLIB` (`@executable_path/Frameworks/MetalRTX.dylib`), removes legacy root dylib & duplicate load commands, strips stale `LC_CODE_SIGNATURE` on both modified Mach-Os without disturbing third-party tweaks
+  - [x] Patches `Info.plist` (`UIFileSharingEnabled = True`, `LSSupportsOpeningDocumentsInPlace = True`, preserving XML/binary plist format) for Files app `.mclpack` access across LiveContainer, AltStore, SideStore, Sideloadly, iLoader, and ESign
+  - [x] Added post-injection self-check validating dylib presence/`0o755`, single `LC_LOAD_DYLIB`, `LC_ID_DYLIB`, stripped signatures, and valid `Info.plist`
+  - [x] Verified zero hardcoded paths across runtime sources (`NSDocumentDirectory` / `NSCachesDirectory` only)
+- [x] **Lightweight Zero-Blur UI & Inline Collapsible Picker (`MetalRTXMenu.{h,mm}`):**
+  - [x] Removed all `UIVisualEffectView`/`UIBlurEffect`, `showsMenuAsPrimaryAction`, `UIMenu`, `UIAction`, and `UIAlertController` code; plain UIKit controls only (`UIButton`, `UISlider`, `UISwitch`, `UISegmentedControl`)
+  - [x] Translucent obsidian `292pt` panel (`rgba(14,17,23,0.92)`, `1pt` hairline border, `cornerRadius=18`), draggable `MRTX · FPS` capsule pill (`cornerRadius=15`, emerald/amber/coral dot, tabular monospaced digits, safe-area clamping)
+  - [x] Header (`MetalRTX` + cyan `v0.4.2` badge + master `Shaders` switch + `✕`), exact `"MetalRTX v0.4.2"` string literal retained
+  - [x] Pack card with plain `UIButton` toggle + `↻` reload + inline collapsible `packListStack` (cyan active dot/border, logs `pack_picker_tapped` & `pack_selected` to `Documents/metalrtx_debug.txt`) + 1-line status footer (`● Active · <Profile>` / `● Built-in Post-Process` / `● Compiling …` / `● Error: …`)
+  - [x] Clean 2-tab switcher (`Shaders`: horizontal profile buttons + scrollable visible-only sliders with value pills and `6pt` insets; `Performance`: `Render Scale 100%/75%/65%`, `MetalFX Spatial`, `Reset Defaults`, `Dump Frame`)
+- [x] **Auto-Enable & Auto-Upgrade `MetalRTX_Cinema v2.0.0` (`MRTXPackManager.{h,mm}`):**
+  - [x] Semver upgrade check overwrites older bundled packs to `2.0.0` and resets stale per-pack overrides; one-time `v0.4.2` migration selects `MetalRTX_Cinema` (`High`) automatically on first launch
+  - [x] Rewrote `MetalRTX_Cinema` pure MSL shaders (4 passes: `bloom_extract`, `bloom_blur`, `ssao_godrays`, `cinema_composite`; 3 function constants: `kSSAOTaps`, `kGodRayTaps`, `kWaterFXEnabled`; 6 visible sliders + 4 hidden profile params): 4-tap closer-derivative normal reconstruction, interleaved-gradient-noise rotated-kernel SSAO (4/8/12/16 taps), BSL/Complementary warm/cool split lighting, dual-path animated reflective water (FBM waves, Beer-Lambert absorption, Schlick Fresnel, sun glints, shoreline foam), Rayleigh/Mie sky + golden sun halo, radial god rays (0/8/12/16 taps), atmospheric haze, bloom, lifted-toe `cinemaACES`, and NaN-safe `safeRGB` output
+  - [x] Caught & fixed inverted view-space normal cross product (`cross(dY, dX)` → `cross(dX, dY)`) in both `kRefCinemaShadersMSL` and `MetalRTXShaders.h`, plus water `viewDir` Z sign (`-1.6` → `+1.6`) so ground/walls/water Fresnel/glints orient correctly in right-handed `+Z`-forward view space
+- [x] **Guaranteed Live Uniforms & Perspective Fallback (`MetalRTX.mm`):**
+  - [x] Monotonic `fmod(CACurrentMediaTime(), 3600.0)` fallback whenever sniffed `frameTimeCounter` is missing, non-finite, `<= 0`, or stagnant for `>= 2` frames
+  - [x] Flexible Pass-3 validation accepting `(fullW, fullH)` at `[38..39]` or `[42..43]` (only trusting `tmp[43]` as time for `[38..39]` layout) + 70° vertical FOV Metal `[0,1]` perspective fallback (`near=0.05`, `far=512.0`) when no valid chunk matrix is sniffed
+  - [x] Updated `farPlane` consistently to `512.0f` and banner log to `[MetalRTX v0.4.2]`
+- [x] Full static verification & synthetic XML/binary IPA `lief` self-check passed (`0` errors, `0` dynamic global ctors, `MRTXFrameUniforms` `368 B` C++/MSL match, `inject_dylib.py` XML+binary PASS)
+- [x] Write handoff log `docs/agent_logs/2026-12-23_008_gemini-helium-max_universal_ipa_ui_and_cinema_v2.md`
+- [ ] Push `main` so `.github/workflows/build-runtime.yml` compiles `MetalRTX v0.4.2` (`@executable_path/Frameworks/MetalRTX.dylib`) on `macos-15-intel`
+- [ ] Inject `build/MetalRTX-v0.4.2.ipa` via `~/mc_re/venv/bin/python scripts/inject_dylib.py --ipa <input.ipa> --dylib <MetalRTX.dylib> --version v0.4.2` and test in LiveContainer + standalone sideloader (AltStore/SideStore/ESign/Sideloadly/iLoader)
 
 ## Phase 1 — Runtime Containment & Instrumentation (CORE DONE IN `v0.3`)
 
@@ -165,7 +191,7 @@
 
 ## Exact Next Step
 
-**Build & device-test `MetalRTX v0.4.1` on A16 (`iPad15,7`):**
-1. Push `main` so `.github/workflows/build-runtime.yml` builds `MetalRTX-arm64-dylib` (`v0.4.1`) on `macos-15-intel`; download `MetalRTX.dylib`.
-2. Run `python3 scripts/inject_dylib.py --ipa <input.ipa> --dylib <MetalRTX.dylib> --version v0.4.1` to create `build/MetalRTX-v0.4.1.ipa`.
-3. Transfer via **LocalSend → LiveContainer**, verify `Built-in ▾` pack picker opens on single tap, `Bloom` label has zero top clipping, switch `Built-in` ↔ `MetalRTX Cinema`, check `Documents/metalrtx_debug.txt` pack scan log, and confirm live `viewProj`/`frameTimeCounter` drive `MetalRTX_Cinema` ripples & effects cleanly.
+**Build & device-test `MetalRTX v0.4.2`:**
+1. Push `main` (`git push origin main`) so `.github/workflows/build-runtime.yml` builds `MetalRTX-arm64-dylib` (`v0.4.2`, install name `@executable_path/Frameworks/MetalRTX.dylib`) on `macos-15-intel`; download `MetalRTX.dylib`.
+2. Run `~/mc_re/venv/bin/python scripts/inject_dylib.py --ipa <input.ipa> --dylib <MetalRTX.dylib> --version v0.4.2` to create `build/MetalRTX-v0.4.2.ipa` (auto-verified with `lief`, `plistlib`, and `zipfile`).
+3. Transfer via **LocalSend** to **LiveContainer** (and optionally **SideStore / AltStore / Sideloadly / iLoader / ESign**), confirm `MetalRTX_Cinema` v2.0.0 auto-activates on launch with SSAO, warm/cool lighting, reflective water, god rays, draggable `MRTX · FPS` pill, reliable inline pack & profile switching, and `Documents/metalrtx_debug.txt` logs.

@@ -1,11 +1,13 @@
 // MRTXPackManager.mm — Universal Native Metal `.mclpack` Loader, Async Compiler,
-// MTLBinaryArchive Caching & Reference MetalRTX_Cinema.mclpack Auto-Installer (v0.4).
+// MTLBinaryArchive Caching & Bundled MetalRTX_Cinema v2.0.0 Reference Pack (v0.4.2).
 //
-// Strictly ARC-safe, zero non-trivial C++ global constructors, zero UI-thread stalls.
+// Strictly ARC-safe, zero non-trivial C++ global constructors, zero UI-thread stalls,
+// sandbox-relative paths via NSSearchPathForDirectoriesInDomains only.
 
 #import "MRTXPackManager.h"
 #import "MetalRTXShaders.h"
 
+#import <QuartzCore/QuartzCore.h>
 #import <os/lock.h>
 #include <cstdint>
 #include <cstring>
@@ -23,126 +25,105 @@
 @end
 
 // ---------------------------------------------------------------------------
-// Reference Native Pack: MetalRTX_Cinema.mclpack (auto-installed on launch)
+// Reference Native Pack: MetalRTX_Cinema.mclpack v2.0.0
 // ---------------------------------------------------------------------------
 
+static NSString *const kRefPackId         = @"MetalRTX_Cinema";
 static NSString *const kRefPackFolderName = @"MetalRTX_Cinema.mclpack";
-static NSString *const kRefPackVersion    = @"1.0.0";
+static NSString *const kRefPackVersion    = @"2.0.0";
 
 static const char *const kRefCinemaManifestJSON = R"JSON({
   "name": "MetalRTX Cinema",
   "author": "MetalRTX",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "format_version": 1,
   "type": "native_metal",
   "profiles": {
     "Low": {
-      "gtao_enabled": false,
+      "ssao_taps": 4,
+      "godray_taps": 0,
       "water_fx_enabled": false,
-      "bloom_strength": 0.18,
-      "fog_density": 0.25,
-      "gtao_strength": 0.0,
-      "water_reflect": 0.0,
+      "bloom_strength": 0.22,
       "exposure": 1.05,
-      "vibrance": 0.16
+      "shadow_depth": 0.38,
+      "water_reflect": 0.0,
+      "god_rays": 0.0,
+      "fog_density": 0.30,
+      "vibrance": 0.20
     },
     "Medium": {
-      "gtao_enabled": true,
-      "water_fx_enabled": false,
-      "bloom_strength": 0.32,
-      "fog_density": 0.35,
-      "gtao_strength": 0.32,
-      "water_reflect": 0.0,
-      "exposure": 1.06,
-      "vibrance": 0.22
+      "ssao_taps": 8,
+      "godray_taps": 8,
+      "water_fx_enabled": true,
+      "bloom_strength": 0.34,
+      "exposure": 1.07,
+      "shadow_depth": 0.48,
+      "water_reflect": 0.58,
+      "god_rays": 0.38,
+      "fog_density": 0.38,
+      "vibrance": 0.24
     },
     "High": {
-      "gtao_enabled": true,
+      "ssao_taps": 12,
+      "godray_taps": 12,
       "water_fx_enabled": true,
-      "bloom_strength": 0.40,
-      "fog_density": 0.42,
-      "gtao_strength": 0.45,
-      "water_reflect": 0.55,
+      "bloom_strength": 0.42,
       "exposure": 1.08,
-      "vibrance": 0.26
+      "shadow_depth": 0.55,
+      "water_reflect": 0.72,
+      "god_rays": 0.52,
+      "fog_density": 0.42,
+      "vibrance": 0.28
     },
     "Ultra": {
-      "gtao_enabled": true,
+      "ssao_taps": 16,
+      "godray_taps": 16,
       "water_fx_enabled": true,
-      "bloom_strength": 0.55,
-      "fog_density": 0.52,
-      "gtao_strength": 0.62,
-      "water_reflect": 0.78,
+      "bloom_strength": 0.56,
       "exposure": 1.10,
-      "vibrance": 0.30
+      "shadow_depth": 0.68,
+      "water_reflect": 0.86,
+      "god_rays": 0.68,
+      "fog_density": 0.50,
+      "vibrance": 0.32
     }
   },
   "options": [
     {
-      "id": "gtao_enabled",
-      "label": "GTAO Contact Shadows",
-      "category": "Lighting",
-      "type": "bool",
-      "default": true,
+      "id": "ssao_taps",
+      "label": "SSAO Taps",
+      "category": "Quality",
+      "type": "int",
+      "default": 12,
+      "min": 4,
+      "max": 16,
+      "step": 4,
+      "hidden": true,
       "binding": "constant",
       "slot": 0
+    },
+    {
+      "id": "godray_taps",
+      "label": "God Ray Samples",
+      "category": "Quality",
+      "type": "int",
+      "default": 12,
+      "min": 0,
+      "max": 16,
+      "step": 4,
+      "hidden": true,
+      "binding": "constant",
+      "slot": 1
     },
     {
       "id": "water_fx_enabled",
-      "label": "Water Fresnel & Ripples",
-      "category": "Water",
+      "label": "Water Reflections",
+      "category": "Quality",
       "type": "bool",
       "default": true,
+      "hidden": true,
       "binding": "constant",
-      "slot": 1
-    },
-    {
-      "id": "bloom_strength",
-      "label": "Bloom Strength",
-      "category": "Atmosphere",
-      "type": "float",
-      "default": 0.40,
-      "min": 0.0,
-      "max": 1.5,
-      "step": 0.01,
-      "binding": "uniform",
-      "slot": 0
-    },
-    {
-      "id": "fog_density",
-      "label": "Atmospheric Fog",
-      "category": "Atmosphere",
-      "type": "float",
-      "default": 0.42,
-      "min": 0.0,
-      "max": 1.5,
-      "step": 0.01,
-      "binding": "uniform",
-      "slot": 1
-    },
-    {
-      "id": "gtao_strength",
-      "label": "AO Strength",
-      "category": "Lighting",
-      "type": "float",
-      "default": 0.45,
-      "min": 0.0,
-      "max": 1.0,
-      "step": 0.01,
-      "binding": "uniform",
       "slot": 2
-    },
-    {
-      "id": "water_reflect",
-      "label": "Water Reflections",
-      "category": "Water",
-      "type": "float",
-      "default": 0.55,
-      "min": 0.0,
-      "max": 1.0,
-      "step": 0.01,
-      "binding": "uniform",
-      "slot": 3
     },
     {
       "id": "exposure",
@@ -154,6 +135,54 @@ static const char *const kRefCinemaManifestJSON = R"JSON({
       "max": 1.8,
       "step": 0.01,
       "binding": "uniform",
+      "slot": 0
+    },
+    {
+      "id": "shadow_depth",
+      "label": "Shadow Depth",
+      "category": "Lighting",
+      "type": "float",
+      "default": 0.55,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "binding": "uniform",
+      "slot": 1
+    },
+    {
+      "id": "water_reflect",
+      "label": "Water Reflections",
+      "category": "Water",
+      "type": "float",
+      "default": 0.72,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "binding": "uniform",
+      "slot": 2
+    },
+    {
+      "id": "god_rays",
+      "label": "God Rays",
+      "category": "Atmosphere",
+      "type": "float",
+      "default": 0.52,
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.01,
+      "binding": "uniform",
+      "slot": 3
+    },
+    {
+      "id": "fog_density",
+      "label": "Atmospheric Fog",
+      "category": "Atmosphere",
+      "type": "float",
+      "default": 0.42,
+      "min": 0.0,
+      "max": 1.5,
+      "step": 0.01,
+      "binding": "uniform",
       "slot": 4
     },
     {
@@ -161,12 +190,25 @@ static const char *const kRefCinemaManifestJSON = R"JSON({
       "label": "Vibrance",
       "category": "Color",
       "type": "float",
-      "default": 0.26,
+      "default": 0.28,
       "min": 0.0,
       "max": 1.0,
       "step": 0.01,
       "binding": "uniform",
       "slot": 5
+    },
+    {
+      "id": "bloom_strength",
+      "label": "Bloom Strength",
+      "category": "Atmosphere",
+      "type": "float",
+      "default": 0.42,
+      "min": 0.0,
+      "max": 1.5,
+      "step": 0.01,
+      "hidden": true,
+      "binding": "uniform",
+      "slot": 6
     }
   ],
   "passes": [
@@ -191,11 +233,21 @@ static const char *const kRefCinemaManifestJSON = R"JSON({
       "is_final": false
     },
     {
+      "name": "ssao_godrays",
+      "shader_file": "shaders.metal",
+      "fragment_function": "cinema_ssao_godrays_fs",
+      "scale": 0.5,
+      "inputs": ["colortex0", "colortex1", "depthtex0"],
+      "output": "fx_half",
+      "pixel_format": "rgba16f",
+      "is_final": false
+    },
+    {
       "name": "cinema_composite",
       "shader_file": "shaders.metal",
       "fragment_function": "cinema_composite_fs",
       "scale": 1.0,
-      "inputs": ["colortex0", "colortex1", "depthtex0", "depthtex1", "bloom_blurred"],
+      "inputs": ["colortex0", "colortex1", "depthtex0", "depthtex1", "bloom_blurred", "fx_half"],
       "output": "final",
       "pixel_format": "bgra8",
       "is_final": true
@@ -207,8 +259,10 @@ static const char *const kRefCinemaShadersMSL = R"MSL(
 #include <metal_stdlib>
 using namespace metal;
 
-constant bool kGTAOEnabled [[function_constant(0)]];
-constant bool kWaterFXEnabled [[function_constant(1)]];
+// Compile-time specialization driven by manifest profile (Low / Medium / High / Ultra).
+constant int kSSAOTaps [[function_constant(0)]];
+constant int kGodRayTaps [[function_constant(1)]];
+constant bool kWaterFXEnabled [[function_constant(2)]];
 
 struct MRTXFrameUniforms {
     float2 resolution;
@@ -247,17 +301,29 @@ vertex FullscreenOut mrtx_fullscreen_vs(uint vid [[vertex_id]]) {
     return out;
 }
 
+static inline float3 safeRGB(float3 c) {
+    float r = isfinite(c.r) ? c.r : 0.0;
+    float g = isfinite(c.g) ? c.g : 0.0;
+    float b = isfinite(c.b) ? c.b : 0.0;
+    return clamp(float3(r, g, b), 0.0, 1.0);
+}
+
+static inline float3 safeNormalize(float3 v, float3 fallback) {
+    float lenSq = dot(v, v);
+    return (lenSq > 1e-8) ? (v * rsqrt(lenSq)) : fallback;
+}
+
 static inline float3 srgbToLinear(float3 c) {
     c = max(c, 0.0);
     float3 lo = c / 12.92;
-    float3 hi = pow((c + 0.055) / 1.055, float3(2.4));
+    float3 hi = pow(max((c + 0.055) / 1.055, float3(0.0)), float3(2.4));
     return select(hi, lo, c <= 0.04045);
 }
 
 static inline float3 linearToSrgb(float3 c) {
     c = clamp(c, 0.0, 1.0);
     float3 lo = c * 12.92;
-    float3 hi = 1.055 * pow(c, float3(1.0 / 2.4)) - 0.055;
+    float3 hi = 1.055 * pow(max(c, float3(0.0)), float3(1.0 / 2.4)) - 0.055;
     return select(hi, lo, c <= 0.0031308);
 }
 
@@ -266,23 +332,91 @@ static inline float luma(float3 c) {
 }
 
 static inline float normDepth(float rawD, float isRev) {
-    return (isRev > 0.5) ? (1.0 - rawD) : rawD;
+    float d = clamp(rawD, 0.0, 1.0);
+    return (isRev > 0.5) ? (1.0 - d) : d;
 }
 
 static inline float linearDepth(float nd, float nearP, float farP) {
-    return (nearP * farP) / max(farP - nd * (farP - nearP), 1e-4);
+    float safeNear = max(nearP, 0.01);
+    float safeFar = max(farP, safeNear + 1.0);
+    float denom = max(safeFar - nd * (safeFar - safeNear), 1e-4);
+    return clamp((safeNear * safeFar) / denom, safeNear, safeFar);
 }
 
-static inline float3 softFilmic(float3 x) {
+static inline float3 reconstructViewPos(float2 uv, float rawD, constant MRTXFrameUniforms &u) {
+    float nd = normDepth(rawD, u.isReversedZ);
+    float z = linearDepth(nd, u.nearPlane, u.farPlane);
+    float aspect = max(u.resolution.x, 1.0) / max(u.resolution.y, 1.0);
+    float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    const float tanHalfFov = 0.7002075; // 70 deg vertical FOV
+    return float3(ndc.x * tanHalfFov * aspect * z, ndc.y * tanHalfFov * z, z);
+}
+
+// Reconstruct crisp view-space normal using 4-tap depth cross (closer derivative avoids silhouette halos).
+static inline float3 reconstructNormal(float2 uv, float rawDC, depth2d<float> depthtex0, sampler nearSamp, constant MRTXFrameUniforms &u) {
+    float2 t = max(u.invResolution, float2(1e-5));
+    float3 pC = reconstructViewPos(uv, rawDC, u);
+    float3 pL = reconstructViewPos(clamp(uv + float2(-t.x, 0.0), 0.0, 1.0), depthtex0.sample(nearSamp, clamp(uv + float2(-t.x, 0.0), 0.0, 1.0)), u);
+    float3 pR = reconstructViewPos(clamp(uv + float2( t.x, 0.0), 0.0, 1.0), depthtex0.sample(nearSamp, clamp(uv + float2( t.x, 0.0), 0.0, 1.0)), u);
+    float3 pU = reconstructViewPos(clamp(uv + float2(0.0, -t.y), 0.0, 1.0), depthtex0.sample(nearSamp, clamp(uv + float2(0.0, -t.y), 0.0, 1.0)), u);
+    float3 pD = reconstructViewPos(clamp(uv + float2(0.0,  t.y), 0.0, 1.0), depthtex0.sample(nearSamp, clamp(uv + float2(0.0,  t.y), 0.0, 1.0)), u);
+
+    float3 dX = (abs(pR.z - pC.z) < abs(pC.z - pL.z)) ? (pR - pC) : (pC - pL);
+    float3 dY = (abs(pD.z - pC.z) < abs(pC.z - pU.z)) ? (pD - pC) : (pC - pU);
+    // Right-handed view space (+X right, +Y up, +Z away from camera):
+    // cross(dX, dY) yields upward normals on ground (+Y) and camera-facing normals on walls (-Z).
+    return safeNormalize(cross(dX, dY), float3(0.0, 1.0, 0.0));
+}
+
+// Interleaved gradient noise (fast, alias-free temporal/spatial rotation).
+static inline float interleavedGradientNoise(float2 posPx) {
+    return fract(52.9829189 * fract(dot(posPx, float2(0.06711056, 0.00583715))));
+}
+
+// Smooth 2D value noise for animated dual-octave water FBM waves.
+static inline float hash21(float2 p) {
+    p = fract(p * float2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+static inline float valueNoise(float2 p) {
+    float2 i = floor(p);
+    float2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + float2(1.0, 0.0));
+    float c = hash21(i + float2(0.0, 1.0));
+    float d = hash21(i + float2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+static inline float waterHeightFBM(float2 p, float t) {
+    float h = 0.0;
+    h += valueNoise(p * 1.10 + float2( t * 0.48,  t * 0.24)) * 0.52;
+    h += valueNoise(p * 2.35 + float2(-t * 0.62,  t * 0.35)) * 0.30;
+    h += valueNoise(p * 4.70 + float2( t * 0.85, -t * 0.54)) * 0.18;
+    return h;
+}
+
+// Lifted-toe ACES Filmic tonemapper: rich warm highlights + zero crushed blacks.
+static inline float3 cinemaACES(float3 x) {
     x = max(x, 0.0);
-    const float knee = 0.70;
-    const float head = 1.0 - knee;
-    float3 ex = max(x - knee, 0.0);
-    float3 rolled = knee + head * (ex / (ex + head));
-    float3 m = select(rolled, x, x <= knee);
-    float peak = max(m.r, max(m.g, m.b));
-    float desat = smoothstep(0.68, 1.05, peak) * 0.16;
-    return clamp(mix(m, float3(luma(m)), desat), 0.0, 1.0);
+    // Gentle lifted shadow toe prevents dirt/caves from crushing to pure black.
+    float3 lifted = x + 0.012 * (1.0 - exp(-x * 8.0));
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    float3 mapped = (lifted * (a * lifted + b)) / max(lifted * (c * lifted + d) + e, float3(1e-4));
+    // Soft blend with linear-shoulder curve keeps dark foliage/wood natural and readable.
+    float3 soft = x / max(1.0 + x * 0.55, float3(1e-4));
+    float3 out = mix(soft, mapped, 0.58);
+    // Slight highlight desaturation prevents neon clipping.
+    float peak = max(out.r, max(out.g, out.b));
+    float desat = smoothstep(0.72, 1.08, peak) * 0.16;
+    return clamp(mix(out, float3(luma(out)), desat), 0.0, 1.0);
 }
 
 static inline float3 vibranceLinear(float3 c, float amount) {
@@ -290,10 +424,11 @@ static inline float3 vibranceLinear(float3 c, float amount) {
     float mx = max(c.r, max(c.g, c.b));
     float mn = min(c.r, min(c.g, c.b));
     float sat = clamp((mx - mn) / max(mx, 1e-4), 0.0, 1.0);
-    float guard = smoothstep(0.02, 0.18, l);
+    float guard = smoothstep(0.015, 0.16, l);
     return max(mix(float3(l), c, 1.0 + amount * (1.0 - sat * sat) * guard), 0.0);
 }
 
+// Pass 1: Extract bright highlights (sun, clouds, torches, lava) at half res.
 fragment float4 cinema_bloom_extract_fs(
     FullscreenOut in [[stage_in]],
     texture2d<float> colortex0 [[texture(0)]],
@@ -302,77 +437,142 @@ fragment float4 cinema_bloom_extract_fs(
     sampler nearSamp [[sampler(1)]],
     constant MRTXFrameUniforms &u [[buffer(0)]]
 ) {
-    float2 o = u.invResolution * 0.75;
+    float2 o = max(u.invResolution, float2(1e-5)) * 0.75;
     float3 c = (
-        srgbToLinear(colortex0.sample(linSamp, in.uv + float2(-o.x, -o.y)).rgb) +
-        srgbToLinear(colortex0.sample(linSamp, in.uv + float2( o.x, -o.y)).rgb) +
-        srgbToLinear(colortex0.sample(linSamp, in.uv + float2(-o.x,  o.y)).rgb) +
-        srgbToLinear(colortex0.sample(linSamp, in.uv + float2( o.x,  o.y)).rgb)
+        srgbToLinear(colortex0.sample(linSamp, clamp(in.uv + float2(-o.x, -o.y), 0.0, 1.0)).rgb) +
+        srgbToLinear(colortex0.sample(linSamp, clamp(in.uv + float2( o.x, -o.y), 0.0, 1.0)).rgb) +
+        srgbToLinear(colortex0.sample(linSamp, clamp(in.uv + float2(-o.x,  o.y), 0.0, 1.0)).rgb) +
+        srgbToLinear(colortex0.sample(linSamp, clamp(in.uv + float2( o.x,  o.y), 0.0, 1.0)).rgb)
     ) * 0.25;
 
     float d = normDepth(depthtex0.sample(nearSamp, in.uv), u.isReversedZ);
-    bool isSky = (d >= 0.999995);
-    float thr = isSky ? 0.82 : 0.64;
-    float knee = 0.24;
+    bool isSky = (d >= 0.9995);
+    float thr = isSky ? 0.78 : 0.60;
+    float knee = 0.26;
     float br = max(c.r, max(c.g, c.b));
     float soft = clamp(br - thr + knee, 0.0, 2.0 * knee);
-    soft = (soft * soft) / (4.0 * knee);
+    soft = (soft * soft) / max(4.0 * knee, 1e-5);
     float contrib = max(soft, br - thr) / max(br, 1e-5);
-    float3 bright = c * contrib * (isSky ? 0.6 : 1.0);
-    return float4(min(bright, float3(3.0)), 1.0);
+    float3 bright = c * contrib * (isSky ? 0.72 : 1.05);
+    return float4(clamp(bright, 0.0, 3.2), 1.0);
 }
 
+// Pass 2: Soft tent blur at half res.
 fragment float4 cinema_bloom_blur_fs(
     FullscreenOut in [[stage_in]],
     texture2d<float> bloomHalf [[texture(0)]],
     sampler linSamp [[sampler(0)]],
     constant MRTXFrameUniforms &u [[buffer(0)]]
 ) {
-    float2 t = u.invResolution * 2.5;
+    float2 t = max(u.invResolution, float2(1e-5)) * 2.75;
     float3 sum = bloomHalf.sample(linSamp, in.uv).rgb * 4.0;
-    sum += bloomHalf.sample(linSamp, in.uv + float2(-t.x, -t.y)).rgb * 2.0;
-    sum += bloomHalf.sample(linSamp, in.uv + float2( t.x, -t.y)).rgb * 2.0;
-    sum += bloomHalf.sample(linSamp, in.uv + float2(-t.x,  t.y)).rgb * 2.0;
-    sum += bloomHalf.sample(linSamp, in.uv + float2( t.x,  t.y)).rgb * 2.0;
-    sum += bloomHalf.sample(linSamp, in.uv + float2(-t.x * 2.0, 0.0)).rgb;
-    sum += bloomHalf.sample(linSamp, in.uv + float2( t.x * 2.0, 0.0)).rgb;
-    sum += bloomHalf.sample(linSamp, in.uv + float2( 0.0, -t.y * 2.0)).rgb;
-    sum += bloomHalf.sample(linSamp, in.uv + float2( 0.0,  t.y * 2.0)).rgb;
-    return float4(sum * (1.0 / 16.0), 1.0);
+    sum += bloomHalf.sample(linSamp, clamp(in.uv + float2(-t.x, -t.y), 0.0, 1.0)).rgb * 2.0;
+    sum += bloomHalf.sample(linSamp, clamp(in.uv + float2( t.x, -t.y), 0.0, 1.0)).rgb * 2.0;
+    sum += bloomHalf.sample(linSamp, clamp(in.uv + float2(-t.x,  t.y), 0.0, 1.0)).rgb * 2.0;
+    sum += bloomHalf.sample(linSamp, clamp(in.uv + float2( t.x,  t.y), 0.0, 1.0)).rgb * 2.0;
+    sum += bloomHalf.sample(linSamp, clamp(in.uv + float2(-t.x * 2.0, 0.0), 0.0, 1.0)).rgb;
+    sum += bloomHalf.sample(linSamp, clamp(in.uv + float2( t.x * 2.0, 0.0), 0.0, 1.0)).rgb;
+    sum += bloomHalf.sample(linSamp, clamp(in.uv + float2( 0.0, -t.y * 2.0), 0.0, 1.0)).rgb;
+    sum += bloomHalf.sample(linSamp, clamp(in.uv + float2( 0.0,  t.y * 2.0), 0.0, 1.0)).rgb;
+    return float4(clamp(sum * (1.0 / 16.0), 0.0, 3.2), 1.0);
 }
 
-static inline float computeGTAO(
-    float2 uv,
-    float viewZ,
-    float3 normal,
-    depth2d<float> depthtex0,
-    sampler nearSamp,
-    constant MRTXFrameUniforms &u
+// Pass 3 (Half-res): Interleaved-gradient-noise rotated-kernel SSAO (.r)
+//                    + radial volumetric sun shafts / god rays (.gba).
+fragment float4 cinema_ssao_godrays_fs(
+    FullscreenOut in [[stage_in]],
+    texture2d<float> colortex0 [[texture(0)]],
+    texture2d<float> colortex1 [[texture(1)]],
+    depth2d<float> depthtex0 [[texture(2)]],
+    sampler linSamp [[sampler(0)]],
+    sampler nearSamp [[sampler(1)]],
+    constant MRTXFrameUniforms &u [[buffer(0)]]
 ) {
-    const float2 dirs[8] = {
-        float2( 1.0,  0.0), float2(-1.0,  0.0),
-        float2( 0.0,  1.0), float2( 0.0, -1.0),
-        float2( 0.707,  0.707), float2(-0.707,  0.707),
-        float2( 0.707, -0.707), float2(-0.707, -0.707)
-    };
-    float radiusPx = clamp(24.0 / max(viewZ * 0.25, 0.5), 2.5, 16.0);
-    float occ = 0.0;
-    for (int i = 0; i < 8; ++i) {
-        float2 suv = clamp(uv + dirs[i] * radiusPx * u.invResolution, 0.0, 1.0);
-        float sd = normDepth(depthtex0.sample(nearSamp, suv), u.isReversedZ);
-        float sz = linearDepth(sd, u.nearPlane, u.farPlane);
-        float dz = viewZ - sz;
-        // Contact shadow band: nearby occluders gently darken creases without halos.
-        float rangeCheck = smoothstep(2.8, 0.25, abs(dz));
-        float hit = smoothstep(0.03, 0.35, dz) * rangeCheck;
-        occ += hit;
+    float rawD = depthtex0.sample(nearSamp, in.uv);
+    float nd = normDepth(rawD, u.isReversedZ);
+    bool isSky = (nd >= 0.9995);
+
+    float ao = 1.0;
+    int ssaoN = max(kSSAOTaps, 4);
+    if (!isSky && ssaoN > 0) {
+        float3 pC = reconstructViewPos(in.uv, rawD, u);
+        float3 nC = reconstructNormal(in.uv, rawD, depthtex0, nearSamp, u);
+        float viewZ = pC.z;
+
+        float2 pxPos = in.uv * max(u.resolution, float2(1.0));
+        float angle = interleavedGradientNoise(pxPos) * 6.2831853;
+        float ca = cos(angle);
+        float sa = sin(angle);
+        float2x2 rot = float2x2(ca, -sa, sa, ca);
+
+        float radiusPx = clamp(28.0 / max(viewZ * 0.22, 0.45), 3.0, 22.0);
+        float occ = 0.0;
+        float invN = 1.0 / max(float(ssaoN), 1.0);
+        for (int i = 0; i < ssaoN; ++i) {
+            float fi = (float(i) + 0.5) * invN;
+            float theta = fi * 6.2831853 * 2.0;
+            float ring = sqrt(fi);
+            float2 dir = rot * (float2(cos(theta), sin(theta)) * ring);
+            float2 suv = clamp(in.uv + dir * radiusPx * max(u.invResolution, float2(1e-5)), 0.0, 1.0);
+            float sd = depthtex0.sample(nearSamp, suv);
+            float snd = normDepth(sd, u.isReversedZ);
+            if (snd >= 0.9995) continue;
+
+            float3 pS = reconstructViewPos(suv, sd, u);
+            float3 delta = pS - pC;
+            float dist = length(delta);
+            if (dist < 1e-4) continue;
+
+            float dz = pC.z - pS.z;
+            // Bilateral depth falloff keeps creases crisp without dark silhouette halos.
+            float rangeFalloff = smoothstep(3.4, 0.18, abs(dz));
+            float hemi = clamp(dot(nC, delta / max(dist, 1e-4)) - 0.12, 0.0, 1.0);
+            float contact = smoothstep(0.02, 0.45, dz);
+            occ += max(hemi * 0.85, contact * 0.65) * rangeFalloff;
+        }
+        ao = clamp(1.0 - (occ * invN) * 1.45, 0.22, 1.0);
+        // Smooth distance fade toward horizon so distant terrain stays clean.
+        ao = mix(1.0, ao, smoothstep(140.0, 18.0, viewZ));
     }
-    occ = occ * (1.0 / 8.0);
-    // Modulate slightly by upward/crevice normal orientation for subtle grounding.
-    float normalFactor = mix(1.0, 0.75, clamp(abs(normal.z), 0.0, 1.0));
-    return clamp(1.0 - occ * normalFactor, 0.25, 1.0);
+
+    // Radial screen-space volumetric sun shafts (compiled out cleanly on Low when kGodRayTaps == 0).
+    float3 rays = float3(0.0);
+    if (kGodRayTaps > 0) {
+        // Warm elevated sun position anchored cleanly in upper sky quadrant.
+        float2 sunUV = float2(0.72, 0.22);
+        float2 deltaUV = (sunUV - in.uv) / max(float(kGodRayTaps), 1.0);
+        deltaUV *= 0.82;
+        float jitter = interleavedGradientNoise(in.uv * max(u.resolution, float2(1.0)) + 17.3);
+        float2 sUV = in.uv + deltaUV * jitter;
+
+        float decay = 1.0;
+        float accum = 0.0;
+        for (int i = 0; i < kGodRayTaps; ++i) {
+            sUV += deltaUV;
+            float2 cuv = clamp(sUV, 0.0, 1.0);
+            float sd = normDepth(depthtex0.sample(nearSamp, cuv), u.isReversedZ);
+            if (sd >= 0.9995) {
+                float3 skyC = srgbToLinear(colortex0.sample(linSamp, cuv).rgb);
+                float lum = clamp(luma(skyC), 0.0, 1.5);
+                accum += lum * decay;
+            }
+            decay *= 0.90;
+        }
+        accum /= max(float(kGodRayTaps), 1.0);
+        float sunDist = length(in.uv - sunUV);
+        float radial = exp(-pow(max(sunDist * 1.55, 0.0), 1.7));
+        float3 shaftTint = float3(1.0, 0.83, 0.56);
+        rays = shaftTint * clamp(accum * radial * 1.55, 0.0, 1.25);
+    }
+
+    return float4(ao, rays.r, rays.g, rays.b);
 }
 
+// Pass 4 (Full-res final composite):
+//   - Bilateral SSAO upsample + warm sun / cool ambient split lighting
+//   - Dual-path animated reflective water (depth-mask + chroma/normal fallback)
+//   - Rayleigh/Mie sky gradient, golden sun halo, volumetric god rays, atmospheric haze
+//   - Bloom + lifted-toe ACES filmic + clean vibrance + NaN-safe sRGB output
 fragment float4 cinema_composite_fs(
     FullscreenOut in [[stage_in]],
     texture2d<float> colortex0 [[texture(0)]],
@@ -380,91 +580,170 @@ fragment float4 cinema_composite_fs(
     depth2d<float> depthtex0 [[texture(2)]],
     texture2d<float> depthtex1 [[texture(3)]],
     texture2d<float> bloomTex [[texture(4)]],
+    texture2d<float> fxHalfTex [[texture(5)]],
     sampler linSamp [[sampler(0)]],
     sampler nearSamp [[sampler(1)]],
     constant MRTXFrameUniforms &u [[buffer(0)]]
 ) {
-    float bloomStrength = u.customParams[0];
-    float fogDensity    = u.customParams[1];
-    float gtaoStrength  = u.customParams[2];
-    float waterReflect  = u.customParams[3];
-    float exposure      = u.customParams[4];
-    float vibrance      = u.customParams[5];
+    float exposure      = clamp(u.customParams[0], 0.5, 1.8);
+    float shadowDepth   = clamp(u.customParams[1], 0.0, 1.0);
+    float waterReflect  = clamp(u.customParams[2], 0.0, 1.0);
+    float godRaysAmt    = clamp(u.customParams[3], 0.0, 1.0);
+    float fogDensity    = clamp(u.customParams[4], 0.0, 1.5);
+    float vibrance      = clamp(u.customParams[5], 0.0, 1.0);
+    float bloomStrength = clamp(u.customParams[6], 0.0, 1.5);
 
     float rawD0 = depthtex0.sample(nearSamp, in.uv);
     float rawD1 = depthtex1.sample(nearSamp, in.uv).r;
     float nd0 = normDepth(rawD0, u.isReversedZ);
     float nd1 = normDepth(rawD1, u.isReversedZ);
-    bool isSky = (nd0 >= 0.999995);
+    bool isSky = (nd0 >= 0.9995);
 
-    float4 nw = colortex1.sample(linSamp, in.uv);
-    float3 normal = normalize(nw.xyz + float3(0.0, 0.0, 1e-4));
-    float waterMask = nw.w;
-
-    float3 src = srgbToLinear(colortex0.sample(linSamp, in.uv).rgb);
     float viewZ = linearDepth(nd0, u.nearPlane, u.farPlane);
+    float opaqueZ = linearDepth(nd1, u.nearPlane, u.farPlane);
+    float3 src = srgbToLinear(colortex0.sample(linSamp, in.uv).rgb);
 
-    // 1. Depth-normal GTAO contact shadows (compile-time specialized via function_constant(0)).
-    if (kGTAOEnabled && !isSky && gtaoStrength > 0.01 && waterMask < 0.5) {
-        float ao = computeGTAO(in.uv, viewZ, normal, depthtex0, nearSamp, u);
-        float aoMix = mix(1.0, ao, clamp(gtaoStrength, 0.0, 1.0) * smoothstep(90.0, 18.0, viewZ));
-        src *= aoMix;
+    // Crisp reconstructed normal (4-tap depth cross prevents edge halos across blocks).
+    float3 normal = isSky ? float3(0.0, 0.0, 1.0) : reconstructNormal(in.uv, rawD0, depthtex0, nearSamp, u);
+    float4 nw = colortex1.sample(linSamp, in.uv);
+
+    // Bilateral edge-aware upsample of half-res SSAO (.r) & volumetric god rays (.gba).
+    float2 ht = max(u.invResolution * 2.0, float2(1e-5));
+    float2 offsets[4] = {
+        float2(-ht.x, 0.0), float2(ht.x, 0.0),
+        float2(0.0, -ht.y), float2(0.0, ht.y)
+    };
+    float aoSum = fxHalfTex.sample(linSamp, in.uv).r;
+    float3 raySum = fxHalfTex.sample(linSamp, in.uv).gba;
+    float wSum = 1.0;
+    if (!isSky) {
+        for (int i = 0; i < 4; ++i) {
+            float2 suv = clamp(in.uv + offsets[i], 0.0, 1.0);
+            float sZ = linearDepth(normDepth(depthtex0.sample(nearSamp, suv), u.isReversedZ), u.nearPlane, u.farPlane);
+            float w = exp(-abs(sZ - viewZ) * 0.45);
+            float4 fxS = fxHalfTex.sample(linSamp, suv);
+            aoSum += fxS.r * w;
+            raySum += fxS.gba * w;
+            wSum += w;
+        }
     }
+    float ao = clamp(aoSum / max(wSum, 1e-4), 0.22, 1.0);
+    float3 godRays = max(raySum / max(wSum, 1e-4), float3(0.0));
 
-    // 2. Animated water Fresnel reflections & subtle depth-aware ripples (function_constant(1)).
-    if (kWaterFXEnabled && !isSky && waterMask > 0.5 && waterReflect > 0.01) {
-        float opaqueZ = linearDepth(nd1, u.nearPlane, u.farPlane);
-        float waterThickness = clamp((opaqueZ - viewZ) * 0.25, 0.0, 1.0);
-        float t = u.frameTimeCounter;
-        float2 p = in.uv * float2(26.0, 18.0);
-        float waveA = sin(p.x * 1.7 + p.y * 0.9 + t * 2.1);
-        float waveB = cos(p.x * 0.8 - p.y * 2.1 - t * 1.6);
-        float2 ripple = float2(waveA, waveB) * (0.0022 + 0.0028 * waterThickness);
+    // Adaptive scene daylight probe keeps caves & night naturally moody.
+    float3 probeA = srgbToLinear(colortex0.sample(linSamp, float2(0.5, 0.14)).rgb);
+    float3 probeB = srgbToLinear(colortex0.sample(linSamp, float2(0.5, 0.26)).rgb);
+    float3 sampledSky = mix(probeA, probeB, 0.5);
+    float sceneLight = clamp(luma(sampledSky) * 1.45, 0.08, 1.25);
 
-        float3 viewDir = normalize(float3(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0, -1.6));
-        float3 rippleN = normalize(normal + float3(ripple.x * 26.0, ripple.y * 26.0, 0.0));
-        float ndotv = clamp(abs(dot(rippleN, viewDir)), 0.0, 1.0);
-        float fresnel = 0.06 + 0.94 * pow(1.0 - ndotv, 4.0);
+    // 1. Lush Rayleigh/Mie sky gradient & warm golden sun halo.
+    float2 sunUV = float2(0.72, 0.22);
+    float3 rayleighZenith = float3(0.14, 0.36, 0.82) * sceneLight;
+    float3 mieHorizon = float3(0.86, 0.80, 0.72) * sceneLight;
+    float horizonT = clamp(pow(max(in.uv.y * 1.65, 0.0), 1.35), 0.0, 1.0);
+    float3 atmoSky = mix(rayleighZenith, mieHorizon, horizonT);
+    float sunDot = exp(-pow(max(length(in.uv - sunUV) * 2.4, 0.0), 1.5));
+    atmoSky += float3(1.0, 0.78, 0.45) * (sunDot * 0.42 * sceneLight);
 
-        float2 reflUV = clamp(float2(in.uv.x, 1.0 - in.uv.y) + ripple, 0.0, 1.0);
-        float3 reflCol = srgbToLinear(colortex0.sample(linSamp, reflUV).rgb);
-        float3 skyProbe = mix(u.skyColor.rgb, reflCol, 0.55);
-        float mixAmt = clamp(fresnel * waterReflect * (0.35 + 0.65 * waterThickness), 0.0, 0.68);
-        src = mix(src, skyProbe, mixAmt);
-        // Subtle turquoise depth absorption tint.
-        src = mix(src, src * float3(0.76, 0.94, 1.04), waterThickness * 0.22);
-    }
+    if (isSky) {
+        // Blend MCPE clouds/sun/moon cleanly with lush Rayleigh/Mie scattering.
+        float cloudKeep = smoothstep(0.65, 0.98, max(src.r, max(src.g, src.b)));
+        src = mix(mix(src, atmoSky, 0.48), src * float3(1.04, 1.00, 0.95), cloudKeep * 0.72);
+    } else {
+        // 2. Robust dual-path water detection (pre-water depth diff + upward chroma fallback).
+        bool depthWater = (nw.w > 0.5) || ((nd1 - nd0) > 0.00010);
+        bool chromaWater = (!depthWater) &&
+                           (in.uv.y > 0.28) &&
+                           (abs(normal.y) > 0.42) &&
+                           (src.b > src.r * 1.15) &&
+                           (src.b > 0.05) &&
+                           ((src.b - src.r) > 0.035);
+        bool isWater = (depthWater || chromaWater);
 
-    // 3. Atmospheric distance fog.
-    if (fogDensity > 0.001) {
-        float3 fogCol = u.fogColor.rgb;
-        if (!isSky) {
-            float dNorm = max(viewZ - 14.0, 0.0);
-            float fogAmt = 1.0 - exp(-pow(dNorm * 0.0070, 1.25) * fogDensity);
-            src = mix(src, fogCol, clamp(fogAmt, 0.0, 0.72));
-        } else {
-            float band = exp(-pow(abs(in.uv.y - 0.52) * 5.2, 2.0));
-            src += fogCol * (band * 0.035 * fogDensity);
+        // 3. BSL/Complementary warm sunlight & cool ambient split + SSAO contact shadows.
+        float3 sunDir = safeNormalize(float3(0.46, 0.68, -0.56), float3(0.0, 0.8, 0.6));
+        float ndl = clamp(dot(normal, sunDir) * 0.5 + 0.5, 0.0, 1.0);
+        float aoApplied = mix(1.0, ao, clamp(shadowDepth * 1.15, 0.0, 1.0));
+        float3 warmSun = float3(1.10, 0.99, 0.86);
+        float3 coolShade = float3(0.76, 0.84, 1.04);
+        float3 splitTint = mix(coolShade, warmSun, ndl);
+        float splitAmt = clamp(0.18 + shadowDepth * 0.28, 0.0, 0.52);
+
+        if (!isWater) {
+            src *= mix(float3(1.0), splitTint, splitAmt * sceneLight);
+            src *= aoApplied;
+        }
+
+        // 4. Animated reflective water with dual-octave FBM waves & Beer-Lambert absorption.
+        if (kWaterFXEnabled && isWater && waterReflect > 0.01) {
+            float thickness = depthWater ? clamp((opaqueZ - viewZ) * 0.18, 0.08, 1.0) : 0.45;
+            float t = u.frameTimeCounter;
+            float2 waveCoord = in.uv * float2(20.0, 13.0) + float2(0.0, viewZ * 0.06);
+            float hC = waterHeightFBM(waveCoord, t);
+            float hX = waterHeightFBM(waveCoord + float2(0.14, 0.0), t);
+            float hY = waterHeightFBM(waveCoord + float2(0.0, 0.14), t);
+            float2 grad = float2(hX - hC, hY - hC) * (2.6 + 1.8 * thickness);
+
+            // Beer-Lambert depth absorption: clear turquoise shallows -> rich sapphire deep.
+            float3 absorption = exp(-float3(0.78, 0.30, 0.14) * (thickness * 1.8));
+            float3 shallowTint = float3(0.18, 0.58, 0.66) * sceneLight;
+            float3 deepTint = float3(0.03, 0.15, 0.30) * sceneLight;
+            src = mix(src * absorption, mix(shallowTint, deepTint, thickness), thickness * 0.36);
+
+            // Schlick Fresnel reflection of sky/horizon + screen-space flipped scene.
+            float3 waveN = safeNormalize(normal + float3(grad.x * 0.45, grad.y * 0.45, 0.0), normal);
+            float3 viewDir = safeNormalize(float3(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0, 1.6), float3(0.0, 0.0, 1.0));
+            float ndotv = clamp(abs(dot(waveN, viewDir)), 0.0, 1.0);
+            float fresnel = 0.08 + 0.92 * pow(max(1.0 - ndotv, 0.0), 4.0);
+
+            float2 reflUV = clamp(float2(in.uv.x, 1.0 - in.uv.y) + grad * 0.012, 0.0, 1.0);
+            float3 screenRefl = srgbToLinear(colortex0.sample(linSamp, reflUV).rgb);
+            float3 reflCol = mix(atmoSky, screenRefl, 0.42);
+            src = mix(src, reflCol, clamp(fresnel * waterReflect * 0.78, 0.0, 0.72));
+
+            // Crisp animated sun specular glints on wave crests.
+            float3 halfVec = safeNormalize(sunDir - viewDir, sunDir);
+            float spec = pow(max(dot(waveN, halfVec), 0.0), 56.0);
+            src += float3(1.0, 0.90, 0.68) * (spec * waterReflect * 0.95 * sceneLight);
+
+            // Subtle shoreline highlight where water meets opaque blocks.
+            if (depthWater) {
+                float foam = smoothstep(0.18, 0.015, thickness) * 0.22;
+                src = mix(src, float3(0.88, 0.95, 1.0) * sceneLight, foam);
+            }
+        }
+
+        // 5. Distance-based atmospheric haze blending terrain seamlessly into horizon glow.
+        if (fogDensity > 0.001) {
+            float dNorm = max(viewZ - 16.0, 0.0);
+            float fogAmt = 1.0 - exp(-pow(max(dNorm * 0.0052, 0.0), 1.30) * fogDensity);
+            fogAmt = clamp(fogAmt, 0.0, 0.72);
+            float3 horizonFog = mix(mieHorizon, u.fogColor.rgb * sceneLight, 0.35);
+            src = mix(src, horizonFog, fogAmt);
         }
     }
 
-    // 4. Soft half-res bloom.
-    if (bloomStrength > 0.001) {
-        float3 bloom = bloomTex.sample(linSamp, in.uv).rgb;
-        src += bloom * (bloomStrength * 0.48);
+    // 6. Volumetric golden sun shafts (god rays).
+    if (kGodRayTaps > 0 && godRaysAmt > 0.001) {
+        src += godRays * (godRaysAmt * 0.78 * sceneLight);
     }
 
-    // 5. Exposure + shadow-preserving filmic tonemap + linear vibrance + single sRGB encode.
-    float3 mapped = softFilmic(src * exposure);
+    // 7. Soft half-res highlight bloom.
+    if (bloomStrength > 0.001) {
+        float3 bloom = max(bloomTex.sample(linSamp, in.uv).rgb, float3(0.0));
+        src += bloom * (bloomStrength * 0.44);
+    }
+
+    // 8. Lifted-toe ACES filmic tonemapping + clean foliage vibrance + subtle vignette.
+    float3 mapped = cinemaACES(src * exposure);
     if (vibrance > 0.001) {
         mapped = clamp(vibranceLinear(mapped, vibrance), 0.0, 1.0);
     }
-
     float2 centered = in.uv * 2.0 - 1.0;
-    float vig = 1.0 - smoothstep(0.68, 2.15, dot(centered, centered)) * 0.09;
+    float vig = 1.0 - smoothstep(0.72, 2.25, dot(centered, centered)) * 0.08;
     mapped *= vig;
 
-    return float4(linearToSrgb(mapped), 1.0);
+    return float4(safeRGB(linearToSrgb(mapped)), 1.0);
 }
 )MSL";
 
@@ -472,15 +751,7 @@ fragment float4 cinema_composite_fs(
 // Helpers (pure C / Obj-C — zero dynamic C++ global constructors)
 // ---------------------------------------------------------------------------
 
-static uint64_t fnv1aBytes(const void *data, size_t len, uint64_t seed = 14695981039346656037ULL) {
-    const uint8_t *p = (const uint8_t *)data;
-    uint64_t h = seed;
-    for (size_t i = 0; i < len; ++i) {
-        h ^= p[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
+static os_unfair_lock g_debugLogLock = OS_UNFAIR_LOCK_INIT;
 
 static NSString *packsRootDir(void) {
     NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
@@ -500,12 +771,31 @@ static NSString *debugLogPath(void) {
     return [docs.firstObject stringByAppendingPathComponent:@"metalrtx_debug.txt"];
 }
 
-static void appendDebugLogLine(NSString *line) {
+extern "C" void MRTXPackManagerLogDebug(NSString *line) {
+    if (!line.length) return;
+    NSLog(@"[MetalRTX] %@", line);
+    os_unfair_lock_lock(&g_debugLogLock);
     NSString *path = debugLogPath();
-    if (!path || !line.length) return;
-    NSString *existing = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] ?: @"";
-    NSString *entry = [NSString stringWithFormat:@"[%@] %@\n", [NSDate date], line];
-    [[existing stringByAppendingString:entry] writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    if (path) {
+        NSString *existing = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] ?: @"";
+        // Keep log bounded (~48 KB) so it never grows unbounded across long play sessions.
+        if (existing.length > 49152) {
+            existing = [existing substringFromIndex:(existing.length - 32768)];
+        }
+        NSString *entry = [NSString stringWithFormat:@"[%@] %@\n", [NSDate date], line];
+        [[existing stringByAppendingString:entry] writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+    os_unfair_lock_unlock(&g_debugLogLock);
+}
+
+static uint64_t fnv1aBytes(const void *data, size_t len, uint64_t seed = 14695981039346656037ULL) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t h = seed;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
 }
 
 static NSURL *packArchiveURL(uint64_t hashKey) {
@@ -515,15 +805,35 @@ static NSURL *packArchiveURL(uint64_t hashKey) {
     return [NSURL fileURLWithPath:[caches.firstObject stringByAppendingPathComponent:name]];
 }
 
-static void writePackErrorLog(NSString *msg) {
-    NSLog(@"[MetalRTXPack] ERROR: %@", msg);
+static void writePackErrorLog(NSString *packId, NSString *msg) {
+    NSString *safeMsg = msg ?: @"Unknown pack error";
+    NSLog(@"[MetalRTXPack] ERROR (%@): %@", packId ?: @"?", safeMsg);
     NSString *path = errorLogPath();
-    if (!path) return;
-    NSString *payload = [NSString stringWithFormat:@"[%@] %@\n", [NSDate date], msg ?: @"Unknown pack error"];
-    [payload writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    if (path) {
+        NSString *payload = [NSString stringWithFormat:@"[%@] [%@] %@\n", [NSDate date], packId ?: @"?", safeMsg];
+        [payload writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+    NSString *oneLine = [[safeMsg stringByReplacingOccurrencesOfString:@"\n" withString:@" "]
+                         stringByReplacingOccurrencesOfString:@"\r" withString:@" "];
+    if (oneLine.length > 220) oneLine = [oneLine substringToIndex:220];
+    MRTXPackManagerLogDebug([NSString stringWithFormat:@"pack_compile_error id=%@ err=%@", packId ?: @"?", oneLine]);
 }
 
-static NSString *const kKeyActivePackId = @"com.metalrtx.activePackId";
+static BOOL isVersionOlderThan(NSString *existing, NSString *target) {
+    if (![existing isKindOfClass:[NSString class]] || !existing.length) return YES;
+    NSArray<NSString *> *a = [existing componentsSeparatedByString:@"."];
+    NSArray<NSString *> *b = [target componentsSeparatedByString:@"."];
+    for (NSUInteger i = 0; i < 3; ++i) {
+        NSInteger av = (i < a.count) ? [a[i] integerValue] : 0;
+        NSInteger bv = (i < b.count) ? [b[i] integerValue] : 0;
+        if (av < bv) return YES;
+        if (av > bv) return NO;
+    }
+    return NO;
+}
+
+static NSString *const kKeyActivePackId      = @"com.metalrtx.activePackId";
+static NSString *const kKeyAutoDefaultV042   = @"com.metalrtx.packAutoDefaultV042";
 
 static NSString *profileKeyForPack(NSString *packId) {
     return [NSString stringWithFormat:@"com.metalrtx.pack.%@.profile", packId];
@@ -531,6 +841,10 @@ static NSString *profileKeyForPack(NSString *packId) {
 
 static NSString *optionsKeyForPack(NSString *packId) {
     return [NSString stringWithFormat:@"com.metalrtx.pack.%@.options", packId];
+}
+
+static NSString *optionsVerKeyForPack(NSString *packId) {
+    return [NSString stringWithFormat:@"com.metalrtx.pack.%@.version", packId];
 }
 
 static id coerceOptionValue(MRTXPackOption *opt, id raw) {
@@ -651,7 +965,7 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
         if (existing) {
             NSDictionary *json = [NSJSONSerialization JSONObjectWithData:existing options:0 error:nil];
             NSString *ver = [json isKindOfClass:[NSDictionary class]] ? json[@"version"] : nil;
-            if (![ver isKindOfClass:[NSString class]] || ![ver isEqualToString:kRefPackVersion]) {
+            if (isVersionOlderThan(ver, kRefPackVersion)) {
                 shouldWrite = YES;
             }
         } else {
@@ -665,7 +979,7 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
         NSString *shaderStr = [NSString stringWithUTF8String:kRefCinemaShadersMSL];
         [manifestStr writeToFile:manifestPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
         [shaderStr writeToFile:shaderPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        NSLog(@"[MetalRTXPack] Installed reference pack %@", kRefPackFolderName);
+        MRTXPackManagerLogDebug([NSString stringWithFormat:@"pack_installed id=%@ version=%@", kRefPackId, kRefPackVersion]);
     }
 }
 
@@ -693,7 +1007,6 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
         ? [dict[@"format_version"] integerValue] : 1;
     info.packType = [dict[@"type"] isKindOfClass:[NSString class]] ? dict[@"type"] : @"native_metal";
 
-    // Profiles
     NSDictionary *rawProfiles = [dict[@"profiles"] isKindOfClass:[NSDictionary class]] ? dict[@"profiles"] : @{};
     info.profiles = rawProfiles;
     NSMutableArray<NSString *> *order = [NSMutableArray array];
@@ -705,7 +1018,6 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
     }
     info.profileOrder = order;
 
-    // Options
     NSMutableArray<MRTXPackOption *> *opts = [NSMutableArray array];
     NSArray *rawOpts = [dict[@"options"] isKindOfClass:[NSArray class]] ? dict[@"options"] : @[];
     for (id item in rawOpts) {
@@ -720,6 +1032,7 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
         opt.type = [o[@"type"] isKindOfClass:[NSString class]] ? [o[@"type"] lowercaseString] : @"float";
         opt.binding = [o[@"binding"] isKindOfClass:[NSString class]] ? [o[@"binding"] lowercaseString] : @"uniform";
         opt.slot = [o[@"slot"] respondsToSelector:@selector(integerValue)] ? [o[@"slot"] integerValue] : -1;
+        opt.hidden = [o[@"hidden"] boolValue];
         opt.minVal = [o[@"min"] respondsToSelector:@selector(doubleValue)] ? [o[@"min"] doubleValue] : 0.0;
         opt.maxVal = [o[@"max"] respondsToSelector:@selector(doubleValue)] ? [o[@"max"] doubleValue] : 1.0;
         opt.stepVal = [o[@"step"] respondsToSelector:@selector(doubleValue)] ? [o[@"step"] doubleValue] : 0.01;
@@ -757,9 +1070,8 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
         if (p.packId.length) [ids addObject:p.packId];
     }
     NSString *idSummary = ids.count ? [ids componentsJoinedByString:@", "] : @"(none)";
-    NSLog(@"[MetalRTXPack] Discovered %lu .mclpack pack(s): %@", (unsigned long)found.count, idSummary);
-    appendDebugLogLine([NSString stringWithFormat:@"pack_scan count=%lu packs=[%@]",
-                        (unsigned long)found.count, idSummary]);
+    MRTXPackManagerLogDebug([NSString stringWithFormat:@"pack_scan count=%lu packs=[%@]",
+                             (unsigned long)found.count, idSummary]);
 }
 
 - (MRTXPackInfo *)findPackInfoLocked:(NSString *)packId {
@@ -790,6 +1102,15 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
     }
 
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    // Reset stale persisted option overrides if the pack version upgraded (e.g. Cinema 1.0 -> 2.0).
+    NSString *savedVer = [ud stringForKey:optionsVerKeyForPack(info.packId)];
+    BOOL versionChanged = ![savedVer isEqualToString:info.version];
+    if (versionChanged) {
+        [ud removeObjectForKey:optionsKeyForPack(info.packId)];
+        [ud removeObjectForKey:profileKeyForPack(info.packId)];
+        [ud setObject:info.version forKey:optionsVerKeyForPack(info.packId)];
+    }
+
     NSString *savedProf = [ud stringForKey:profileKeyForPack(info.packId)];
     if (savedProf && info.profiles[savedProf]) {
         self.selectedProfile = savedProf;
@@ -831,17 +1152,41 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
     [self installReferencePackIfNeeded];
     [self rescanPacks];
 
-    NSString *savedPackId = [[NSUserDefaults standardUserDefaults] stringForKey:kKeyActivePackId] ?: @"";
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    id existingChoice = [ud objectForKey:kKeyActivePackId];
+    BOOL didMigrateV042 = [ud boolForKey:kKeyAutoDefaultV042];
+    NSString *targetPackId = @"";
+
+    if (existingChoice == nil || !didMigrateV042) {
+        // First launch on v0.4.2: auto-enable MetalRTX_Cinema so users immediately see native Metal shaders.
+        targetPackId = kRefPackId;
+        [ud setBool:YES forKey:kKeyAutoDefaultV042];
+        [ud setObject:targetPackId forKey:kKeyActivePackId];
+    } else if ([existingChoice isKindOfClass:[NSString class]]) {
+        targetPackId = (NSString *)existingChoice;
+    }
+
+    MRTXPackInfo *info = nil;
+    NSDictionary *vals = nil;
+    id<MTLDevice> dev = nil;
     os_unfair_lock_lock(&_lock);
-    MRTXPackInfo *info = [self findPackInfoLocked:savedPackId];
+    info = [self findPackInfoLocked:targetPackId];
     if (info) {
         self.selectedPackId = info.packId;
         [self loadPersistedStateForPackLocked:info];
+        vals = [self.optionValues copy];
+        dev = self.cachedDevice;
     } else {
         self.selectedPackId = @"";
         [self loadPersistedStateForPackLocked:nil];
     }
     os_unfair_lock_unlock(&_lock);
+
+    if (info && dev) {
+        [self compilePackAsync:info optionValues:vals profileName:[self activeProfileName] device:dev];
+    } else if (!info) {
+        [self emitStatus:@"Built-in Post-Process" compiling:NO hasError:NO];
+    }
 }
 
 - (NSArray<MRTXPackInfo *> *)availablePacks {
@@ -925,27 +1270,32 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
     BOOL shouldKickCompile = NO;
     MRTXPackInfo *info = nil;
     NSDictionary *vals = nil;
+    NSString *prof = nil;
     os_unfair_lock_lock(&_lock);
     if (!self.cachedDevice) {
         self.cachedDevice = device;
-        if (self.selectedPackId.length > 0) {
+        if (self.selectedPackId.length > 0 && !self.compiledPack) {
             info = [self findPackInfoLocked:self.selectedPackId];
             vals = [self.optionValues copy];
+            prof = [self.selectedProfile copy];
             shouldKickCompile = (info != nil);
         }
     }
     os_unfair_lock_unlock(&_lock);
     if (shouldKickCompile && info) {
-        [self compilePackAsync:info optionValues:vals device:device];
+        [self compilePackAsync:info optionValues:vals profileName:prof device:device];
     }
 }
 
 - (void)selectPackWithId:(NSString *)packId device:(id<MTLDevice>)device {
     NSString *target = packId ?: @"";
-    [[NSUserDefaults standardUserDefaults] setObject:target forKey:kKeyActivePackId];
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setBool:YES forKey:kKeyAutoDefaultV042];
+    [ud setObject:target forKey:kKeyActivePackId];
 
     MRTXPackInfo *info = nil;
     NSDictionary *vals = nil;
+    NSString *prof = nil;
     id<MTLDevice> dev = device;
     os_unfair_lock_lock(&_lock);
     if (!dev) dev = self.cachedDevice;
@@ -957,7 +1307,7 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
         [self loadPersistedStateForPackLocked:nil];
         self.compiledPack = nil;
         os_unfair_lock_unlock(&_lock);
-        [self emitStatus:@"" compiling:NO hasError:NO];
+        [self emitStatus:@"Built-in Post-Process" compiling:NO hasError:NO];
         return;
     }
 
@@ -974,12 +1324,13 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
     self.selectedPackId = info.packId;
     [self loadPersistedStateForPackLocked:info];
     vals = [self.optionValues copy];
+    prof = [self.selectedProfile copy];
     os_unfair_lock_unlock(&_lock);
 
     if (dev) {
-        [self compilePackAsync:info optionValues:vals device:dev];
+        [self compilePackAsync:info optionValues:vals profileName:prof device:dev];
     } else {
-        [self emitStatus:@"Waiting for GPU..." compiling:YES hasError:NO];
+        [self emitStatus:[NSString stringWithFormat:@"Compiling %@…", info.name] compiling:YES hasError:NO];
     }
 }
 
@@ -1022,7 +1373,35 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
     [ud setObject:vals forKey:optionsKeyForPack(packId)];
 
     if (constantsChanged && dev) {
-        [self compilePackAsync:info optionValues:vals device:dev];
+        [self compilePackAsync:info optionValues:vals profileName:profileName device:dev];
+    } else {
+        [self emitStatus:[NSString stringWithFormat:@"Active · %@", profileName] compiling:NO hasError:NO];
+    }
+}
+
+- (void)resetActivePackDefaultsWithDevice:(id<MTLDevice>)device {
+    MRTXPackInfo *info = nil;
+    NSDictionary *vals = nil;
+    NSString *prof = nil;
+    id<MTLDevice> dev = device;
+    os_unfair_lock_lock(&_lock);
+    if (!dev) dev = self.cachedDevice;
+    else self.cachedDevice = dev;
+    info = [self findPackInfoLocked:self.selectedPackId];
+    if (!info) {
+        os_unfair_lock_unlock(&_lock);
+        return;
+    }
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud removeObjectForKey:profileKeyForPack(info.packId)];
+    [ud removeObjectForKey:optionsKeyForPack(info.packId)];
+    [self loadPersistedStateForPackLocked:info];
+    vals = [self.optionValues copy];
+    prof = [self.selectedProfile copy];
+    os_unfair_lock_unlock(&_lock);
+
+    if (dev) {
+        [self compilePackAsync:info optionValues:vals profileName:prof device:dev];
     }
 }
 
@@ -1030,6 +1409,7 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
     if (!optionId.length) return;
     MRTXPackInfo *info = nil;
     NSDictionary *vals = nil;
+    NSString *prof = nil;
     BOOL isConstant = NO;
     id<MTLDevice> dev = device;
 
@@ -1058,18 +1438,20 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
         [self rebuildUniformArrayLocked:info];
     }
     vals = [self.optionValues copy];
+    prof = [self.selectedProfile copy];
     NSString *packId = [info.packId copy];
     os_unfair_lock_unlock(&_lock);
 
     [[NSUserDefaults standardUserDefaults] setObject:vals forKey:optionsKeyForPack(packId)];
 
     if (isConstant && dev) {
-        [self compilePackAsync:info optionValues:vals device:dev];
+        [self compilePackAsync:info optionValues:vals profileName:prof device:dev];
     }
 }
 
 - (void)compilePackAsync:(MRTXPackInfo *)info
             optionValues:(NSDictionary<NSString *, id> *)optionValues
+             profileName:(NSString *)profileName
                   device:(id<MTLDevice>)device {
     if (!info || !device) return;
 
@@ -1078,13 +1460,15 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
     myGen = ++_compileGen;
     os_unfair_lock_unlock(&_lock);
 
-    [self emitStatus:@"Compiling..." compiling:YES hasError:NO];
+    [self emitStatus:[NSString stringWithFormat:@"Compiling %@…", info.name] compiling:YES hasError:NO];
 
     NSString *packDir = info.dirPath;
     NSString *manifestPath = [packDir stringByAppendingPathComponent:@"manifest.json"];
+    NSString *profLabel = profileName.length ? profileName : @"Default";
 
     dispatch_async(_compileQueue, ^{
         @autoreleasepool {
+            double t0 = CACurrentMediaTime();
             @try {
                 NSData *manifestData = [NSData dataWithContentsOfFile:manifestPath];
                 NSDictionary *manifest = manifestData
@@ -1093,12 +1477,11 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
                 NSArray *rawPasses = [manifest isKindOfClass:[NSDictionary class]] && [manifest[@"passes"] isKindOfClass:[NSArray class]]
                     ? manifest[@"passes"] : nil;
                 if (!rawPasses.count) {
-                    writePackErrorLog([NSString stringWithFormat:@"Pack '%@' has no passes in manifest.json", info.name]);
-                    [self emitStatus:@"Error: see metalrtx_error.txt" compiling:NO hasError:YES];
+                    writePackErrorLog(info.packId, @"manifest.json has no passes");
+                    [self emitStatus:@"Error: no passes in manifest" compiling:NO hasError:YES];
                     return;
                 }
 
-                // Build MTLFunctionConstantValues from active "constant" options & compute cache hash.
                 MTLFunctionConstantValues *fcv = [[MTLFunctionConstantValues alloc] init];
                 uint64_t hashKey = fnv1aBytes(info.packId.UTF8String, info.packId.length);
                 for (MRTXPackOption *opt in info.options) {
@@ -1120,7 +1503,6 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
                     }
                 }
 
-                // Compile/cache each shader_file referenced by passes.
                 NSMutableDictionary<NSString *, id<MTLLibrary>> *libraries = [NSMutableDictionary dictionary];
                 MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
                 opts.fastMathEnabled = YES;
@@ -1133,8 +1515,8 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
                     NSString *fullShaderPath = [packDir stringByAppendingPathComponent:shaderFile];
                     NSString *src = [NSString stringWithContentsOfFile:fullShaderPath encoding:NSUTF8StringEncoding error:nil];
                     if (!src.length) {
-                        writePackErrorLog([NSString stringWithFormat:@"Pack '%@': missing shader file '%@'", info.name, shaderFile]);
-                        [self emitStatus:@"Error: see metalrtx_error.txt" compiling:NO hasError:YES];
+                        writePackErrorLog(info.packId, [NSString stringWithFormat:@"Missing shader file '%@'", shaderFile]);
+                        [self emitStatus:[NSString stringWithFormat:@"Error: missing %@", shaderFile] compiling:NO hasError:YES];
                         return;
                     }
                     NSData *srcData = [src dataUsingEncoding:NSUTF8StringEncoding];
@@ -1143,34 +1525,35 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
                     NSError *libErr = nil;
                     id<MTLLibrary> lib = [device newLibraryWithSource:src options:opts error:&libErr];
                     if (!lib) {
-                        writePackErrorLog([NSString stringWithFormat:@"Pack '%@' (%@) MSL compile error:\n%@",
-                                           info.name, shaderFile, libErr.localizedDescription ?: @"unknown"]);
-                        [self emitStatus:@"Error: see metalrtx_error.txt" compiling:NO hasError:YES];
+                        writePackErrorLog(info.packId, [NSString stringWithFormat:@"MSL compile error (%@): %@", shaderFile, libErr.localizedDescription ?: @"unknown"]);
+                        [self emitStatus:@"Error: MSL compile failed" compiling:NO hasError:YES];
                         return;
                     }
                     libraries[shaderFile] = lib;
                 }
 
-                // Load or create per-pack MTLBinaryArchive cache.
                 id<MTLBinaryArchive> archive = nil;
                 NSURL *archURL = packArchiveURL(hashKey);
                 if (@available(iOS 14.0, *)) {
-                    if (archURL) {
-                        MTLBinaryArchiveDescriptor *ad = [[MTLBinaryArchiveDescriptor alloc] init];
-                        if ([[NSFileManager defaultManager] fileExistsAtPath:archURL.path]) {
-                            ad.url = archURL;
-                        }
-                        NSError *ae = nil;
-                        archive = [device newBinaryArchiveWithDescriptor:ad error:&ae];
-                        if (!archive && ad.url) {
-                            [[NSFileManager defaultManager] removeItemAtURL:archURL error:nil];
-                            ad.url = nil;
+                    @try {
+                        if (archURL) {
+                            MTLBinaryArchiveDescriptor *ad = [[MTLBinaryArchiveDescriptor alloc] init];
+                            if ([[NSFileManager defaultManager] fileExistsAtPath:archURL.path]) {
+                                ad.url = archURL;
+                            }
+                            NSError *ae = nil;
                             archive = [device newBinaryArchiveWithDescriptor:ad error:&ae];
+                            if (!archive && ad.url) {
+                                [[NSFileManager defaultManager] removeItemAtURL:archURL error:nil];
+                                ad.url = nil;
+                                archive = [device newBinaryArchiveWithDescriptor:ad error:&ae];
+                            }
                         }
+                    } @catch (NSException *ex) {
+                        archive = nil;
                     }
                 }
 
-                // Fallback built-in vertex library if a third-party pack omits mrtx_fullscreen_vs.
                 id<MTLLibrary> fallbackVSLib = nil;
                 BOOL addedToArchive = NO;
                 NSMutableArray<MRTXCompiledPass *> *compiledPasses = [NSMutableArray arrayWithCapacity:rawPasses.count];
@@ -1182,19 +1565,13 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
                     NSString *shaderFile = [pdDict[@"shader_file"] isKindOfClass:[NSString class]] ? pdDict[@"shader_file"] : @"shaders.metal";
                     NSString *fragName = [pdDict[@"fragment_function"] isKindOfClass:[NSString class]] ? pdDict[@"fragment_function"] : nil;
                     if (!fragName.length) {
-                        writePackErrorLog([NSString stringWithFormat:@"Pack '%@' pass '%@' missing fragment_function", info.name, passName]);
-                        [self emitStatus:@"Error: see metalrtx_error.txt" compiling:NO hasError:YES];
+                        writePackErrorLog(info.packId, [NSString stringWithFormat:@"Pass '%@' missing fragment_function", passName]);
+                        [self emitStatus:@"Error: bad pass manifest" compiling:NO hasError:YES];
                         return;
                     }
 
                     id<MTLLibrary> lib = libraries[shaderFile];
-                    if (!lib) {
-                        writePackErrorLog([NSString stringWithFormat:@"Pack '%@' pass '%@' missing library %@", info.name, passName, shaderFile]);
-                        [self emitStatus:@"Error: see metalrtx_error.txt" compiling:NO hasError:YES];
-                        return;
-                    }
-
-                    id<MTLFunction> vs = [lib newFunctionWithName:@"mrtx_fullscreen_vs"];
+                    id<MTLFunction> vs = lib ? [lib newFunctionWithName:@"mrtx_fullscreen_vs"] : nil;
                     if (!vs) {
                         if (!fallbackVSLib) {
                             NSString *builtinSrc = [NSString stringWithUTF8String:metalrtx::kPostProcessMSL];
@@ -1204,15 +1581,14 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
                     }
 
                     NSError *fnErr = nil;
-                    id<MTLFunction> fs = [lib newFunctionWithName:fragName constantValues:fcv error:&fnErr];
-                    if (!fs) {
-                        // Retry without constantValues for packs whose fragment shader declares none.
+                    id<MTLFunction> fs = lib ? [lib newFunctionWithName:fragName constantValues:fcv error:&fnErr] : nil;
+                    if (!fs && lib) {
                         fs = [lib newFunctionWithName:fragName];
                     }
                     if (!vs || !fs) {
-                        writePackErrorLog([NSString stringWithFormat:@"Pack '%@' pass '%@' function '%@' failed: %@",
-                                           info.name, passName, fragName, fnErr.localizedDescription ?: @"not found"]);
-                        [self emitStatus:@"Error: see metalrtx_error.txt" compiling:NO hasError:YES];
+                        writePackErrorLog(info.packId, [NSString stringWithFormat:@"Pass '%@' function '%@' error: %@",
+                                                        passName, fragName, fnErr.localizedDescription ?: @"not found"]);
+                        [self emitStatus:[NSString stringWithFormat:@"Error: fn %@", fragName] compiling:NO hasError:YES];
                         return;
                     }
 
@@ -1229,14 +1605,20 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
 
                     NSError *psoErr = nil;
                     id<MTLRenderPipelineState> pso = [device newRenderPipelineStateWithDescriptor:rpd error:&psoErr];
+                    if (!pso && archive) {
+                        // Graceful fallback if BinaryArchive is incompatible on this OS/GPU.
+                        rpd.binaryArchives = nil;
+                        psoErr = nil;
+                        pso = [device newRenderPipelineStateWithDescriptor:rpd error:&psoErr];
+                    }
                     if (!pso) {
-                        writePackErrorLog([NSString stringWithFormat:@"Pack '%@' pass '%@' PSO error: %@",
-                                           info.name, passName, psoErr.localizedDescription ?: @"unknown"]);
-                        [self emitStatus:@"Error: see metalrtx_error.txt" compiling:NO hasError:YES];
+                        writePackErrorLog(info.packId, [NSString stringWithFormat:@"Pass '%@' PSO error: %@",
+                                                        passName, psoErr.localizedDescription ?: @"unknown"]);
+                        [self emitStatus:@"Error: PSO build failed" compiling:NO hasError:YES];
                         return;
                     }
 
-                    if (archive) {
+                    if (archive && rpd.binaryArchives.count > 0) {
                         @try {
                             if ([archive addRenderPipelineFunctionsWithDescriptor:rpd error:nil]) {
                                 addedToArchive = YES;
@@ -1273,7 +1655,6 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
                 compiled.passes = compiledPasses;
                 compiled.ready = (compiledPasses.count > 0);
 
-                // Atomic swap only if no newer compile superseded this one.
                 BOOL swapped = NO;
                 os_unfair_lock_lock(&self->_lock);
                 if (myGen == self->_compileGen && [self.selectedPackId isEqualToString:info.packId]) {
@@ -1283,12 +1664,14 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
                 os_unfair_lock_unlock(&self->_lock);
 
                 if (swapped) {
-                    NSLog(@"[MetalRTXPack] Activated '%@' (%lu passes)", info.name, (unsigned long)compiledPasses.count);
-                    [self emitStatus:[NSString stringWithFormat:@"Active: %@", info.name] compiling:NO hasError:NO];
+                    double elapsedMs = (CACurrentMediaTime() - t0) * 1000.0;
+                    MRTXPackManagerLogDebug([NSString stringWithFormat:@"pack_compiled id=%@ profile=%@ ms=%.1f",
+                                             info.packId, profLabel, elapsedMs]);
+                    [self emitStatus:[NSString stringWithFormat:@"Active · %@", profLabel] compiling:NO hasError:NO];
                 }
             } @catch (NSException *ex) {
-                writePackErrorLog([NSString stringWithFormat:@"Pack compile exception: %@", ex]);
-                [self emitStatus:@"Error: see metalrtx_error.txt" compiling:NO hasError:YES];
+                writePackErrorLog(info.packId, [NSString stringWithFormat:@"Exception: %@", ex]);
+                [self emitStatus:@"Error: pack compile exception" compiling:NO hasError:YES];
             }
         }
     });

@@ -4,7 +4,18 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-// Universal Native Metal `.mclpack` Loader & Async Compiler (v0.4).
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/// Thread-safe append to <AppSandbox>/Documents/metalrtx_debug.txt.
+void MRTXPackManagerLogDebug(NSString *line);
+
+#ifdef __cplusplus
+}
+#endif
+
+// Universal Native Metal `.mclpack` Loader & Async Compiler (v0.4.2).
 // ARC-safety rule: NO @property names starting with copy/new/alloc/mutableCopy + [A-Z].
 
 @interface MRTXPackOption : NSObject
@@ -14,6 +25,7 @@
 @property (nonatomic, strong) NSString *type;     // "bool" | "float" | "int" | "enum"
 @property (nonatomic, strong) NSString *binding;  // "uniform" | "constant"
 @property (nonatomic, assign) NSInteger slot;     // uniform index (0..31) or function constant index
+@property (nonatomic, assign) BOOL hidden;        // profile-driven / internal option hidden from slider list
 @property (nonatomic, strong) id defaultVal;
 @property (nonatomic, assign) double minVal;
 @property (nonatomic, assign) double maxVal;
@@ -60,8 +72,8 @@ typedef void (^MRTXPackStatusBlock)(NSString *status, BOOL isCompiling, BOOL has
 
 + (instancetype)shared;
 
-/// Auto-creates Documents/MetalRTX/packs/, installs/updates MetalRTX_Cinema.mclpack,
-/// scans all .mclpack folders, and restores last active pack selection.
+/// Auto-creates Documents/MetalRTX/packs/, installs/upgrades MetalRTX_Cinema.mclpack (v2.0.0),
+/// scans all .mclpack folders, and restores or auto-enables MetalRTX_Cinema on first v0.4.2 launch.
 - (void)bootstrapAndScan;
 
 /// Re-scans Documents/MetalRTX/packs/ for .mclpack folders.
@@ -82,7 +94,7 @@ typedef void (^MRTXPackStatusBlock)(NSString *status, BOOL isCompiling, BOOL has
 /// Current option values dictionary for the active pack.
 - (NSDictionary<NSString *, id> *)activeOptionValues;
 
-/// Status line for UI ("", "Compiling...", "Active", or "Error: ...").
+/// Status line for UI.
 - (NSString *)statusText;
 - (BOOL)isCompiling;
 - (BOOL)hasError;
@@ -96,10 +108,13 @@ typedef void (^MRTXPackStatusBlock)(NSString *status, BOOL isCompiling, BOOL has
 /// Apply a profile preset from manifest.json and recompile asynchronously if constants changed.
 - (void)selectProfileNamed:(NSString *)profileName device:(id<MTLDevice>)device;
 
+/// Reset active pack option overrides back to its default profile (High) / manifest defaults.
+- (void)resetActivePackDefaultsWithDevice:(id<MTLDevice>)device;
+
 /// Update a single option value. Uniform options update instantly; constant options recompile async.
 - (void)setOptionId:(NSString *)optionId value:(id)value device:(id<MTLDevice>)device;
 
-/// Called from render thread once MTLDevice is available so persisted pack compiles async.
+/// Called from render thread once MTLDevice is available so persisted/default pack compiles async.
 - (void)ensureDeviceInitialized:(id<MTLDevice>)device;
 
 /// Thread-safe snapshot of currently compiled active pack (nil = use built-in pipeline).

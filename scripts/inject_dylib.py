@@ -1,17 +1,24 @@
 #!/usr/bin/env python3
-"""Inject MetalRTX.dylib (or MetalRTXLogger.dylib) into an MCPE .ipa locally for LocalSend -> LiveContainer.
+"""Inject MetalRTX.dylib (or MetalRTXLogger.dylib) into an MCPE .ipa locally.
 
-Hard rules:
+Universal sideloader & LiveContainer compatibility (v0.4.2):
+- Places the dylib at Payload/<App>.app/Frameworks/<dylib_name> (0o755).
+- Ensures LC_ID_DYLIB == @executable_path/Frameworks/<dylib_name>.
+- Injects exactly one LC_LOAD_DYLIB == @executable_path/Frameworks/<dylib_name>
+  (removes any stale legacy @executable_path/<dylib_name> entry/file on upgrade).
+- Strips stale LC_CODE_SIGNATURE on modified Mach-Os without corrupting __LINKEDIT
+  or existing third-party tweaks so LiveContainer, AltStore, SideStore, Sideloadly /
+  SideInstaller, iLoader, and ESign re-sign cleanly.
+- Sets UIFileSharingEnabled=True and LSSupportsOpeningDocumentsInPlace=True in Info.plist.
+- Runs a full post-injection self-check against the written .ipa and fails loudly on errors.
 - Never auto-installs onto iPad/iPhone via USB (no xtool dev / usbmuxd).
-- Warns loudly about third-party injected dylibs (Hynis, CydiaSubstrate) without modifying them.
-- Outputs versioned .ipa files under build/ by default (e.g. build/MetalRTX-v0.3.ipa).
 """
 
 from __future__ import annotations
 
 import argparse
 import os
-import shutil
+import plistlib
 import stat
 import sys
 import tempfile
@@ -29,7 +36,7 @@ def require_lief():
     except ImportError:
         print(
             "ERROR: Python package 'lief' is not installed.\n"
-            "On Pond OS (PEP 668 / Python 3.14 without system pip), install it with:\n"
+            "Use the project venv (~/mc_re/venv/bin/python) or install with:\n"
             "  python3 -m venv /tmp/pip-bootstrap-venv && \\\n"
             "  /tmp/pip-bootstrap-venv/bin/pip --python /usr/bin/python3 install --user --break-system-packages lief",
             file=sys.stderr,
@@ -40,14 +47,14 @@ def require_lief():
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Inject a Mach-O .dylib into an iOS .ipa locally for LocalSend -> LiveContainer."
+        description="Inject a Mach-O .dylib into Frameworks/ inside an iOS .ipa for LiveContainer & sideloaders."
     )
     parser.add_argument("--ipa", required=True, help="Path to input MCPE .ipa")
     parser.add_argument("--dylib", required=True, help="Path to MetalRTX.dylib or MetalRTXLogger.dylib (arm64)")
     out_group = parser.add_mutually_exclusive_group(required=True)
     out_group.add_argument(
         "--version",
-        help="Version tag (e.g. v0.3); writes build/<dylib-stem>-<version>.ipa",
+        help="Version tag (e.g. v0.4.2); writes build/<dylib-stem>-<version>.ipa",
     )
     out_group.add_argument("--output", help="Custom output .ipa path")
     parser.add_argument(
@@ -79,11 +86,18 @@ def arm64_cpu_type(lief):
     return lief.MachO.CPU_TYPES.ARM64
 
 
+def id_dylib_type(lief):
+    return lief.MachO.LoadCommand.TYPE.ID_DYLIB
+
+
+def code_sig_type(lief):
+    return lief.MachO.LoadCommand.TYPE.CODE_SIGNATURE
+
+
 def extract_macho_slice(lief, binary_path: Path):
     parsed = lief.MachO.parse(str(binary_path))
     if parsed is None or len(parsed) == 0:
         raise RuntimeError(f"Failed to parse Mach-O binary: {binary_path}")
-    # Prefer ARM64 slice if fat binary.
     arm64 = arm64_cpu_type(lief)
     for b in parsed:
         if b.header.cpu_type == arm64:
@@ -100,6 +114,55 @@ def collect_load_dylibs(binary) -> list[str]:
     return libs
 
 
+def get_id_dylib_name(lief, binary) -> str | None:
+    id_type = id_dylib_type(lief)
+    for cmd in binary.commands:
+        if cmd.command == id_type:
+            name = getattr(cmd, "name", None)
+            if name:
+                return str(name)
+    return None
+
+
+def strip_code_signature(lief, binary, label: str) -> bool:
+    if not getattr(binary, "has_code_signature", False):
+        cs_type = code_sig_type(lief)
+        has_cs = any(c.command == cs_type for c in binary.commands)
+        if not has_cs:
+            return False
+    if hasattr(binary, "remove_signature"):
+        binary.remove_signature()
+        print(f"Stripped stale LC_CODE_SIGNATURE from {label}.")
+        return True
+    cs_type = code_sig_type(lief)
+    for cmd in list(binary.commands):
+        if cmd.command == cs_type:
+            binary.remove(cmd)
+            print(f"Removed LC_CODE_SIGNATURE command from {label}.")
+            return True
+    return False
+
+
+def remove_dylib_load_command(binary, target_name: str) -> bool:
+    if hasattr(binary, "remove_library"):
+        for lib in list(binary.libraries):
+            if str(getattr(lib, "name", "")) == target_name:
+                binary.remove_library(target_name)
+                return True
+    for cmd in list(binary.commands):
+        if str(getattr(cmd, "name", "")) == target_name:
+            binary.remove(cmd)
+            return True
+    return False
+
+
+def write_macho(fat_or_thin, binary, out_path: Path) -> None:
+    if len(fat_or_thin) > 1:
+        fat_or_thin.write(str(out_path))
+    else:
+        binary.write(str(out_path))
+
+
 def report_existing_dylibs(libs: list[str]) -> None:
     third_party = [name for name in libs if not name.startswith(SYSTEM_PREFIXES)]
     print(f"Existing non-system LC_LOAD_DYLIB entries ({len(third_party)}):")
@@ -113,8 +176,19 @@ def report_existing_dylibs(libs: list[str]) -> None:
             print(
                 f"  [WARNING] Detected third-party injected library: {name}\n"
                 "            MetalRTX does NOT inspect, copy, link, or rely on it.\n"
-                "            Leaving it unmodified as requested; prefer a clean decrypted IPA if testing isolation."
+                "            Leaving it unmodified; prefer a clean decrypted IPA if testing isolation."
             )
+
+
+def patch_info_plist(raw_data: bytes) -> bytes:
+    is_binary = raw_data.startswith(b"bplist")
+    fmt = plistlib.FMT_BINARY if is_binary else plistlib.FMT_XML
+    plist = plistlib.loads(raw_data)
+    if not isinstance(plist, dict):
+        raise RuntimeError("Info.plist root element is not a dictionary.")
+    plist["UIFileSharingEnabled"] = True
+    plist["LSSupportsOpeningDocumentsInPlace"] = True
+    return plistlib.dumps(plist, fmt=fmt, sort_keys=False)
 
 
 def copy_zip_entry(src_zf: zipfile.ZipFile, dst_zf: zipfile.ZipFile, info: zipfile.ZipInfo) -> None:
@@ -130,12 +204,74 @@ def copy_zip_entry(src_zf: zipfile.ZipFile, dst_zf: zipfile.ZipFile, info: zipfi
     dst_zf.writestr(new_info, data)
 
 
-def make_exec_zipinfo(arcname: str, mode: int = 0o755) -> zipfile.ZipInfo:
-    info = zipfile.ZipInfo(filename=arcname)
+def make_file_zipinfo(arcname: str, mode: int, date_time=None) -> zipfile.ZipInfo:
+    info = zipfile.ZipInfo(filename=arcname, date_time=date_time or (2026, 1, 1, 0, 0, 0))
     info.compress_type = zipfile.ZIP_DEFLATED
     info.create_system = 3  # Unix
     info.external_attr = (stat.S_IFREG | mode) << 16
     return info
+
+
+def self_check_output_ipa(
+    lief,
+    out_ipa: Path,
+    exec_arcname: str,
+    dylib_arcname: str,
+    plist_arcname: str,
+    dylib_name: str,
+    install_name: str,
+    tmp_dir: Path,
+) -> None:
+    print("\nRunning post-injection self-check...")
+    with zipfile.ZipFile(out_ipa, "r") as zf:
+        infos = {info.filename: info for info in zf.infolist()}
+
+        # (a) Frameworks/<dylib> exists with 0o755 permissions.
+        if dylib_arcname not in infos:
+            raise RuntimeError(f"Self-check FAILED: missing '{dylib_arcname}' in output IPA.")
+        mode = (infos[dylib_arcname].external_attr >> 16) & 0o777
+        if mode != 0o755:
+            raise RuntimeError(f"Self-check FAILED: '{dylib_arcname}' mode is {oct(mode)}, expected 0o755.")
+        print(f"  [OK] {dylib_arcname} present with mode 0o755")
+
+        # (b) Main Mach-O parses cleanly with exactly one load command for <dylib_name>.
+        chk_exec = tmp_dir / "verify_exec"
+        chk_exec.write_bytes(zf.read(exec_arcname))
+        _, exec_bin = extract_macho_slice(lief, chk_exec)
+        exec_libs = collect_load_dylibs(exec_bin)
+        matches = [lib for lib in exec_libs if Path(lib).name == dylib_name]
+        if matches != [install_name]:
+            raise RuntimeError(
+                f"Self-check FAILED: expected exactly ['{install_name}'] in {exec_arcname}, found {matches}."
+            )
+        if getattr(exec_bin, "has_code_signature", False):
+            raise RuntimeError(f"Self-check FAILED: stale LC_CODE_SIGNATURE still present on {exec_arcname}.")
+        print(f"  [OK] {exec_arcname} has exactly one LC_LOAD_DYLIB -> {install_name} (no stale signature)")
+
+        # Embedded dylib LC_ID_DYLIB verification.
+        chk_dylib = tmp_dir / "verify_dylib"
+        chk_dylib.write_bytes(zf.read(dylib_arcname))
+        _, dylib_bin = extract_macho_slice(lief, chk_dylib)
+        actual_id = get_id_dylib_name(lief, dylib_bin)
+        if actual_id != install_name:
+            raise RuntimeError(
+                f"Self-check FAILED: {dylib_arcname} LC_ID_DYLIB is '{actual_id}', expected '{install_name}'."
+            )
+        if getattr(dylib_bin, "has_code_signature", False):
+            raise RuntimeError(f"Self-check FAILED: stale LC_CODE_SIGNATURE still present on {dylib_arcname}.")
+        print(f"  [OK] {dylib_arcname} LC_ID_DYLIB == {install_name} (no stale signature)")
+
+        # (c) Info.plist parses cleanly and enables Files app sharing.
+        if plist_arcname not in infos:
+            raise RuntimeError(f"Self-check FAILED: missing '{plist_arcname}' in output IPA.")
+        plist = plistlib.loads(zf.read(plist_arcname))
+        if not isinstance(plist, dict):
+            raise RuntimeError("Self-check FAILED: Info.plist root is not a dictionary.")
+        if plist.get("UIFileSharingEnabled") is not True:
+            raise RuntimeError("Self-check FAILED: UIFileSharingEnabled != True.")
+        if plist.get("LSSupportsOpeningDocumentsInPlace") is not True:
+            raise RuntimeError("Self-check FAILED: LSSupportsOpeningDocumentsInPlace != True.")
+        print("  [OK] Info.plist valid (UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True)")
 
 
 def main() -> int:
@@ -156,9 +292,11 @@ def main() -> int:
     app_dir = args.app_dir.strip("/")
     app_exec_name = Path(app_dir).stem
     exec_arcname = f"{app_dir}/{app_exec_name}"
+    plist_arcname = f"{app_dir}/Info.plist"
     dylib_name = dylib_path.name
-    dylib_arcname = f"{app_dir}/{dylib_name}"
-    install_name = f"@executable_path/{dylib_name}"
+    legacy_dylib_arcname = f"{app_dir}/{dylib_name}"
+    dylib_arcname = f"{app_dir}/Frameworks/{dylib_name}"
+    install_name = f"@executable_path/Frameworks/{dylib_name}"
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -166,20 +304,29 @@ def main() -> int:
         tmp_dir = Path(tmp)
         orig_bin = tmp_dir / f"{app_exec_name}.orig"
         patched_bin = tmp_dir / f"{app_exec_name}.patched"
+        orig_dylib = tmp_dir / f"{dylib_name}.orig"
+        patched_dylib = tmp_dir / f"{dylib_name}.patched"
 
         with zipfile.ZipFile(ipa_path, "r") as zf:
             names = set(zf.namelist())
             if exec_arcname not in names:
-                # Try locating the main executable by looking for Payload/*.app/<stem>
                 print(
                     f"ERROR: Executable '{exec_arcname}' not found inside {ipa_path}.",
                     file=sys.stderr,
                 )
                 return 1
+            if plist_arcname not in names:
+                print(
+                    f"ERROR: Info.plist '{plist_arcname}' not found inside {ipa_path}.",
+                    file=sys.stderr,
+                )
+                return 1
             orig_bin.write_bytes(zf.read(exec_arcname))
+            raw_plist = zf.read(plist_arcname)
 
-        # Validate the dylib itself parses as a Mach-O ARM64 binary.
-        _, dylib_macho = extract_macho_slice(lief, dylib_path)
+        # Validate & patch dylib LC_ID_DYLIB + strip stale signature.
+        orig_dylib.write_bytes(dylib_path.read_bytes())
+        dylib_fat, dylib_macho = extract_macho_slice(lief, orig_dylib)
         if dylib_macho.header.cpu_type != arm64_cpu_type(lief):
             print(
                 f"ERROR: {dylib_path} is not ARM64 (detected CPU: {dylib_macho.header.cpu_type}).",
@@ -187,31 +334,53 @@ def main() -> int:
             )
             return 1
 
-        # Patch main executable.
+        id_type = id_dylib_type(lief)
+        cur_id = get_id_dylib_name(lief, dylib_macho)
+        if cur_id != install_name:
+            print(f"Patching LC_ID_DYLIB on {dylib_name}: '{cur_id}' -> '{install_name}'")
+            for cmd in dylib_macho.commands:
+                if cmd.command == id_type:
+                    cmd.name = install_name
+                    break
+        else:
+            print(f"LC_ID_DYLIB already set: {install_name}")
+        strip_code_signature(lief, dylib_macho, dylib_name)
+        write_macho(dylib_fat, dylib_macho, patched_dylib)
+
+        # Patch main executable: deduplicate any prior load command for dylib_name,
+        # inject @executable_path/Frameworks/<dylib_name>, and strip stale signature.
         fat_or_thin, binary = extract_macho_slice(lief, orig_bin)
         existing_libs = collect_load_dylibs(binary)
         report_existing_dylibs(existing_libs)
 
-        if install_name in existing_libs:
-            print(f"Notice: '{install_name}' is already present in LC_LOAD_DYLIB; refreshing embedded dylib only.")
-            shutil.copy2(orig_bin, patched_bin)
-        else:
+        matching_libs = [lib for lib in existing_libs if Path(lib).name == dylib_name]
+        for old_lib in matching_libs:
+            if old_lib != install_name:
+                print(f"Removing legacy LC_LOAD_DYLIB: {old_lib}")
+                remove_dylib_load_command(binary, old_lib)
+
+        # Ensure exactly one entry matching install_name.
+        refreshed_libs = collect_load_dylibs(binary)
+        count_exact = sum(1 for lib in refreshed_libs if lib == install_name)
+        if count_exact == 0:
             print(f"Injecting LC_LOAD_DYLIB: {install_name}")
             binary.add_library(install_name)
-            if len(fat_or_thin) > 1:
-                fat_or_thin.write(str(patched_bin))
-            else:
-                binary.write(str(patched_bin))
+        elif count_exact > 1:
+            print(f"Deduplicating {count_exact} entries for {install_name}")
+            for _ in range(count_exact - 1):
+                remove_dylib_load_command(binary, install_name)
+        else:
+            print(f"LC_LOAD_DYLIB already present: {install_name}")
 
-        # Re-parse patched binary to verify injection succeeded.
-        _, verify_bin = extract_macho_slice(lief, patched_bin)
-        verify_libs = collect_load_dylibs(verify_bin)
-        if install_name not in verify_libs:
-            raise RuntimeError(f"Verification failed: '{install_name}' missing after patching.")
-        print(f"Verified '{install_name}' in patched {exec_arcname}.")
+        strip_code_signature(lief, binary, exec_arcname)
+        write_macho(fat_or_thin, binary, patched_bin)
+
+        # Patch Info.plist for Files app access (standalone sideloaders + LiveContainer).
+        patched_plist = patch_info_plist(raw_plist)
+        print("Patched Info.plist: UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True")
 
         patched_bytes = patched_bin.read_bytes()
-        dylib_bytes = dylib_path.read_bytes()
+        dylib_bytes = patched_dylib.read_bytes()
 
         tmp_ipa = out_path.with_suffix(".ipa.tmp")
         with zipfile.ZipFile(ipa_path, "r") as src_zf, zipfile.ZipFile(
@@ -219,31 +388,49 @@ def main() -> int:
         ) as dst_zf:
             replaced_exec = False
             replaced_dylib = False
+            replaced_plist = False
             for info in src_zf.infolist():
                 if info.filename == exec_arcname:
-                    new_info = zipfile.ZipInfo(filename=info.filename, date_time=info.date_time)
-                    new_info.compress_type = zipfile.ZIP_DEFLATED
-                    new_info.create_system = 3
-                    new_info.external_attr = (stat.S_IFREG | 0o755) << 16
-                    dst_zf.writestr(new_info, patched_bytes)
+                    dst_zf.writestr(make_file_zipinfo(exec_arcname, 0o755, info.date_time), patched_bytes)
                     replaced_exec = True
                 elif info.filename == dylib_arcname:
-                    dst_zf.writestr(make_exec_zipinfo(dylib_arcname, 0o755), dylib_bytes)
+                    dst_zf.writestr(make_file_zipinfo(dylib_arcname, 0o755), dylib_bytes)
                     replaced_dylib = True
+                elif info.filename == legacy_dylib_arcname:
+                    print(f"Removing legacy root dylib entry: {legacy_dylib_arcname}")
+                    continue
+                elif info.filename == plist_arcname:
+                    orig_mode = (info.external_attr >> 16) & 0o777
+                    dst_zf.writestr(make_file_zipinfo(plist_arcname, orig_mode or 0o644, info.date_time), patched_plist)
+                    replaced_plist = True
                 else:
                     copy_zip_entry(src_zf, dst_zf, info)
 
             if not replaced_exec:
                 raise RuntimeError(f"Internal error: did not write {exec_arcname}")
+            if not replaced_plist:
+                raise RuntimeError(f"Internal error: did not write {plist_arcname}")
             if not replaced_dylib:
-                dst_zf.writestr(make_exec_zipinfo(dylib_arcname, 0o755), dylib_bytes)
+                dst_zf.writestr(make_file_zipinfo(dylib_arcname, 0o755), dylib_bytes)
 
         os.replace(tmp_ipa, out_path)
 
+        # Full post-injection self-check against the written IPA.
+        self_check_output_ipa(
+            lief,
+            out_path,
+            exec_arcname,
+            dylib_arcname,
+            plist_arcname,
+            dylib_name,
+            install_name,
+            tmp_dir,
+        )
+
     size_mb = out_path.stat().st_size / (1024 * 1024)
     print(f"\nSUCCESS: Wrote {out_path} ({size_mb:.1f} MiB)")
-    print("Delivery: Transfer via LocalSend -> import into LiveContainer (no USB install performed).")
-    print("Note: LiveContainer signs the injected binary on-device when launching.")
+    print("Delivery: Transfer via LocalSend -> LiveContainer, AltStore, SideStore, Sideloadly, iLoader, or ESign.")
+    print("Note: No USB install performed; sideloader re-signs the app & Frameworks/MetalRTX.dylib cleanly.")
     return 0
 
 

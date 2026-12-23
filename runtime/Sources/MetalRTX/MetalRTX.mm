@@ -486,6 +486,7 @@ bool isSRGBPixelFormat(MTLPixelFormat fmt) {
 void writeErrorLogAsync(NSString *message) {
     NSString *copy = [message copy] ?: @"Unknown error";
     NSLog(@"[MetalRTX] ERROR: %@", copy);
+    MRTXPackManagerLogDebug([NSString stringWithFormat:@"runtime_error %@", copy]);
     if (!g_ioQueue) return;
     dispatch_async(g_ioQueue, ^{
         @autoreleasepool {
@@ -1007,7 +1008,7 @@ void encodeGbufNormalWater(id<MTLCommandBuffer> cmdBuf, const ActiveWorldFrame &
     u.texelSizeY = 1.0f / static_cast<float>(std::max<NSUInteger>(res.worldDepth.height, 1));
     u.isDepthReversed = frame.isDepthReversed ? 1.0f : 0.0f;
     u.nearPlane = 0.05f;
-    u.farPlane = 200.0f;
+    u.farPlane = 512.0f;
     encodeFullscreenPass(cmdBuf, res.gbufNormalWaterTex, res.normalWaterPSO,
                          res.worldDepth, res.opaqueDepthTex, nil,
                          res.linearSampler, res.nearestSampler, u, @"MRTX_GbufNormalWater");
@@ -1015,6 +1016,42 @@ void encodeGbufNormalWater(id<MTLCommandBuffer> cmdBuf, const ActiveWorldFrame &
 
 void setIdentity4x4(float m[16]) {
     for (int i = 0; i < 16; ++i) m[i] = (i % 5 == 0) ? 1.0f : 0.0f;
+}
+
+void makePerspectiveMatrix4x4(float fovYRad, float aspect, float nearZ, float farZ, bool reversedZ, float out[16]) {
+    std::memset(out, 0, sizeof(float) * 16);
+    float safeAspect = std::max(aspect, 0.01f);
+    float safeNear = std::max(nearZ, 0.001f);
+    float safeFar = std::max(farZ, safeNear + 1.0f);
+    float f = 1.0f / std::tan(fovYRad * 0.5f);
+    out[0] = f / safeAspect;
+    out[5] = f;
+    out[11] = -1.0f;
+    if (!reversedZ) {
+        out[10] = safeFar / (safeNear - safeFar);
+        out[14] = (safeFar * safeNear) / (safeNear - safeFar);
+    } else {
+        out[10] = safeNear / (safeFar - safeNear);
+        out[14] = (safeFar * safeNear) / (safeFar - safeNear);
+    }
+}
+
+float g_lastSniffedFrameTime = 0.0f;
+uint32_t g_stagnantFrameTimeCount = 0;
+
+float resolveGuaranteedFrameTime(const ActiveWorldFrame &frame) {
+    float fallback = static_cast<float>(std::fmod(CACurrentMediaTime(), 3600.0));
+    if (!frame.hasLiveFrameTime || !std::isfinite(frame.liveFrameTime) || frame.liveFrameTime <= 0.0f) {
+        return fallback;
+    }
+    std::lock_guard<std::mutex> lock(renderMutex());
+    if (std::fabs(frame.liveFrameTime - g_lastSniffedFrameTime) < 1e-4f) {
+        if (g_stagnantFrameTimeCount < 1000) g_stagnantFrameTimeCount++;
+    } else {
+        g_lastSniffedFrameTime = frame.liveFrameTime;
+        g_stagnantFrameTimeCount = 0;
+    }
+    return (g_stagnantFrameTimeCount < 2) ? frame.liveFrameTime : fallback;
 }
 
 bool invertMatrix4x4(const float m[16], float out[16]) {
@@ -1079,24 +1116,31 @@ void tryCapturePass3LiveMatrices(id encoder, NSUInteger index, id<MTLBuffer> buf
     float tmp[64];
     std::memcpy(tmp, static_cast<const uint8_t *>(contents) + offset, sizeof(tmp));
 
-    // Validate live MCPE 26.70 Pass-3 layout: [38..39] == (drawableW, drawableH) within 2 px.
+    // Validate live MCPE 26.70 Pass-3 layout flexibly:
+    // accept (drawableW, drawableH) at either [38..39] (classic chunk CB) or [42..43] (shifted draw).
     std::lock_guard<std::mutex> lock(renderMutex());
     ActiveWorldFrame &wf = worldFrame();
     if (!wf.inWorld) return;
     float fw = static_cast<float>(wf.fullW);
     float fh = static_cast<float>(wf.fullH);
-    if (!std::isfinite(tmp[38]) || !std::isfinite(tmp[39])) return;
-    if (std::fabs(tmp[38] - fw) > 2.0f || std::fabs(tmp[39] - fh) > 2.0f) return;
+    const bool matchA = std::isfinite(tmp[38]) && std::isfinite(tmp[39]) &&
+                        std::fabs(tmp[38] - fw) <= 2.0f && std::fabs(tmp[39] - fh) <= 2.0f;
+    const bool matchB = !matchA && std::isfinite(tmp[42]) && std::isfinite(tmp[43]) &&
+                        std::fabs(tmp[42] - fw) <= 2.0f && std::fabs(tmp[43] - fh) <= 2.0f;
+    if (!matchA && !matchB) return;
 
     for (int i = 0; i < 16; ++i) {
         if (!std::isfinite(tmp[i])) return;
     }
-    std::memcpy(wf.liveViewProj, tmp, sizeof(wf.liveViewProj));
-    if (!invertMatrix4x4(wf.liveViewProj, wf.liveInvViewProj)) {
-        setIdentity4x4(wf.liveInvViewProj);
+    float invTmp[16];
+    if (!invertMatrix4x4(tmp, invTmp)) {
+        return;
     }
+    std::memcpy(wf.liveViewProj, tmp, sizeof(wf.liveViewProj));
+    std::memcpy(wf.liveInvViewProj, invTmp, sizeof(wf.liveInvViewProj));
     wf.hasLiveMatrices = true;
-    if (std::isfinite(tmp[43])) {
+    // Only trust tmp[43] as frameTimeCounter when layout A matched (in layout B, tmp[43] is height).
+    if (matchA && std::isfinite(tmp[43]) && tmp[43] > 0.0f) {
         wf.liveFrameTime = tmp[43];
         wf.hasLiveFrameTime = true;
     }
@@ -1145,12 +1189,10 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
     fu.invResolution[0] = 1.0f / std::max(fu.resolution[0], 1.0f);
     fu.invResolution[1] = 1.0f / std::max(fu.resolution[1], 1.0f);
     fu.renderScale = frame.settings.renderScale;
-    fu.frameTimeCounter = frame.hasLiveFrameTime
-        ? frame.liveFrameTime
-        : static_cast<float>(CACurrentMediaTime());
+    fu.frameTimeCounter = resolveGuaranteedFrameTime(frame);
     fu.frameIndex = frameCounter().fetch_add(1, std::memory_order_relaxed);
     fu.nearPlane = 0.05f;
-    fu.farPlane = 200.0f;
+    fu.farPlane = 512.0f;
     fu.isReversedZ = frame.isDepthReversed ? 1.0f : 0.0f;
     fu.skyColor[0] = 0.42f; fu.skyColor[1] = 0.66f; fu.skyColor[2] = 0.96f; fu.skyColor[3] = 1.0f;
     fu.fogColor[0] = 0.56f; fu.fogColor[1] = 0.72f; fu.fogColor[2] = 0.92f; fu.fogColor[3] = 1.0f;
@@ -1158,8 +1200,13 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
         std::memcpy(fu.viewProj, frame.liveViewProj, sizeof(fu.viewProj));
         std::memcpy(fu.invViewProj, frame.liveInvViewProj, sizeof(fu.invViewProj));
     } else {
-        setIdentity4x4(fu.viewProj);
-        setIdentity4x4(fu.invViewProj);
+        constexpr float kFovY70Rad = 70.0f * (3.14159265358979323846f / 180.0f);
+        float aspect = fu.resolution[0] / std::max(fu.resolution[1], 1.0f);
+        makePerspectiveMatrix4x4(kFovY70Rad, aspect, fu.nearPlane, fu.farPlane,
+                                 frame.isDepthReversed, fu.viewProj);
+        if (!invertMatrix4x4(fu.viewProj, fu.invViewProj)) {
+            setIdentity4x4(fu.invViewProj);
+        }
     }
     fu.cameraPosition[0] = 0.0f; fu.cameraPosition[1] = 64.0f; fu.cameraPosition[2] = 0.0f; fu.cameraPosition[3] = 1.0f;
     fu.sunDirection[0] = 0.38f; fu.sunDirection[1] = 0.80f; fu.sunDirection[2] = 0.46f; fu.sunDirection[3] = 0.0f;
@@ -1310,8 +1357,8 @@ void executePostProcessOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
     u.encodeSRGB = isSRGBPixelFormat(compositeTarget.pixelFormat) ? 0.0f : 1.0f;
     u.vignetteSharpen = s.vignetteSharpen ? 1.0f : 0.0f;
     u.nearPlane = 0.05f;
-    u.farPlane = 200.0f;
-    u.timeSec = static_cast<float>(CACurrentMediaTime());
+    u.farPlane = 512.0f;
+    u.timeSec = static_cast<float>(std::fmod(CACurrentMediaTime(), 3600.0));
 
     // Bloom Dual-Kawase pyramid (skip entirely when bloom == 0 for extra FPS).
     if (s.bloomIntensity > 0.001f) {
@@ -2474,7 +2521,7 @@ static void MetalRTXInit(void) {
                 }
             };
             int rc = rebind_symbols(rebs, 1);
-            NSLog(@"[MetalRTX] v0.4.1 initialized (fishhook rc=%d)", rc);
+            NSLog(@"[MetalRTX v0.4.2] initialized (fishhook rc=%d)", rc);
 
             MetalRTXMenuInstallWithRetry(15, MetalRTXRequestFrameDump, getActiveMetalDevice);
         }

@@ -1,6 +1,7 @@
-// MetalRTXMenu.mm — Merged "MRTX · FPS" pill below the hunger bar + v0.4.1
-// floating Shader Pack selector (Built-in + .mclpack), dynamic Profile &
-// Options UI, global scale/MetalFX controls, and Dump Frame button.
+// MetalRTXMenu.mm — Lightweight v0.4.2 iOS/iPadOS UI for MetalRTX.
+// Plain UIKit controls only (zero blur views, zero system popup menus),
+// draggable "MRTX · FPS" capsule pill, inline collapsible pack switcher,
+// live status footer, and clean Shaders / Performance tabs.
 // Zero non-trivial C++ global constructors; zero ARC-banned property names.
 
 #import "MetalRTXMenu.h"
@@ -9,6 +10,9 @@
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #import <os/lock.h>
+
+static NSString *const kMRTXVersionBanner = @"MetalRTX v0.4.2";
+static NSString *const kMRTXVersionBadge  = @"v0.4.2";
 
 static os_unfair_lock g_settingsLock = OS_UNFAIR_LOCK_INIT;
 static MetalRTXSettingsSnapshot g_settings = {
@@ -40,10 +44,36 @@ static NSString *const kKeyRenderScale       = @"com.metalrtx.renderScale";
 static NSString *const kKeyVignetteSharpen   = @"com.metalrtx.vignetteSharpen";
 static NSString *const kKeyUseMetalFXSpatial = @"com.metalrtx.useMetalFXSpatial";
 
-static float clampf(float v, float lo, float hi) {
+static inline float clampf(float v, float lo, float hi) {
     if (v < lo) return lo;
     if (v > hi) return hi;
     return v;
+}
+
+static inline UIColor *mrtxCyanAccent(void) {
+    return [UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:1.0];
+}
+
+static inline UIColor *mrtxCyanSoftText(void) {
+    return [UIColor colorWithRed:0.49 green:0.83 blue:0.99 alpha:1.0];
+}
+
+static inline UIColor *mrtxEmerald(void) {
+    return [UIColor colorWithRed:0.20 green:0.83 blue:0.60 alpha:1.0];
+}
+
+static inline UIColor *mrtxAmber(void) {
+    return [UIColor colorWithRed:0.98 green:0.75 blue:0.14 alpha:1.0];
+}
+
+static inline UIColor *mrtxCoral(void) {
+    return [UIColor colorWithRed:0.97 green:0.44 blue:0.44 alpha:1.0];
+}
+
+static inline NSString *shortProfileLabel(NSString *name) {
+    if (!name.length) return @"";
+    if ([name caseInsensitiveCompare:@"Medium"] == NSOrderedSame) return @"Med";
+    return name;
 }
 
 static void saveSettingsLocked(const MetalRTXSettingsSnapshot *s) {
@@ -58,6 +88,20 @@ static void saveSettingsLocked(const MetalRTXSettingsSnapshot *s) {
     [ud setFloat:s->renderScale forKey:kKeyRenderScale];
     [ud setBool:s->vignetteSharpen forKey:kKeyVignetteSharpen];
     [ud setBool:s->useMetalFXSpatial forKey:kKeyUseMetalFXSpatial];
+}
+
+static MetalRTXSettingsSnapshot defaultSettingsSnapshot(void) {
+    MetalRTXSettingsSnapshot d = {
+        YES,   // shadersEnabled
+        0.35f, // bloomIntensity
+        0.35f, // fogIntensity
+        1.05f, // exposure
+        0.20f, // vibrance
+        1.00f, // renderScale
+        YES,   // vignetteSharpen
+        NO     // useMetalFXSpatial
+    };
+    return d;
 }
 
 extern "C" void MetalRTXMenuLoadSettings(void) {
@@ -91,12 +135,12 @@ extern "C" void MetalRTXMenuLoadSettings(void) {
 
 extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     os_unfair_lock_lock(&g_settingsLock);
-    MetalRTXSettingsSnapshot copy = g_settings;
+    MetalRTXSettingsSnapshot snap = g_settings;
     os_unfair_lock_unlock(&g_settingsLock);
-    return copy;
+    return snap;
 }
 
-// Helper target binding a dynamic UIKit control back to a pack option ID.
+// Helper binding a dynamic UIKit control back to a pack option ID.
 @interface MRTXOptionBinding : NSObject
 @property (nonatomic, strong) MRTXPackOption *option;
 @property (nonatomic, weak) UILabel *valueLabel;
@@ -106,13 +150,40 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
 @end
 
 @interface MetalRTXMenuController : NSObject
+@property (nonatomic, weak) UIWindow *hostWindow;
 @property (nonatomic, weak) UIButton *pillButton;
+@property (nonatomic, weak) UIView *pillDotView;
+@property (nonatomic, weak) UILabel *pillFpsLabel;
+@property (nonatomic, weak) NSLayoutConstraint *pillTopConstraint;
+@property (nonatomic, weak) NSLayoutConstraint *pillTrailingConstraint;
+@property (nonatomic, assign) CGFloat dragStartTop;
+@property (nonatomic, assign) CGFloat dragStartTrailing;
+
 @property (nonatomic, weak) UIView *panelView;
+@property (nonatomic, weak) UISwitch *masterSwitch;
 @property (nonatomic, weak) UIButton *packPickerButton;
+@property (nonatomic, weak) UIStackView *packListStack;
+@property (nonatomic, assign) BOOL packListExpanded;
+@property (nonatomic, strong) NSArray<NSString *> *packRowIds;
+
 @property (nonatomic, weak) UILabel *statusLabel;
+@property (nonatomic, strong) NSString *lastRawStatus;
+@property (nonatomic, assign) BOOL lastCompiling;
+@property (nonatomic, assign) BOOL lastHasError;
+
+@property (nonatomic, weak) UISegmentedControl *tabSwitch;
+@property (nonatomic, weak) UIStackView *shadersTabStack;
+@property (nonatomic, weak) UIView *profileContainer;
+@property (nonatomic, weak) UIStackView *profileRowStack;
+@property (nonatomic, weak) UIScrollView *optionsScrollView;
 @property (nonatomic, weak) UIStackView *dynamicStack;
 @property (nonatomic, weak) NSLayoutConstraint *scrollHeightConstraint;
+
+@property (nonatomic, weak) UIStackView *perfTabStack;
+@property (nonatomic, weak) UISegmentedControl *scaleControl;
+@property (nonatomic, weak) UISwitch *metalFXSwitch;
 @property (nonatomic, weak) UIButton *dumpButton;
+
 @property (nonatomic, weak) UILabel *bloomValueLabel;
 @property (nonatomic, weak) UILabel *fogValueLabel;
 @property (nonatomic, weak) UILabel *exposureValueLabel;
@@ -140,6 +211,7 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     self = [super init];
     if (self) {
         _activeBindings = [NSMutableArray array];
+        _packRowIds = @[];
     }
     return self;
 }
@@ -148,42 +220,91 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     return g_deviceCallback ? g_deviceCallback() : nil;
 }
 
-- (UILabel *)makeLabel:(NSString *)text fontSize:(CGFloat)size bold:(BOOL)bold color:(UIColor *)color {
+- (UILabel *)makeLabel:(NSString *)text font:(UIFont *)font color:(UIColor *)color {
     UILabel *lbl = [[UILabel alloc] init];
     lbl.translatesAutoresizingMaskIntoConstraints = NO;
     lbl.text = text;
-    lbl.font = bold ? [UIFont boldSystemFontOfSize:size] : [UIFont monospacedDigitSystemFontOfSize:size weight:UIFontWeightMedium];
+    lbl.font = font;
     lbl.textColor = color;
     return lbl;
 }
 
+- (UIView *)makeValuePill:(NSString *)initialText outLabel:(UILabel *__strong *)outLabel {
+    UIView *pill = [[UIView alloc] init];
+    pill.translatesAutoresizingMaskIntoConstraints = NO;
+    pill.backgroundColor = [UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:0.12];
+    pill.layer.cornerRadius = 6.0;
+    pill.layer.borderWidth = 0.5;
+    pill.layer.borderColor = [UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:0.26].CGColor;
+
+    UILabel *lbl = [self makeLabel:initialText
+                              font:[UIFont monospacedDigitSystemFontOfSize:10.5 weight:UIFontWeightSemibold]
+                             color:mrtxCyanSoftText()];
+    lbl.textAlignment = NSTextAlignmentCenter;
+    [pill addSubview:lbl];
+    [NSLayoutConstraint activateConstraints:@[
+        [lbl.topAnchor constraintEqualToAnchor:pill.topAnchor constant:2.0],
+        [lbl.bottomAnchor constraintEqualToAnchor:pill.bottomAnchor constant:-2.0],
+        [lbl.leadingAnchor constraintEqualToAnchor:pill.leadingAnchor constant:6.0],
+        [lbl.trailingAnchor constraintEqualToAnchor:pill.trailingAnchor constant:-6.0],
+        [pill.widthAnchor constraintGreaterThanOrEqualToConstant:40.0]
+    ]];
+    if (outLabel) *outLabel = lbl;
+    return pill;
+}
+
 - (UIView *)makeSwitchRowWithTitle:(NSString *)title
+                          subtitle:(NSString *)subtitle
                               isOn:(BOOL)isOn
                              scale:(CGFloat)scale
-                            target:(id)target
                             action:(SEL)action
-                               tag:(NSInteger)tag {
+                               tag:(NSInteger)tag
+                         outSwitch:(UISwitch *__strong *)outSwitch {
     UIView *row = [[UIView alloc] init];
     row.translatesAutoresizingMaskIntoConstraints = NO;
-    UILabel *lbl = [self makeLabel:title fontSize:11.0 bold:YES color:[UIColor colorWithWhite:0.92 alpha:1.0]];
+    row.userInteractionEnabled = YES;
+
+    UIStackView *textStack = [[UIStackView alloc] init];
+    textStack.translatesAutoresizingMaskIntoConstraints = NO;
+    textStack.axis = UILayoutConstraintAxisVertical;
+    textStack.spacing = 1.0;
+
+    UILabel *lbl = [self makeLabel:title
+                              font:[UIFont systemFontOfSize:12.0 weight:UIFontWeightMedium]
+                             color:[UIColor colorWithWhite:0.94 alpha:1.0]];
     lbl.lineBreakMode = NSLineBreakByTruncatingTail;
+    [textStack addArrangedSubview:lbl];
+
+    if (subtitle.length > 0) {
+        UILabel *sub = [self makeLabel:subtitle
+                                  font:[UIFont systemFontOfSize:10.0 weight:UIFontWeightRegular]
+                                 color:[UIColor colorWithWhite:0.62 alpha:1.0]];
+        sub.lineBreakMode = NSLineBreakByTruncatingTail;
+        [textStack addArrangedSubview:sub];
+    }
+
     UISwitch *sw = [[UISwitch alloc] init];
     sw.translatesAutoresizingMaskIntoConstraints = NO;
     sw.on = isOn;
     sw.tag = tag;
-    sw.onTintColor = [UIColor colorWithRed:0.20 green:0.74 blue:1.0 alpha:1.0];
+    sw.onTintColor = mrtxCyanAccent();
     sw.transform = CGAffineTransformMakeScale(scale, scale);
-    [sw addTarget:target action:action forControlEvents:UIControlEventValueChanged];
-    [row addSubview:lbl];
+    [sw addTarget:self action:action forControlEvents:UIControlEventValueChanged];
+
+    [row addSubview:textStack];
     [row addSubview:sw];
+
+    CGFloat rowH = subtitle.length > 0 ? 38.0 : 28.0;
     [NSLayoutConstraint activateConstraints:@[
-        [lbl.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-        [lbl.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
-        [lbl.trailingAnchor constraintLessThanOrEqualToAnchor:sw.leadingAnchor constant:-6.0],
+        [textStack.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+        [textStack.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+        [textStack.trailingAnchor constraintLessThanOrEqualToAnchor:sw.leadingAnchor constant:-8.0],
         [sw.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
         [sw.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
-        [row.heightAnchor constraintEqualToConstant:26.0]
+        [row.heightAnchor constraintGreaterThanOrEqualToConstant:rowH]
     ]];
+
+    if (outSwitch) *outSwitch = sw;
     return row;
 }
 
@@ -191,19 +312,24 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
                                min:(float)minVal
                                max:(float)maxVal
                              value:(float)value
+                             isInt:(BOOL)isInt
                             action:(SEL)action
                                tag:(NSInteger)tag
                         outValueLb:(UILabel *__strong *)outValLbl {
     UIView *row = [[UIView alloc] init];
     row.translatesAutoresizingMaskIntoConstraints = NO;
+    row.userInteractionEnabled = YES;
 
-    UILabel *titleLbl = [self makeLabel:title fontSize:11.0 bold:YES color:[UIColor colorWithWhite:0.92 alpha:1.0]];
+    UILabel *titleLbl = [self makeLabel:title
+                                   font:[UIFont systemFontOfSize:12.0 weight:UIFontWeightMedium]
+                                  color:[UIColor colorWithWhite:0.92 alpha:1.0]];
     titleLbl.lineBreakMode = NSLineBreakByTruncatingTail;
-    UILabel *valLbl = [self makeLabel:[NSString stringWithFormat:@"%.2f", value]
-                             fontSize:11.0
-                                 bold:NO
-                                color:[UIColor colorWithRed:0.45 green:0.86 blue:1.0 alpha:1.0]];
-    valLbl.textAlignment = NSTextAlignmentRight;
+
+    NSString *valStr = isInt
+        ? [NSString stringWithFormat:@"%d", (int)(value + 0.5f)]
+        : [NSString stringWithFormat:@"%.2f", value];
+    UILabel *valLbl = nil;
+    UIView *valPill = [self makeValuePill:valStr outLabel:&valLbl];
 
     UISlider *slider = [[UISlider alloc] init];
     slider.translatesAutoresizingMaskIntoConstraints = NO;
@@ -211,208 +337,299 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     slider.maximumValue = maxVal;
     slider.value = value;
     slider.tag = tag;
-    slider.minimumTrackTintColor = [UIColor colorWithRed:0.25 green:0.74 blue:1.0 alpha:0.95];
-    slider.maximumTrackTintColor = [UIColor colorWithWhite:1.0 alpha:0.22];
+    slider.minimumTrackTintColor = mrtxCyanAccent();
+    slider.maximumTrackTintColor = [UIColor colorWithWhite:1.0 alpha:0.14];
+    slider.thumbTintColor = [UIColor whiteColor];
     [slider addTarget:self action:action forControlEvents:UIControlEventValueChanged];
 
     [row addSubview:titleLbl];
-    [row addSubview:valLbl];
+    [row addSubview:valPill];
     [row addSubview:slider];
 
     [NSLayoutConstraint activateConstraints:@[
-        [titleLbl.topAnchor constraintEqualToAnchor:row.topAnchor],
+        [titleLbl.centerYAnchor constraintEqualToAnchor:valPill.centerYAnchor],
         [titleLbl.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
-        [valLbl.topAnchor constraintEqualToAnchor:row.topAnchor],
-        [valLbl.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
-        [titleLbl.trailingAnchor constraintLessThanOrEqualToAnchor:valLbl.leadingAnchor constant:-6.0],
-        [slider.topAnchor constraintEqualToAnchor:titleLbl.bottomAnchor constant:1.0],
+        [valPill.topAnchor constraintEqualToAnchor:row.topAnchor constant:1.0],
+        [valPill.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+        [titleLbl.trailingAnchor constraintLessThanOrEqualToAnchor:valPill.leadingAnchor constant:-8.0],
+        [slider.topAnchor constraintEqualToAnchor:valPill.bottomAnchor constant:2.0],
         [slider.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
         [slider.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
-        [slider.bottomAnchor constraintEqualToAnchor:row.bottomAnchor]
+        [slider.bottomAnchor constraintEqualToAnchor:row.bottomAnchor constant:-1.0],
+        [slider.heightAnchor constraintEqualToConstant:24.0]
     ]];
 
     if (outValLbl) *outValLbl = valLbl;
     return row;
 }
 
-- (NSAttributedString *)attributedPillTitleForFPS:(int)roundedFps {
-    UIColor *fpsColor;
-    if (roundedFps < 0) {
-        fpsColor = [UIColor colorWithWhite:0.78 alpha:1.0];
-    } else if (roundedFps >= 50) {
-        fpsColor = [UIColor colorWithRed:0.46 green:0.96 blue:0.64 alpha:1.0];
-    } else if (roundedFps >= 35) {
-        fpsColor = [UIColor colorWithRed:1.0 green:0.84 blue:0.35 alpha:1.0];
-    } else {
-        fpsColor = [UIColor colorWithRed:1.0 green:0.45 blue:0.42 alpha:1.0];
-    }
+- (UIButton *)makePlainButtonWithTitle:(NSString *)title
+                              fontSize:(CGFloat)fontSize
+                                weight:(UIFontWeight)weight
+                               bgColor:(UIColor *)bgColor
+                            titleColor:(UIColor *)titleColor
+                           borderColor:(UIColor *)borderColor
+                          cornerRadius:(CGFloat)radius
+                                insets:(NSDirectionalEdgeInsets)insets
+                             alignment:(UIControlContentHorizontalAlignment)alignment {
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+    btn.translatesAutoresizingMaskIntoConstraints = NO;
+    btn.userInteractionEnabled = YES;
+    btn.backgroundColor = bgColor;
+    btn.layer.cornerRadius = radius;
+    btn.layer.borderWidth = borderColor ? 0.75 : 0.0;
+    btn.layer.borderColor = borderColor ? borderColor.CGColor : NULL;
+    btn.contentHorizontalAlignment = alignment;
 
-    NSString *fpsStr = (roundedFps < 0) ? @"--" : [NSString stringWithFormat:@"%d", roundedFps];
-    NSMutableAttributedString *attr = [[NSMutableAttributedString alloc]
-        initWithString:@"MRTX · "
-            attributes:@{
-                NSFontAttributeName: [UIFont boldSystemFontOfSize:11.0],
-                NSForegroundColorAttributeName: [UIColor whiteColor]
-            }];
-    [attr appendAttributedString:[[NSAttributedString alloc]
-        initWithString:fpsStr
-            attributes:@{
-                NSFontAttributeName: [UIFont monospacedDigitSystemFontOfSize:11.0 weight:UIFontWeightBold],
-                NSForegroundColorAttributeName: fpsColor
-            }]];
-    return attr;
-}
-
-- (void)updatePickerButtonTitle:(NSString *)title {
-    UIButton *picker = self.packPickerButton;
-    if (!picker) return;
-    NSString *display = [NSString stringWithFormat:@"%@ ▾", title ?: @"Built-in"];
     if (@available(iOS 15.0, *)) {
-        UIButtonConfiguration *cfg = picker.configuration
-            ? [picker.configuration copy]
-            : [UIButtonConfiguration plainButtonConfiguration];
-        cfg.contentInsets = NSDirectionalEdgeInsetsMake(4.0, 10.0, 4.0, 10.0);
-        cfg.baseForegroundColor = [UIColor whiteColor];
-        NSMutableAttributedString *attr = [[NSMutableAttributedString alloc]
-            initWithString:display
+        UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
+        cfg.contentInsets = insets;
+        cfg.baseForegroundColor = titleColor;
+        cfg.attributedTitle = [[NSAttributedString alloc]
+            initWithString:title ?: @""
                 attributes:@{
-                    NSFontAttributeName: [UIFont boldSystemFontOfSize:11.0],
-                    NSForegroundColorAttributeName: [UIColor whiteColor]
+                    NSFontAttributeName: [UIFont systemFontOfSize:fontSize weight:weight],
+                    NSForegroundColorAttributeName: titleColor
                 }];
-        cfg.attributedTitle = attr;
-        picker.configuration = cfg;
+        btn.configuration = cfg;
     } else {
-        [picker setTitle:display forState:UIControlStateNormal];
+        [btn setTitle:title forState:UIControlStateNormal];
+        [btn setTitleColor:titleColor forState:UIControlStateNormal];
+        btn.titleLabel.font = [UIFont systemFontOfSize:fontSize weight:weight];
+    }
+    return btn;
+}
+
+- (void)applyButtonTitle:(UIButton *)btn
+                   title:(NSString *)title
+                fontSize:(CGFloat)fontSize
+                  weight:(UIFontWeight)weight
+                   color:(UIColor *)color
+                  insets:(NSDirectionalEdgeInsets)insets {
+    if (!btn) return;
+    if (@available(iOS 15.0, *)) {
+        UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
+        cfg.contentInsets = insets;
+        cfg.baseForegroundColor = color;
+        cfg.attributedTitle = [[NSAttributedString alloc]
+            initWithString:title ?: @""
+                attributes:@{
+                    NSFontAttributeName: [UIFont systemFontOfSize:fontSize weight:weight],
+                    NSForegroundColorAttributeName: color
+                }];
+        btn.configuration = cfg;
+    } else {
+        [btn setTitle:title forState:UIControlStateNormal];
+        [btn setTitleColor:color forState:UIControlStateNormal];
     }
 }
 
-- (void)rebuildPackPickerMenu {
+- (NSString *)activePackDisplayName {
+    MRTXPackManager *pm = [MRTXPackManager shared];
+    NSString *activeId = [pm activePackId];
+    if (activeId.length == 0) return @"Built-in";
+    for (MRTXPackInfo *p in [pm availablePacks]) {
+        if ([p.packId isEqualToString:activeId]) return p.name ?: activeId;
+    }
+    return activeId;
+}
+
+- (void)refreshPackPickerHeader {
     UIButton *picker = self.packPickerButton;
     if (!picker) return;
+    NSString *chevron = self.packListExpanded ? @"▴" : @"▾";
+    NSString *title = [NSString stringWithFormat:@"%@  %@", [self activePackDisplayName], chevron];
+    [self applyButtonTitle:picker
+                     title:title
+                  fontSize:12.5
+                    weight:UIFontWeightSemibold
+                     color:[UIColor whiteColor]
+                    insets:NSDirectionalEdgeInsetsMake(6.0, 10.0, 6.0, 10.0)];
+    picker.layer.borderColor = self.packListExpanded
+        ? [UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:0.55].CGColor
+        : [UIColor colorWithWhite:1.0 alpha:0.12].CGColor;
+}
+
+- (UIButton *)makePackRowButtonWithTitle:(NSString *)title
+                                subtitle:(NSString *)subtitle
+                                selected:(BOOL)selected
+                                     tag:(NSInteger)tag {
+    UIColor *bg = selected
+        ? [UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:0.16]
+        : [UIColor colorWithWhite:1.0 alpha:0.04];
+    UIColor *border = selected
+        ? [UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:0.52]
+        : [UIColor colorWithWhite:1.0 alpha:0.06];
+
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+    btn.translatesAutoresizingMaskIntoConstraints = NO;
+    btn.userInteractionEnabled = YES;
+    btn.tag = tag;
+    btn.backgroundColor = bg;
+    btn.layer.cornerRadius = 8.0;
+    btn.layer.borderWidth = selected ? 1.0 : 0.6;
+    btn.layer.borderColor = border.CGColor;
+    [btn addTarget:self action:@selector(onPackRowSelected:) forControlEvents:UIControlEventTouchUpInside];
+
+    UIView *dot = [[UIView alloc] init];
+    dot.translatesAutoresizingMaskIntoConstraints = NO;
+    dot.userInteractionEnabled = NO;
+    dot.layer.cornerRadius = 3.5;
+    dot.backgroundColor = selected ? mrtxCyanAccent() : [UIColor colorWithWhite:1.0 alpha:0.22];
+    if (selected) {
+        dot.layer.shadowColor = mrtxCyanAccent().CGColor;
+        dot.layer.shadowOpacity = 0.85;
+        dot.layer.shadowRadius = 4.0;
+        dot.layer.shadowOffset = CGSizeZero;
+    }
+
+    UILabel *nameLbl = [self makeLabel:title
+                                  font:[UIFont systemFontOfSize:11.5 weight:selected ? UIFontWeightSemibold : UIFontWeightMedium]
+                                 color:selected ? [UIColor whiteColor] : [UIColor colorWithWhite:0.86 alpha:1.0]];
+    nameLbl.userInteractionEnabled = NO;
+    nameLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+
+    [btn addSubview:dot];
+    [btn addSubview:nameLbl];
+
+    NSMutableArray<NSLayoutConstraint *> *constraints = [NSMutableArray arrayWithArray:@[
+        [btn.heightAnchor constraintEqualToConstant:30.0],
+        [dot.leadingAnchor constraintEqualToAnchor:btn.leadingAnchor constant:10.0],
+        [dot.centerYAnchor constraintEqualToAnchor:btn.centerYAnchor],
+        [dot.widthAnchor constraintEqualToConstant:7.0],
+        [dot.heightAnchor constraintEqualToConstant:7.0],
+        [nameLbl.leadingAnchor constraintEqualToAnchor:dot.trailingAnchor constant:8.0],
+        [nameLbl.centerYAnchor constraintEqualToAnchor:btn.centerYAnchor]
+    ]];
+
+    if (subtitle.length > 0) {
+        UILabel *subLbl = [self makeLabel:subtitle
+                                     font:[UIFont monospacedDigitSystemFontOfSize:10.0 weight:UIFontWeightMedium]
+                                    color:selected ? mrtxCyanSoftText() : [UIColor colorWithWhite:0.55 alpha:1.0]];
+        subLbl.userInteractionEnabled = NO;
+        [subLbl setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+        [btn addSubview:subLbl];
+        [constraints addObjectsFromArray:@[
+            [subLbl.trailingAnchor constraintEqualToAnchor:btn.trailingAnchor constant:-10.0],
+            [subLbl.centerYAnchor constraintEqualToAnchor:btn.centerYAnchor],
+            [nameLbl.trailingAnchor constraintLessThanOrEqualToAnchor:subLbl.leadingAnchor constant:-6.0]
+        ]];
+    } else {
+        [constraints addObject:[nameLbl.trailingAnchor constraintEqualToAnchor:btn.trailingAnchor constant:-10.0]];
+    }
+
+    [NSLayoutConstraint activateConstraints:constraints];
+    return btn;
+}
+
+- (void)rebuildInlinePackList {
+    UIStackView *list = self.packListStack;
+    if (!list) return;
+    for (UIView *v in [list.arrangedSubviews copy]) {
+        [list removeArrangedSubview:v];
+        [v removeFromSuperview];
+    }
 
     MRTXPackManager *pm = [MRTXPackManager shared];
-    NSString *activeId = [pm activePackId];
-    NSArray<MRTXPackInfo *> *packs = [pm availablePacks];
-    NSString *activeTitle = @"Built-in";
-    for (MRTXPackInfo *p in packs) {
-        if ([p.packId isEqualToString:activeId]) {
-            activeTitle = p.name;
-            break;
-        }
-    }
-    [self updatePickerButtonTitle:activeTitle];
+    NSString *activeId = [pm activePackId] ?: @"";
+    NSArray<MRTXPackInfo *> *packs = [pm availablePacks] ?: @[];
 
-    __weak __typeof__(self) weakSelf = self;
-    NSMutableArray<UIAction *> *actions = [NSMutableArray array];
-
-    UIAction *builtinAct = [UIAction actionWithTitle:@"Built-in"
-                                               image:nil
-                                          identifier:nil
-                                             handler:^(__kindof UIAction *action) {
-        [[MRTXPackManager shared] selectPackWithId:@"" device:[weakSelf currentDevice]];
-        [weakSelf rebuildPackPickerMenu];
-        [weakSelf rebuildDynamicOptionsUI];
-    }];
-    builtinAct.state = activeId.length == 0 ? UIMenuElementStateOn : UIMenuElementStateOff;
-    [actions addObject:builtinAct];
+    NSMutableArray<NSString *> *ids = [NSMutableArray array];
+    [ids addObject:@""];
+    [list addArrangedSubview:[self makePackRowButtonWithTitle:@"Built-in"
+                                                     subtitle:@"Post"
+                                                     selected:(activeId.length == 0)
+                                                          tag:0]];
 
     for (MRTXPackInfo *p in packs) {
-        NSString *pid = p.packId;
-        NSString *label = [NSString stringWithFormat:@"%@ (v%@)", p.name, p.version];
-        UIAction *act = [UIAction actionWithTitle:label
-                                            image:nil
-                                       identifier:nil
-                                          handler:^(__kindof UIAction *action) {
-            [[MRTXPackManager shared] selectPackWithId:pid device:[weakSelf currentDevice]];
-            [weakSelf rebuildPackPickerMenu];
-            [weakSelf rebuildDynamicOptionsUI];
-        }];
-        act.state = [activeId isEqualToString:pid] ? UIMenuElementStateOn : UIMenuElementStateOff;
-        [actions addObject:act];
+        NSString *pid = p.packId ?: @"";
+        if (pid.length == 0) continue;
+        NSInteger tag = (NSInteger)ids.count;
+        [ids addObject:pid];
+        NSString *ver = p.version.length > 0 ? [NSString stringWithFormat:@"v%@", p.version] : @"";
+        [list addArrangedSubview:[self makePackRowButtonWithTitle:(p.name ?: pid)
+                                                         subtitle:ver
+                                                         selected:[activeId isEqualToString:pid]
+                                                              tag:tag]];
     }
 
-    picker.userInteractionEnabled = YES;
-    picker.menu = [UIMenu menuWithTitle:@"Shader Pack" children:actions];
-    picker.showsMenuAsPrimaryAction = YES;
+    self.packRowIds = ids;
+    list.hidden = !self.packListExpanded;
+    [self refreshPackPickerHeader];
 }
 
-- (UIViewController *)topPresentingViewController {
-    UIWindow *win = self.panelView.window;
-    UIViewController *vc = win ? win.rootViewController : nil;
-    if (!vc) {
-        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-                if (w.rootViewController && !w.hidden) { vc = w.rootViewController; break; }
-            }
-            if (vc) break;
-        }
-    }
-    while (vc.presentedViewController) {
-        vc = vc.presentedViewController;
-    }
-    return vc;
-}
-
-- (void)onPackPickerFallbackTapped:(UIButton *)sender {
-    UIViewController *vc = [self topPresentingViewController];
-    if (!vc) return;
-
-    MRTXPackManager *pm = [MRTXPackManager shared];
-    NSString *activeId = [pm activePackId];
-    NSArray<MRTXPackInfo *> *packs = [pm availablePacks];
-    __weak __typeof__(self) weakSelf = self;
-
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Shader Pack"
-                                                                   message:nil
-                                                            preferredStyle:UIAlertControllerStyleActionSheet];
-    NSString *builtinTitle = (activeId.length == 0) ? @"✓ Built-in" : @"Built-in";
-    [sheet addAction:[UIAlertAction actionWithTitle:builtinTitle
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *action) {
-        [[MRTXPackManager shared] selectPackWithId:@"" device:[weakSelf currentDevice]];
-        [weakSelf rebuildPackPickerMenu];
-        [weakSelf rebuildDynamicOptionsUI];
-    }]];
-
-    for (MRTXPackInfo *p in packs) {
-        NSString *pid = p.packId;
-        NSString *prefix = [activeId isEqualToString:pid] ? @"✓ " : @"";
-        NSString *title = [NSString stringWithFormat:@"%@%@ (v%@)", prefix, p.name, p.version];
-        [sheet addAction:[UIAlertAction actionWithTitle:title
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(UIAlertAction *action) {
-            [[MRTXPackManager shared] selectPackWithId:pid device:[weakSelf currentDevice]];
-            [weakSelf rebuildPackPickerMenu];
-            [weakSelf rebuildDynamicOptionsUI];
-        }]];
-    }
-
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    UIPopoverPresentationController *pop = sheet.popoverPresentationController;
-    if (pop) {
-        pop.sourceView = sender;
-        pop.sourceRect = sender.bounds;
-    }
-    [vc presentViewController:sheet animated:YES completion:nil];
-}
-
-- (void)applyStatusText:(NSString *)status compiling:(BOOL)compiling hasError:(BOOL)hasErr {
+- (void)refreshStatusFooter {
     UILabel *lbl = self.statusLabel;
     if (!lbl) return;
-    if (!status.length) {
-        lbl.hidden = YES;
-        lbl.text = @"";
+
+    MRTXPackManager *pm = [MRTXPackManager shared];
+    MRTXPackInfo *pack = [pm activePackInfo];
+    NSString *prof = [pm activeProfileName];
+    NSString *raw = self.lastRawStatus ?: @"";
+
+    if (self.lastHasError) {
+        NSString *reason = raw;
+        if ([reason hasPrefix:@"Error: "]) reason = [reason substringFromIndex:7];
+        if (reason.length == 0) reason = @"Compile failed";
+        lbl.text = [NSString stringWithFormat:@"● Error: %@", reason];
+        lbl.textColor = mrtxCoral();
+    } else if (self.lastCompiling) {
+        NSString *name = [self activePackDisplayName];
+        lbl.text = [NSString stringWithFormat:@"● Compiling %@…", name];
+        lbl.textColor = mrtxAmber();
+    } else if (!pack) {
+        lbl.text = @"● Built-in Post-Process";
+        lbl.textColor = mrtxEmerald();
+    } else if (prof.length > 0) {
+        lbl.text = [NSString stringWithFormat:@"● Active · %@", prof];
+        lbl.textColor = mrtxEmerald();
+    } else {
+        lbl.text = @"● Active";
+        lbl.textColor = mrtxEmerald();
+    }
+}
+
+- (void)rebuildProfileRowForPack:(MRTXPackInfo *)pack {
+    UIView *container = self.profileContainer;
+    UIStackView *row = self.profileRowStack;
+    if (!container || !row) return;
+
+    for (UIView *v in [row.arrangedSubviews copy]) {
+        [row removeArrangedSubview:v];
+        [v removeFromSuperview];
+    }
+
+    if (!pack || pack.profileOrder.count == 0) {
+        container.hidden = YES;
         return;
     }
-    lbl.hidden = NO;
-    lbl.text = status;
-    if (hasErr) {
-        lbl.textColor = [UIColor colorWithRed:1.0 green:0.46 blue:0.42 alpha:1.0];
-    } else if (compiling) {
-        lbl.textColor = [UIColor colorWithRed:1.0 green:0.84 blue:0.35 alpha:1.0];
-    } else {
-        lbl.textColor = [UIColor colorWithRed:0.48 green:0.96 blue:0.65 alpha:1.0];
+
+    container.hidden = NO;
+    NSString *curProf = [[MRTXPackManager shared] activeProfileName] ?: @"";
+    for (NSUInteger i = 0; i < pack.profileOrder.count; ++i) {
+        NSString *fullProf = pack.profileOrder[i];
+        BOOL active = [fullProf isEqualToString:curProf];
+        UIColor *bg = active
+            ? [UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:0.22]
+            : [UIColor colorWithWhite:1.0 alpha:0.06];
+        UIColor *border = active
+            ? [UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:0.65]
+            : [UIColor colorWithWhite:1.0 alpha:0.09];
+        UIColor *fg = active ? [UIColor whiteColor] : [UIColor colorWithWhite:0.74 alpha:1.0];
+
+        UIButton *btn = [self makePlainButtonWithTitle:shortProfileLabel(fullProf)
+                                              fontSize:11.0
+                                                weight:active ? UIFontWeightSemibold : UIFontWeightMedium
+                                               bgColor:bg
+                                            titleColor:fg
+                                           borderColor:border
+                                          cornerRadius:8.0
+                                                insets:NSDirectionalEdgeInsetsMake(4.0, 4.0, 4.0, 4.0)
+                                             alignment:UIControlContentHorizontalAlignmentCenter];
+        btn.tag = (NSInteger)i;
+        [btn addTarget:self action:@selector(onProfileButtonTapped:) forControlEvents:UIControlEventTouchUpInside];
+        [btn.heightAnchor constraintEqualToConstant:26.0].active = YES;
+        [row addArrangedSubview:btn];
     }
 }
 
@@ -427,47 +644,40 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
 
     MRTXPackManager *pm = [MRTXPackManager shared];
     MRTXPackInfo *pack = [pm activePackInfo];
+    [self rebuildProfileRowForPack:pack];
 
     if (!pack) {
-        // Built-in pipeline controls.
         MetalRTXSettingsSnapshot s = MetalRTXMenuGetSettings();
         UILabel *bloomVal = nil, *fogVal = nil, *expVal = nil, *vibVal = nil;
-        [dyn addArrangedSubview:[self makeSliderRowWithTitle:@"Bloom" min:0.0f max:1.5f value:s.bloomIntensity action:@selector(onBloomChanged:) tag:0 outValueLb:&bloomVal]];
-        [dyn addArrangedSubview:[self makeSliderRowWithTitle:@"Atmospheric Fog" min:0.0f max:1.5f value:s.fogIntensity action:@selector(onFogChanged:) tag:0 outValueLb:&fogVal]];
-        [dyn addArrangedSubview:[self makeSliderRowWithTitle:@"Exposure" min:0.5f max:1.8f value:s.exposure action:@selector(onExposureChanged:) tag:0 outValueLb:&expVal]];
-        [dyn addArrangedSubview:[self makeSliderRowWithTitle:@"Vibrance" min:0.0f max:1.0f value:s.vibrance action:@selector(onVibranceChanged:) tag:0 outValueLb:&vibVal]];
+        [dyn addArrangedSubview:[self makeSliderRowWithTitle:@"Bloom"
+                                                         min:0.0f max:1.5f value:s.bloomIntensity isInt:NO
+                                                      action:@selector(onBloomChanged:) tag:0 outValueLb:&bloomVal]];
+        [dyn addArrangedSubview:[self makeSliderRowWithTitle:@"Atmospheric Fog"
+                                                         min:0.0f max:1.5f value:s.fogIntensity isInt:NO
+                                                      action:@selector(onFogChanged:) tag:0 outValueLb:&fogVal]];
+        [dyn addArrangedSubview:[self makeSliderRowWithTitle:@"Exposure"
+                                                         min:0.5f max:1.8f value:s.exposure isInt:NO
+                                                      action:@selector(onExposureChanged:) tag:0 outValueLb:&expVal]];
+        [dyn addArrangedSubview:[self makeSliderRowWithTitle:@"Vibrance"
+                                                         min:0.0f max:1.0f value:s.vibrance isInt:NO
+                                                      action:@selector(onVibranceChanged:) tag:0 outValueLb:&vibVal]];
         self.bloomValueLabel = bloomVal;
         self.fogValueLabel = fogVal;
         self.exposureValueLabel = expVal;
         self.vibranceValueLabel = vibVal;
+        UISwitch *vigSw = nil;
         [dyn addArrangedSubview:[self makeSwitchRowWithTitle:@"Sharpen & Vignette"
+                                                    subtitle:nil
                                                         isOn:s.vignetteSharpen
-                                                       scale:0.72
-                                                      target:self
+                                                       scale:0.78
                                                       action:@selector(onVignetteSharpenChanged:)
-                                                         tag:0]];
+                                                         tag:0
+                                                   outSwitch:&vigSw]];
+        if (self.scrollHeightConstraint) self.scrollHeightConstraint.constant = 216.0;
     } else {
-        // Dynamic .mclpack Profile selector + manifest-defined options.
-        if (pack.profileOrder.count > 0) {
-            UILabel *profLbl = [self makeLabel:@"Profile" fontSize:10.5 bold:YES color:[UIColor colorWithWhite:0.78 alpha:1.0]];
-            [dyn addArrangedSubview:profLbl];
-
-            UISegmentedControl *profSeg = [[UISegmentedControl alloc] initWithItems:pack.profileOrder];
-            profSeg.translatesAutoresizingMaskIntoConstraints = NO;
-            NSString *curProf = [pm activeProfileName];
-            NSUInteger selIdx = curProf ? [pack.profileOrder indexOfObject:curProf] : NSNotFound;
-            if (selIdx != NSNotFound) profSeg.selectedSegmentIndex = (NSInteger)selIdx;
-            profSeg.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.12];
-            profSeg.selectedSegmentTintColor = [UIColor colorWithRed:0.20 green:0.70 blue:0.98 alpha:0.90];
-            [profSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor], NSFontAttributeName: [UIFont boldSystemFontOfSize:10.5]} forState:UIControlStateNormal];
-            [profSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor], NSFontAttributeName: [UIFont boldSystemFontOfSize:10.5]} forState:UIControlStateSelected];
-            [profSeg addTarget:self action:@selector(onPackProfileChanged:) forControlEvents:UIControlEventValueChanged];
-            [dyn addArrangedSubview:profSeg];
-            [profSeg.heightAnchor constraintEqualToConstant:25.0].active = YES;
-        }
-
         NSDictionary<NSString *, id> *vals = [pm activeOptionValues];
         for (MRTXPackOption *opt in pack.options) {
+            if (opt.hidden) continue;
             NSInteger tag = (NSInteger)self.activeBindings.count;
             id curVal = vals[opt.optionId] ?: opt.defaultVal;
 
@@ -476,86 +686,131 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
             [self.activeBindings addObject:binding];
 
             if ([opt.type isEqualToString:@"bool"]) {
-                BOOL isOn = [curVal boolValue];
+                UISwitch *sw = nil;
                 [dyn addArrangedSubview:[self makeSwitchRowWithTitle:opt.label
-                                                                isOn:isOn
-                                                               scale:0.72
-                                                              target:self
+                                                            subtitle:nil
+                                                                isOn:[curVal boolValue]
+                                                               scale:0.78
                                                               action:@selector(onPackBoolChanged:)
-                                                                 tag:tag]];
+                                                                 tag:tag
+                                                           outSwitch:&sw]];
             } else if ([opt.type isEqualToString:@"enum"] && opt.enumValues.count > 0) {
-                UILabel *eLbl = [self makeLabel:opt.label fontSize:10.5 bold:YES color:[UIColor colorWithWhite:0.92 alpha:1.0]];
+                UILabel *eLbl = [self makeLabel:opt.label
+                                           font:[UIFont systemFontOfSize:11.5 weight:UIFontWeightMedium]
+                                          color:[UIColor colorWithWhite:0.90 alpha:1.0]];
                 [dyn addArrangedSubview:eLbl];
                 UISegmentedControl *eSeg = [[UISegmentedControl alloc] initWithItems:opt.enumValues];
                 eSeg.translatesAutoresizingMaskIntoConstraints = NO;
                 NSInteger idx = [curVal integerValue];
                 if (idx >= 0 && idx < (NSInteger)opt.enumValues.count) eSeg.selectedSegmentIndex = idx;
                 eSeg.tag = tag;
-                eSeg.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.12];
-                eSeg.selectedSegmentTintColor = [UIColor colorWithRed:0.20 green:0.70 blue:0.98 alpha:0.90];
-                [eSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor], NSFontAttributeName: [UIFont boldSystemFontOfSize:10.0]} forState:UIControlStateNormal];
+                eSeg.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
+                eSeg.selectedSegmentTintColor = [UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:0.28];
+                [eSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.82 alpha:1.0],
+                                               NSFontAttributeName: [UIFont systemFontOfSize:10.5 weight:UIFontWeightMedium]}
+                                    forState:UIControlStateNormal];
+                [eSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor],
+                                               NSFontAttributeName: [UIFont systemFontOfSize:10.5 weight:UIFontWeightSemibold]}
+                                    forState:UIControlStateSelected];
                 [eSeg addTarget:self action:@selector(onPackEnumChanged:) forControlEvents:UIControlEventValueChanged];
                 [dyn addArrangedSubview:eSeg];
-                [eSeg.heightAnchor constraintEqualToConstant:24.0].active = YES;
+                [eSeg.heightAnchor constraintEqualToConstant:26.0].active = YES;
             } else {
                 float minV = (float)opt.minVal;
                 float maxV = (float)(opt.maxVal > opt.minVal ? opt.maxVal : opt.minVal + 1.0);
-                float fVal = [curVal floatValue];
+                float fVal = clampf([curVal floatValue], minV, maxV);
+                BOOL isInt = [opt.type isEqualToString:@"int"];
                 UILabel *valLbl = nil;
                 [dyn addArrangedSubview:[self makeSliderRowWithTitle:opt.label
                                                                  min:minV
                                                                  max:maxV
                                                                value:fVal
+                                                               isInt:isInt
                                                               action:@selector(onPackSliderChanged:)
                                                                  tag:tag
                                                           outValueLb:&valLbl]];
                 binding.valueLabel = valLbl;
-                if ([opt.type isEqualToString:@"int"] && valLbl) {
-                    valLbl.text = [NSString stringWithFormat:@"%d", (int)(fVal + 0.5f)];
-                }
             }
         }
+        if (self.scrollHeightConstraint) self.scrollHeightConstraint.constant = 236.0;
     }
 
-    if (self.scrollHeightConstraint) {
-        self.scrollHeightConstraint.constant = pack ? 235.0 : 222.0;
+    if (self.optionsScrollView) {
+        [self.optionsScrollView setContentOffset:CGPointZero animated:NO];
     }
+    [self refreshStatusFooter];
 }
 
 - (void)installIntoWindow:(UIWindow *)window {
     if (!window || self.pillButton != nil) return;
+    self.hostWindow = window;
     MetalRTXMenuLoadSettings();
     MetalRTXSettingsSnapshot s = MetalRTXMenuGetSettings();
-
     UILayoutGuide *safe = window.safeAreaLayoutGuide;
 
-    // Merged "MRTX · 60" pill positioned cleanly below the top-right hunger bar.
-    UIButton *pillBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    // 1. Draggable floating capsule pill ("MRTX · 60") with live FPS status dot.
+    UIButton *pillBtn = [UIButton buttonWithType:UIButtonTypeCustom];
     pillBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    [pillBtn setAttributedTitle:[self attributedPillTitleForFPS:-1] forState:UIControlStateNormal];
-    pillBtn.backgroundColor = [UIColor colorWithRed:0.06 green:0.09 blue:0.14 alpha:0.74];
-    pillBtn.layer.cornerRadius = 13.0;
-    pillBtn.layer.borderWidth = 0.9;
-    pillBtn.layer.borderColor = [UIColor colorWithRed:0.32 green:0.78 blue:1.0 alpha:0.55].CGColor;
+    pillBtn.backgroundColor = [UIColor colorWithRed:14.0/255.0 green:17.0/255.0 blue:23.0/255.0 alpha:0.90];
+    pillBtn.layer.cornerRadius = 15.0;
+    pillBtn.layer.borderWidth = 1.0;
+    pillBtn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.14].CGColor;
+    pillBtn.layer.shadowColor = [UIColor blackColor].CGColor;
+    pillBtn.layer.shadowOpacity = 0.35;
+    pillBtn.layer.shadowRadius = 8.0;
+    pillBtn.layer.shadowOffset = CGSizeMake(0.0, 3.0);
     pillBtn.layer.zPosition = 9999.0;
+    pillBtn.accessibilityLabel = kMRTXVersionBanner;
     [pillBtn addTarget:self action:@selector(onTogglePanel:) forControlEvents:UIControlEventTouchUpInside];
+
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPillPanned:)];
+    pan.cancelsTouchesInView = YES;
+    [pillBtn addGestureRecognizer:pan];
+
+    UIView *fpsDot = [[UIView alloc] init];
+    fpsDot.translatesAutoresizingMaskIntoConstraints = NO;
+    fpsDot.userInteractionEnabled = NO;
+    fpsDot.layer.cornerRadius = 3.5;
+    fpsDot.backgroundColor = [UIColor colorWithWhite:0.58 alpha:1.0];
+
+    UILabel *pillLbl = [self makeLabel:@"MRTX · --"
+                                  font:[UIFont monospacedDigitSystemFontOfSize:12.0 weight:UIFontWeightSemibold]
+                                 color:[UIColor colorWithWhite:0.96 alpha:1.0]];
+    pillLbl.userInteractionEnabled = NO;
+    pillLbl.textAlignment = NSTextAlignmentCenter;
+
+    [pillBtn addSubview:fpsDot];
+    [pillBtn addSubview:pillLbl];
     [window addSubview:pillBtn];
     self.pillButton = pillBtn;
+    self.pillDotView = fpsDot;
+    self.pillFpsLabel = pillLbl;
 
-    // Floating settings panel.
+    [NSLayoutConstraint activateConstraints:@[
+        [fpsDot.leadingAnchor constraintEqualToAnchor:pillBtn.leadingAnchor constant:10.0],
+        [fpsDot.centerYAnchor constraintEqualToAnchor:pillBtn.centerYAnchor],
+        [fpsDot.widthAnchor constraintEqualToConstant:7.0],
+        [fpsDot.heightAnchor constraintEqualToConstant:7.0],
+        [pillLbl.leadingAnchor constraintEqualToAnchor:fpsDot.trailingAnchor constant:6.0],
+        [pillLbl.trailingAnchor constraintEqualToAnchor:pillBtn.trailingAnchor constant:-11.0],
+        [pillLbl.centerYAnchor constraintEqualToAnchor:pillBtn.centerYAnchor]
+    ]];
+
+    // 2. Translucent obsidian panel (ZERO blur views -> 0.0 ms GPU overhead).
     UIView *panel = [[UIView alloc] init];
     panel.translatesAutoresizingMaskIntoConstraints = NO;
     panel.hidden = YES;
     panel.userInteractionEnabled = YES;
-    panel.backgroundColor = [UIColor colorWithRed:0.06 green:0.07 blue:0.11 alpha:0.90];
-    panel.layer.cornerRadius = 14.0;
+    panel.accessibilityLabel = kMRTXVersionBanner;
+    panel.backgroundColor = [UIColor colorWithRed:14.0/255.0 green:17.0/255.0 blue:23.0/255.0 alpha:0.92];
+    panel.layer.cornerRadius = 18.0;
     panel.layer.borderWidth = 1.0;
-    panel.layer.borderColor = [UIColor colorWithRed:0.35 green:0.78 blue:1.0 alpha:0.35].CGColor;
-    panel.layer.zPosition = 10000.0;
+    panel.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.12].CGColor;
     panel.layer.shadowColor = [UIColor blackColor].CGColor;
     panel.layer.shadowOpacity = 0.45;
-    panel.layer.shadowRadius = 12.0;
-    panel.layer.shadowOffset = CGSizeMake(0.0, 6.0);
+    panel.layer.shadowRadius = 18.0;
+    panel.layer.shadowOffset = CGSizeMake(0.0, 8.0);
+    panel.layer.zPosition = 10000.0;
     [window addSubview:panel];
     self.panelView = panel;
 
@@ -563,111 +818,219 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     rootStack.translatesAutoresizingMaskIntoConstraints = NO;
     rootStack.userInteractionEnabled = YES;
     rootStack.axis = UILayoutConstraintAxisVertical;
-    rootStack.spacing = 8.0;
+    rootStack.spacing = 10.0;
     [panel addSubview:rootStack];
 
-    // Header row.
+    // 2a. Header Row: MetalRTX [v0.4.2] | [Shaders UISwitch] [✕]
     UIView *header = [[UIView alloc] init];
     header.translatesAutoresizingMaskIntoConstraints = NO;
-    UILabel *title = [self makeLabel:@"MetalRTX v0.4.1" fontSize:13.0 bold:YES color:[UIColor whiteColor]];
-    UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    closeBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    [closeBtn setTitle:@"✕" forState:UIControlStateNormal];
-    [closeBtn setTitleColor:[UIColor colorWithWhite:0.82 alpha:1.0] forState:UIControlStateNormal];
-    closeBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13.0];
+    header.userInteractionEnabled = YES;
+
+    UILabel *brand = [self makeLabel:@"MetalRTX"
+                                font:[UIFont systemFontOfSize:16.0 weight:UIFontWeightBold]
+                               color:[UIColor whiteColor]];
+
+    UIView *badge = [[UIView alloc] init];
+    badge.translatesAutoresizingMaskIntoConstraints = NO;
+    badge.backgroundColor = [UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:0.16];
+    badge.layer.cornerRadius = 8.0;
+    badge.layer.borderWidth = 0.75;
+    badge.layer.borderColor = [UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:0.38].CGColor;
+    UILabel *badgeLbl = [self makeLabel:kMRTXVersionBadge
+                                   font:[UIFont monospacedDigitSystemFontOfSize:10.0 weight:UIFontWeightBold]
+                                  color:mrtxCyanSoftText()];
+    [badge addSubview:badgeLbl];
+
+    UISwitch *masterSw = [[UISwitch alloc] init];
+    masterSw.translatesAutoresizingMaskIntoConstraints = NO;
+    masterSw.on = s.shadersEnabled;
+    masterSw.onTintColor = mrtxCyanAccent();
+    masterSw.transform = CGAffineTransformMakeScale(0.82, 0.82);
+    [masterSw addTarget:self action:@selector(onShadersChanged:) forControlEvents:UIControlEventValueChanged];
+    self.masterSwitch = masterSw;
+
+    UIButton *closeBtn = [self makePlainButtonWithTitle:@"✕"
+                                               fontSize:12.0
+                                                 weight:UIFontWeightBold
+                                                bgColor:[UIColor colorWithWhite:1.0 alpha:0.08]
+                                             titleColor:[UIColor colorWithWhite:0.84 alpha:1.0]
+                                            borderColor:[UIColor colorWithWhite:1.0 alpha:0.10]
+                                           cornerRadius:13.0
+                                                 insets:NSDirectionalEdgeInsetsZero
+                                              alignment:UIControlContentHorizontalAlignmentCenter];
     [closeBtn addTarget:self action:@selector(onTogglePanel:) forControlEvents:UIControlEventTouchUpInside];
-    [header addSubview:title];
+
+    [header addSubview:brand];
+    [header addSubview:badge];
+    [header addSubview:masterSw];
     [header addSubview:closeBtn];
     [NSLayoutConstraint activateConstraints:@[
-        [title.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
-        [title.leadingAnchor constraintEqualToAnchor:header.leadingAnchor],
-        [closeBtn.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
+        [brand.leadingAnchor constraintEqualToAnchor:header.leadingAnchor],
+        [brand.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
+        [badge.leadingAnchor constraintEqualToAnchor:brand.trailingAnchor constant:7.0],
+        [badge.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
+        [badgeLbl.topAnchor constraintEqualToAnchor:badge.topAnchor constant:2.0],
+        [badgeLbl.bottomAnchor constraintEqualToAnchor:badge.bottomAnchor constant:-2.0],
+        [badgeLbl.leadingAnchor constraintEqualToAnchor:badge.leadingAnchor constant:6.0],
+        [badgeLbl.trailingAnchor constraintEqualToAnchor:badge.trailingAnchor constant:-6.0],
         [closeBtn.trailingAnchor constraintEqualToAnchor:header.trailingAnchor],
-        [closeBtn.widthAnchor constraintEqualToConstant:28.0],
-        [header.heightAnchor constraintEqualToConstant:22.0]
+        [closeBtn.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
+        [closeBtn.widthAnchor constraintEqualToConstant:26.0],
+        [closeBtn.heightAnchor constraintEqualToConstant:26.0],
+        [masterSw.trailingAnchor constraintEqualToAnchor:closeBtn.leadingAnchor constant:-6.0],
+        [masterSw.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
+        [header.heightAnchor constraintEqualToConstant:28.0]
     ]];
     [rootStack addArrangedSubview:header];
 
-    // Master Shaders toggle.
-    [rootStack addArrangedSubview:[self makeSwitchRowWithTitle:@"Shaders"
-                                                          isOn:s.shadersEnabled
-                                                         scale:0.76
-                                                        target:self
-                                                        action:@selector(onShadersChanged:)
-                                                           tag:0]];
+    // 2b. Pack Card: plain-UIButton inline picker + reload + collapsible list + 1-line status footer.
+    UIView *packCard = [[UIView alloc] init];
+    packCard.translatesAutoresizingMaskIntoConstraints = NO;
+    packCard.userInteractionEnabled = YES;
+    packCard.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.055];
+    packCard.layer.cornerRadius = 12.0;
+    packCard.layer.borderWidth = 0.75;
+    packCard.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.09].CGColor;
 
-    // Shader Pack picker row + Reload button.
-    UIView *packRow = [[UIView alloc] init];
-    packRow.translatesAutoresizingMaskIntoConstraints = NO;
-    packRow.userInteractionEnabled = YES;
+    UIStackView *cardStack = [[UIStackView alloc] init];
+    cardStack.translatesAutoresizingMaskIntoConstraints = NO;
+    cardStack.userInteractionEnabled = YES;
+    cardStack.axis = UILayoutConstraintAxisVertical;
+    cardStack.spacing = 7.0;
+    [packCard addSubview:cardStack];
 
-    UIButton *picker = [UIButton buttonWithType:UIButtonTypeSystem];
-    picker.translatesAutoresizingMaskIntoConstraints = NO;
-    picker.userInteractionEnabled = YES;
-    if (@available(iOS 15.0, *)) {
-        UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
-        cfg.contentInsets = NSDirectionalEdgeInsetsMake(4.0, 10.0, 4.0, 10.0);
-        cfg.baseForegroundColor = [UIColor whiteColor];
-        picker.configuration = cfg;
-    }
-    picker.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
-    picker.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.12];
-    picker.layer.cornerRadius = 7.0;
-    picker.layer.borderWidth = 0.75;
-    picker.layer.borderColor = [UIColor colorWithRed:0.35 green:0.78 blue:1.0 alpha:0.35].CGColor;
-    picker.showsMenuAsPrimaryAction = YES;
-    [picker addTarget:self action:@selector(onPackPickerFallbackTapped:) forControlEvents:UIControlEventTouchUpInside];
+    UIView *pickerRow = [[UIView alloc] init];
+    pickerRow.translatesAutoresizingMaskIntoConstraints = NO;
+    pickerRow.userInteractionEnabled = YES;
+
+    UIButton *picker = [self makePlainButtonWithTitle:@"Built-in  ▾"
+                                             fontSize:12.5
+                                               weight:UIFontWeightSemibold
+                                              bgColor:[UIColor colorWithWhite:1.0 alpha:0.07]
+                                           titleColor:[UIColor whiteColor]
+                                          borderColor:[UIColor colorWithWhite:1.0 alpha:0.12]
+                                         cornerRadius:9.0
+                                               insets:NSDirectionalEdgeInsetsMake(6.0, 10.0, 6.0, 10.0)
+                                            alignment:UIControlContentHorizontalAlignmentLeft];
+    [picker addTarget:self action:@selector(onPackPickerTapped:) forControlEvents:UIControlEventTouchUpInside];
     self.packPickerButton = picker;
 
-    UIButton *reloadBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    reloadBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    [reloadBtn setTitle:@"↻" forState:UIControlStateNormal];
-    [reloadBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    reloadBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13.0];
-    reloadBtn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.12];
-    reloadBtn.layer.cornerRadius = 7.0;
+    UIButton *reloadBtn = [self makePlainButtonWithTitle:@"↻"
+                                                fontSize:14.0
+                                                  weight:UIFontWeightSemibold
+                                                 bgColor:[UIColor colorWithWhite:1.0 alpha:0.08]
+                                              titleColor:[UIColor colorWithWhite:0.92 alpha:1.0]
+                                             borderColor:[UIColor colorWithWhite:1.0 alpha:0.12]
+                                            cornerRadius:9.0
+                                                  insets:NSDirectionalEdgeInsetsZero
+                                               alignment:UIControlContentHorizontalAlignmentCenter];
     [reloadBtn addTarget:self action:@selector(onReloadPacks:) forControlEvents:UIControlEventTouchUpInside];
 
-    [packRow addSubview:picker];
-    [packRow addSubview:reloadBtn];
+    [pickerRow addSubview:picker];
+    [pickerRow addSubview:reloadBtn];
     [NSLayoutConstraint activateConstraints:@[
-        [picker.topAnchor constraintEqualToAnchor:packRow.topAnchor],
-        [picker.bottomAnchor constraintEqualToAnchor:packRow.bottomAnchor],
-        [picker.leadingAnchor constraintEqualToAnchor:packRow.leadingAnchor],
+        [picker.topAnchor constraintEqualToAnchor:pickerRow.topAnchor],
+        [picker.bottomAnchor constraintEqualToAnchor:pickerRow.bottomAnchor],
+        [picker.leadingAnchor constraintEqualToAnchor:pickerRow.leadingAnchor],
         [picker.trailingAnchor constraintEqualToAnchor:reloadBtn.leadingAnchor constant:-6.0],
-        [reloadBtn.topAnchor constraintEqualToAnchor:packRow.topAnchor],
-        [reloadBtn.bottomAnchor constraintEqualToAnchor:packRow.bottomAnchor],
-        [reloadBtn.trailingAnchor constraintEqualToAnchor:packRow.trailingAnchor],
-        [reloadBtn.widthAnchor constraintEqualToConstant:30.0],
-        [packRow.heightAnchor constraintEqualToConstant:30.0]
+        [reloadBtn.topAnchor constraintEqualToAnchor:pickerRow.topAnchor],
+        [reloadBtn.bottomAnchor constraintEqualToAnchor:pickerRow.bottomAnchor],
+        [reloadBtn.trailingAnchor constraintEqualToAnchor:pickerRow.trailingAnchor],
+        [reloadBtn.widthAnchor constraintEqualToConstant:32.0],
+        [pickerRow.heightAnchor constraintEqualToConstant:32.0]
     ]];
-    [rootStack addArrangedSubview:packRow];
+    [cardStack addArrangedSubview:pickerRow];
 
-    // Pack status line.
-    UILabel *statusLbl = [self makeLabel:@"" fontSize:10.0 bold:NO color:[UIColor colorWithRed:1.0 green:0.84 blue:0.35 alpha:1.0]];
-    statusLbl.hidden = YES;
+    UIStackView *packList = [[UIStackView alloc] init];
+    packList.translatesAutoresizingMaskIntoConstraints = NO;
+    packList.userInteractionEnabled = YES;
+    packList.axis = UILayoutConstraintAxisVertical;
+    packList.spacing = 5.0;
+    packList.hidden = YES;
+    [cardStack addArrangedSubview:packList];
+    self.packListStack = packList;
+
+    UILabel *statusLbl = [self makeLabel:@"● Built-in Post-Process"
+                                    font:[UIFont systemFontOfSize:11.0 weight:UIFontWeightSemibold]
+                                   color:mrtxEmerald()];
     statusLbl.numberOfLines = 1;
     statusLbl.lineBreakMode = NSLineBreakByTruncatingTail;
-    [rootStack addArrangedSubview:statusLbl];
+    [cardStack addArrangedSubview:statusLbl];
     self.statusLabel = statusLbl;
 
-    // Scrollable dynamic section (Built-in controls OR active .mclpack profile & options).
+    [NSLayoutConstraint activateConstraints:@[
+        [cardStack.topAnchor constraintEqualToAnchor:packCard.topAnchor constant:10.0],
+        [cardStack.bottomAnchor constraintEqualToAnchor:packCard.bottomAnchor constant:-10.0],
+        [cardStack.leadingAnchor constraintEqualToAnchor:packCard.leadingAnchor constant:10.0],
+        [cardStack.trailingAnchor constraintEqualToAnchor:packCard.trailingAnchor constant:-10.0]
+    ]];
+    [rootStack addArrangedSubview:packCard];
+
+    // 2c. 2-Tab Switcher: Shaders | Performance
+    UISegmentedControl *tabs = [[UISegmentedControl alloc] initWithItems:@[@"Shaders", @"Performance"]];
+    tabs.translatesAutoresizingMaskIntoConstraints = NO;
+    tabs.selectedSegmentIndex = 0;
+    tabs.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.06];
+    tabs.selectedSegmentTintColor = [UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:0.24];
+    [tabs setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.70 alpha:1.0],
+                                   NSFontAttributeName: [UIFont systemFontOfSize:12.0 weight:UIFontWeightMedium]}
+                        forState:UIControlStateNormal];
+    [tabs setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor],
+                                   NSFontAttributeName: [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold]}
+                        forState:UIControlStateSelected];
+    [tabs addTarget:self action:@selector(onTabChanged:) forControlEvents:UIControlEventValueChanged];
+    [tabs.heightAnchor constraintEqualToConstant:30.0].active = YES;
+    [rootStack addArrangedSubview:tabs];
+    self.tabSwitch = tabs;
+
+    // 2d. Shaders Tab
+    UIStackView *shadersTab = [[UIStackView alloc] init];
+    shadersTab.translatesAutoresizingMaskIntoConstraints = NO;
+    shadersTab.userInteractionEnabled = YES;
+    shadersTab.axis = UILayoutConstraintAxisVertical;
+    shadersTab.spacing = 8.0;
+    self.shadersTabStack = shadersTab;
+
+    UIView *profContainer = [[UIView alloc] init];
+    profContainer.translatesAutoresizingMaskIntoConstraints = NO;
+    profContainer.userInteractionEnabled = YES;
+    UIStackView *profRow = [[UIStackView alloc] init];
+    profRow.translatesAutoresizingMaskIntoConstraints = NO;
+    profRow.userInteractionEnabled = YES;
+    profRow.axis = UILayoutConstraintAxisHorizontal;
+    profRow.distribution = UIStackViewDistributionFillEqually;
+    profRow.spacing = 5.0;
+    [profContainer addSubview:profRow];
+    [NSLayoutConstraint activateConstraints:@[
+        [profRow.topAnchor constraintEqualToAnchor:profContainer.topAnchor],
+        [profRow.bottomAnchor constraintEqualToAnchor:profContainer.bottomAnchor],
+        [profRow.leadingAnchor constraintEqualToAnchor:profContainer.leadingAnchor],
+        [profRow.trailingAnchor constraintEqualToAnchor:profContainer.trailingAnchor]
+    ]];
+    [shadersTab addArrangedSubview:profContainer];
+    self.profileContainer = profContainer;
+    self.profileRowStack = profRow;
+
     UIScrollView *scroll = [[UIScrollView alloc] init];
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
     scroll.userInteractionEnabled = YES;
     scroll.clipsToBounds = YES;
     scroll.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
     scroll.showsVerticalScrollIndicator = YES;
+    scroll.indicatorStyle = UIScrollViewIndicatorStyleWhite;
     scroll.alwaysBounceVertical = NO;
+    self.optionsScrollView = scroll;
+
     UIStackView *dynStack = [[UIStackView alloc] init];
     dynStack.translatesAutoresizingMaskIntoConstraints = NO;
     dynStack.userInteractionEnabled = YES;
     dynStack.axis = UILayoutConstraintAxisVertical;
-    dynStack.spacing = 7.0;
+    dynStack.spacing = 9.0;
     [scroll addSubview:dynStack];
     self.dynamicStack = dynStack;
 
-    NSLayoutConstraint *scrollH = [scroll.heightAnchor constraintEqualToConstant:216.0];
+    NSLayoutConstraint *scrollH = [scroll.heightAnchor constraintEqualToConstant:236.0];
+    scrollH.priority = UILayoutPriorityDefaultHigh;
     scrollH.active = YES;
     self.scrollHeightConstraint = scrollH;
 
@@ -678,80 +1041,187 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
         [dynStack.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor],
         [dynStack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor]
     ]];
-    [rootStack addArrangedSubview:scroll];
+    [shadersTab addArrangedSubview:scroll];
+    [rootStack addArrangedSubview:shadersTab];
 
-    // Subtle divider.
-    UIView *div = [[UIView alloc] init];
-    div.translatesAutoresizingMaskIntoConstraints = NO;
-    div.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.14];
-    [div.heightAnchor constraintEqualToConstant:1.0].active = YES;
-    [rootStack addArrangedSubview:div];
+    // 2e. Performance Tab
+    UIStackView *perfTab = [[UIStackView alloc] init];
+    perfTab.translatesAutoresizingMaskIntoConstraints = NO;
+    perfTab.userInteractionEnabled = YES;
+    perfTab.axis = UILayoutConstraintAxisVertical;
+    perfTab.spacing = 12.0;
+    perfTab.hidden = YES;
+    self.perfTabStack = perfTab;
 
-    // Global controls (always accessible).
-    UILabel *scaleLbl = [self makeLabel:@"Render Scale" fontSize:10.5 bold:YES color:[UIColor colorWithWhite:0.85 alpha:1.0]];
-    [rootStack addArrangedSubview:scaleLbl];
-
+    UIView *scaleSection = [[UIView alloc] init];
+    scaleSection.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *scaleLbl = [self makeLabel:@"Render Scale"
+                                   font:[UIFont systemFontOfSize:12.0 weight:UIFontWeightMedium]
+                                  color:[UIColor colorWithWhite:0.92 alpha:1.0]];
     UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:@[@"100%", @"75%", @"65%"]];
     seg.translatesAutoresizingMaskIntoConstraints = NO;
     if (s.renderScale < 0.70f) seg.selectedSegmentIndex = 2;
     else if (s.renderScale < 0.88f) seg.selectedSegmentIndex = 1;
     else seg.selectedSegmentIndex = 0;
-    seg.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.12];
-    seg.selectedSegmentTintColor = [UIColor colorWithRed:0.20 green:0.70 blue:0.98 alpha:0.90];
-    [seg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor], NSFontAttributeName: [UIFont boldSystemFontOfSize:11.0]} forState:UIControlStateNormal];
-    [seg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor], NSFontAttributeName: [UIFont boldSystemFontOfSize:11.0]} forState:UIControlStateSelected];
+    seg.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.07];
+    seg.selectedSegmentTintColor = [UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:0.28];
+    [seg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.76 alpha:1.0],
+                                  NSFontAttributeName: [UIFont monospacedDigitSystemFontOfSize:11.5 weight:UIFontWeightMedium]}
+                       forState:UIControlStateNormal];
+    [seg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor],
+                                  NSFontAttributeName: [UIFont monospacedDigitSystemFontOfSize:11.5 weight:UIFontWeightSemibold]}
+                       forState:UIControlStateSelected];
     [seg addTarget:self action:@selector(onScaleChanged:) forControlEvents:UIControlEventValueChanged];
-    [rootStack addArrangedSubview:seg];
-    [seg.heightAnchor constraintEqualToConstant:25.0].active = YES;
+    [scaleSection addSubview:scaleLbl];
+    [scaleSection addSubview:seg];
+    [NSLayoutConstraint activateConstraints:@[
+        [scaleLbl.topAnchor constraintEqualToAnchor:scaleSection.topAnchor],
+        [scaleLbl.leadingAnchor constraintEqualToAnchor:scaleSection.leadingAnchor],
+        [seg.topAnchor constraintEqualToAnchor:scaleLbl.bottomAnchor constant:6.0],
+        [seg.leadingAnchor constraintEqualToAnchor:scaleSection.leadingAnchor],
+        [seg.trailingAnchor constraintEqualToAnchor:scaleSection.trailingAnchor],
+        [seg.bottomAnchor constraintEqualToAnchor:scaleSection.bottomAnchor],
+        [seg.heightAnchor constraintEqualToConstant:30.0]
+    ]];
+    [perfTab addArrangedSubview:scaleSection];
+    self.scaleControl = seg;
 
-    [rootStack addArrangedSubview:[self makeSwitchRowWithTitle:@"MetalFX Spatial (Beta)"
-                                                          isOn:s.useMetalFXSpatial
-                                                         scale:0.70
-                                                        target:self
-                                                        action:@selector(onMetalFXChanged:)
-                                                           tag:0]];
+    UISwitch *fxSw = nil;
+    [perfTab addArrangedSubview:[self makeSwitchRowWithTitle:@"MetalFX Spatial"
+                                                    subtitle:@"Optional hardware upscaler (default CAS)"
+                                                        isOn:s.useMetalFXSpatial
+                                                       scale:0.80
+                                                      action:@selector(onMetalFXChanged:)
+                                                         tag:0
+                                                   outSwitch:&fxSw]];
+    self.metalFXSwitch = fxSw;
 
-    UIButton *dumpBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    dumpBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    [dumpBtn setTitle:@"Dump Frame" forState:UIControlStateNormal];
-    [dumpBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    dumpBtn.titleLabel.font = [UIFont boldSystemFontOfSize:11.0];
-    dumpBtn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.14];
-    dumpBtn.layer.cornerRadius = 7.0;
-    dumpBtn.layer.borderWidth = 0.75;
-    dumpBtn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.25].CGColor;
+    UIView *actionDivider = [[UIView alloc] init];
+    actionDivider.translatesAutoresizingMaskIntoConstraints = NO;
+    actionDivider.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.09];
+    [actionDivider.heightAnchor constraintEqualToConstant:1.0].active = YES;
+    [perfTab addArrangedSubview:actionDivider];
+
+    UIStackView *actionRow = [[UIStackView alloc] init];
+    actionRow.translatesAutoresizingMaskIntoConstraints = NO;
+    actionRow.axis = UILayoutConstraintAxisHorizontal;
+    actionRow.distribution = UIStackViewDistributionFillEqually;
+    actionRow.spacing = 8.0;
+
+    UIButton *resetBtn = [self makePlainButtonWithTitle:@"Reset Defaults"
+                                               fontSize:11.5
+                                                 weight:UIFontWeightSemibold
+                                                bgColor:[UIColor colorWithWhite:1.0 alpha:0.08]
+                                             titleColor:[UIColor colorWithWhite:0.90 alpha:1.0]
+                                            borderColor:[UIColor colorWithWhite:1.0 alpha:0.12]
+                                           cornerRadius:10.0
+                                                 insets:NSDirectionalEdgeInsetsMake(6.0, 8.0, 6.0, 8.0)
+                                              alignment:UIControlContentHorizontalAlignmentCenter];
+    [resetBtn addTarget:self action:@selector(onResetDefaultsTapped:) forControlEvents:UIControlEventTouchUpInside];
+
+    UIButton *dumpBtn = [self makePlainButtonWithTitle:@"Dump Frame"
+                                              fontSize:11.5
+                                                weight:UIFontWeightSemibold
+                                               bgColor:[UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:0.14]
+                                            titleColor:mrtxCyanSoftText()
+                                           borderColor:[UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:0.35]
+                                          cornerRadius:10.0
+                                                insets:NSDirectionalEdgeInsetsMake(6.0, 8.0, 6.0, 8.0)
+                                             alignment:UIControlContentHorizontalAlignmentCenter];
     [dumpBtn addTarget:self action:@selector(onDumpTapped:) forControlEvents:UIControlEventTouchUpInside];
-    [rootStack addArrangedSubview:dumpBtn];
-    [dumpBtn.heightAnchor constraintEqualToConstant:26.0].active = YES;
     self.dumpButton = dumpBtn;
 
+    [resetBtn.heightAnchor constraintEqualToConstant:32.0].active = YES;
+    [dumpBtn.heightAnchor constraintEqualToConstant:32.0].active = YES;
+    [actionRow addArrangedSubview:resetBtn];
+    [actionRow addArrangedSubview:dumpBtn];
+    [perfTab addArrangedSubview:actionRow];
+    [rootStack addArrangedSubview:perfTab];
+
+    // Pill position constraints (draggable with safe-area clamping).
+    NSLayoutConstraint *pillTop = [pillBtn.topAnchor constraintEqualToAnchor:safe.topAnchor constant:48.0];
+    NSLayoutConstraint *pillTrail = [pillBtn.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12.0];
+    self.pillTopConstraint = pillTop;
+    self.pillTrailingConstraint = pillTrail;
+
+    // Preferred panel anchor hugs the pill while hard constraints keep it inside the safe area.
+    NSLayoutConstraint *panelPrefTop = [panel.topAnchor constraintEqualToAnchor:pillBtn.bottomAnchor constant:8.0];
+    panelPrefTop.priority = UILayoutPriorityDefaultHigh;
+    NSLayoutConstraint *panelPrefTrail = [panel.trailingAnchor constraintEqualToAnchor:pillBtn.trailingAnchor];
+    panelPrefTrail.priority = UILayoutPriorityDefaultHigh;
+
     [NSLayoutConstraint activateConstraints:@[
-        [pillBtn.topAnchor constraintEqualToAnchor:safe.topAnchor constant:48.0],
-        [pillBtn.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12.0],
-        [pillBtn.widthAnchor constraintEqualToConstant:88.0],
-        [pillBtn.heightAnchor constraintEqualToConstant:26.0],
+        pillTop,
+        pillTrail,
+        [pillBtn.heightAnchor constraintEqualToConstant:30.0],
+        [pillBtn.widthAnchor constraintGreaterThanOrEqualToConstant:92.0],
 
-        [panel.topAnchor constraintEqualToAnchor:pillBtn.bottomAnchor constant:8.0],
-        [panel.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12.0],
-        [panel.widthAnchor constraintEqualToConstant:262.0],
+        panelPrefTop,
+        panelPrefTrail,
+        [panel.widthAnchor constraintEqualToConstant:292.0],
+        [panel.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:8.0],
+        [panel.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-8.0],
+        [panel.topAnchor constraintGreaterThanOrEqualToAnchor:safe.topAnchor constant:8.0],
+        [panel.bottomAnchor constraintLessThanOrEqualToAnchor:safe.bottomAnchor constant:-8.0],
 
-        [rootStack.topAnchor constraintEqualToAnchor:panel.topAnchor constant:11.0],
-        [rootStack.bottomAnchor constraintEqualToAnchor:panel.bottomAnchor constant:-11.0],
-        [rootStack.leadingAnchor constraintEqualToAnchor:panel.leadingAnchor constant:12.0],
-        [rootStack.trailingAnchor constraintEqualToAnchor:panel.trailingAnchor constant:-12.0]
+        [rootStack.topAnchor constraintEqualToAnchor:panel.topAnchor constant:14.0],
+        [rootStack.bottomAnchor constraintEqualToAnchor:panel.bottomAnchor constant:-14.0],
+        [rootStack.leadingAnchor constraintEqualToAnchor:panel.leadingAnchor constant:14.0],
+        [rootStack.trailingAnchor constraintEqualToAnchor:panel.trailingAnchor constant:-14.0]
     ]];
 
     __weak __typeof__(self) weakSelf = self;
     [[MRTXPackManager shared] setStatusHandler:^(NSString *status, BOOL compiling, BOOL hasErr) {
-        [weakSelf applyStatusText:status compiling:compiling hasError:hasErr];
+        weakSelf.lastRawStatus = status;
+        weakSelf.lastCompiling = compiling;
+        weakSelf.lastHasError = hasErr;
+        [weakSelf rebuildInlinePackList];
+        [weakSelf rebuildDynamicOptionsUI];
+        [weakSelf refreshStatusFooter];
     }];
 
-    [self rebuildPackPickerMenu];
-    [self rebuildDynamicOptionsUI];
     MRTXPackManager *pm = [MRTXPackManager shared];
-    [self applyStatusText:[pm statusText] compiling:[pm isCompiling] hasError:[pm hasError]];
+    self.lastRawStatus = [pm statusText];
+    self.lastCompiling = [pm isCompiling];
+    self.lastHasError = [pm hasError];
+    [self rebuildInlinePackList];
+    [self rebuildDynamicOptionsUI];
 
-    NSLog(@"[MetalRTX] v0.4.1 installed MRTX · FPS pill & universal .mclpack UI");
+    NSLog(@"[%@] installed lightweight draggable pill & inline .mclpack UI", kMRTXVersionBanner);
+}
+
+#pragma mark - Actions
+
+- (void)onPillPanned:(UIPanGestureRecognizer *)gr {
+    UIWindow *win = self.hostWindow ?: self.pillButton.window;
+    UIButton *pill = self.pillButton;
+    if (!win || !pill || !self.pillTopConstraint || !self.pillTrailingConstraint) return;
+
+    if (gr.state == UIGestureRecognizerStateBegan) {
+        self.dragStartTop = self.pillTopConstraint.constant;
+        self.dragStartTrailing = self.pillTrailingConstraint.constant;
+    } else if (gr.state == UIGestureRecognizerStateChanged || gr.state == UIGestureRecognizerStateEnded) {
+        CGPoint delta = [gr translationInView:win];
+        CGRect safeRect = win.safeAreaLayoutGuide.layoutFrame;
+        CGFloat pillW = pill.bounds.size.width > 1.0 ? pill.bounds.size.width : 96.0;
+        CGFloat pillH = pill.bounds.size.height > 1.0 ? pill.bounds.size.height : 30.0;
+
+        CGFloat minTrail = -(MAX(safeRect.size.width - pillW - 8.0, 8.0));
+        CGFloat maxTrail = -8.0;
+        CGFloat minTop = 8.0;
+        CGFloat maxTop = MAX(safeRect.size.height - pillH - 8.0, 8.0);
+
+        CGFloat nextTrail = self.dragStartTrailing + delta.x;
+        CGFloat nextTop = self.dragStartTop + delta.y;
+        if (nextTrail < minTrail) nextTrail = minTrail;
+        if (nextTrail > maxTrail) nextTrail = maxTrail;
+        if (nextTop < minTop) nextTop = minTop;
+        if (nextTop > maxTop) nextTop = maxTop;
+
+        self.pillTrailingConstraint.constant = nextTrail;
+        self.pillTopConstraint.constant = nextTop;
+        [win layoutIfNeeded];
+    }
 }
 
 - (void)onTogglePanel:(UIButton *)sender {
@@ -759,21 +1229,47 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     if (!panel) return;
     panel.hidden = !panel.hidden;
     if (!panel.hidden) {
-        [self rebuildPackPickerMenu];
+        self.packListExpanded = NO;
+        [self rebuildInlinePackList];
         [self rebuildDynamicOptionsUI];
     }
 }
 
-- (void)onReloadPacks:(UIButton *)sender {
-    [[MRTXPackManager shared] rescanPacks];
-    [self rebuildPackPickerMenu];
+- (void)onPackPickerTapped:(UIButton *)sender {
+    self.packListExpanded = !self.packListExpanded;
+    [self rebuildInlinePackList];
+    NSUInteger packCount = [[MRTXPackManager shared] availablePacks].count;
+    MRTXPackManagerLogDebug([NSString stringWithFormat:@"pack_picker_tapped expanded=%d count=%lu",
+                             self.packListExpanded ? 1 : 0, (unsigned long)packCount]);
+}
+
+- (void)onPackRowSelected:(UIButton *)sender {
+    NSInteger idx = sender.tag;
+    if (idx < 0 || idx >= (NSInteger)self.packRowIds.count) return;
+    NSString *pid = self.packRowIds[(NSUInteger)idx];
+    self.packListExpanded = NO;
+    MRTXPackManagerLogDebug([NSString stringWithFormat:@"pack_selected id=%@", pid.length > 0 ? pid : @"builtin"]);
+    [[MRTXPackManager shared] selectPackWithId:pid device:[self currentDevice]];
+    [self rebuildInlinePackList];
     [self rebuildDynamicOptionsUI];
 }
 
-- (void)onPackProfileChanged:(UISegmentedControl *)sender {
+- (void)onReloadPacks:(UIButton *)sender {
+    [[MRTXPackManager shared] rescanPacks];
+    [self rebuildInlinePackList];
+    [self rebuildDynamicOptionsUI];
+}
+
+- (void)onTabChanged:(UISegmentedControl *)sender {
+    BOOL showPerf = (sender.selectedSegmentIndex == 1);
+    self.shadersTabStack.hidden = showPerf;
+    self.perfTabStack.hidden = !showPerf;
+}
+
+- (void)onProfileButtonTapped:(UIButton *)sender {
     MRTXPackInfo *pack = [[MRTXPackManager shared] activePackInfo];
-    if (!pack || sender.selectedSegmentIndex < 0 || sender.selectedSegmentIndex >= (NSInteger)pack.profileOrder.count) return;
-    NSString *prof = pack.profileOrder[(NSUInteger)sender.selectedSegmentIndex];
+    if (!pack || sender.tag < 0 || sender.tag >= (NSInteger)pack.profileOrder.count) return;
+    NSString *prof = pack.profileOrder[(NSUInteger)sender.tag];
     [[MRTXPackManager shared] selectProfileNamed:prof device:[self currentDevice]];
     [self rebuildDynamicOptionsUI];
 }
@@ -871,23 +1367,52 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     os_unfair_lock_unlock(&g_settingsLock);
 }
 
+- (void)onResetDefaultsTapped:(UIButton *)sender {
+    MetalRTXSettingsSnapshot defs = defaultSettingsSnapshot();
+    os_unfair_lock_lock(&g_settingsLock);
+    g_settings = defs;
+    saveSettingsLocked(&g_settings);
+    os_unfair_lock_unlock(&g_settingsLock);
+
+    if (self.masterSwitch) self.masterSwitch.on = defs.shadersEnabled;
+    if (self.scaleControl) self.scaleControl.selectedSegmentIndex = 0;
+    if (self.metalFXSwitch) self.metalFXSwitch.on = defs.useMetalFXSpatial;
+
+    [[MRTXPackManager shared] resetActivePackDefaultsWithDevice:[self currentDevice]];
+    [self rebuildInlinePackList];
+    [self rebuildDynamicOptionsUI];
+}
+
 - (void)onDumpTapped:(UIButton *)sender {
     if (g_dumpCallback) g_dumpCallback();
 }
 
 - (void)updateFPS:(double)fps {
-    UIButton *btn = self.pillButton;
-    if (!btn) return;
+    UILabel *lbl = self.pillFpsLabel;
+    UIView *dot = self.pillDotView;
+    if (!lbl || !dot) return;
     int rounded = (int)(fps + 0.5);
+    UIColor *dotColor;
+    if (rounded >= 50) dotColor = mrtxEmerald();
+    else if (rounded >= 30) dotColor = mrtxAmber();
+    else dotColor = mrtxCoral();
+
     [UIView performWithoutAnimation:^{
-        [btn setAttributedTitle:[self attributedPillTitleForFPS:rounded] forState:UIControlStateNormal];
-        [btn layoutIfNeeded];
+        lbl.text = [NSString stringWithFormat:@"MRTX · %d", rounded];
+        dot.backgroundColor = dotColor;
     }];
 }
 
 - (void)setDumpStatus:(NSString *)status {
     UIButton *btn = self.dumpButton;
-    if (btn && status) [btn setTitle:status forState:UIControlStateNormal];
+    if (btn && status.length > 0) {
+        [self applyButtonTitle:btn
+                         title:status
+                      fontSize:11.5
+                        weight:UIFontWeightSemibold
+                         color:mrtxCyanSoftText()
+                        insets:NSDirectionalEdgeInsetsMake(6.0, 8.0, 6.0, 8.0)];
+    }
 }
 
 @end
@@ -930,7 +1455,7 @@ extern "C" void MetalRTXMenuInstallWithRetry(int remainingAttempts,
         @try {
             [[MetalRTXMenuController shared] installIntoWindow:window];
         } @catch (NSException *ex) {
-            NSLog(@"[MetalRTX] Failed installing menu: %@", ex);
+            NSLog(@"[%@] Failed installing menu: %@", kMRTXVersionBanner, ex);
         }
     });
 }

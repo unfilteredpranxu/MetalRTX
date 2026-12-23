@@ -48,7 +48,7 @@ let package = Package(
                 .linkedFramework("Metal"),
                 .unsafeFlags([
                     "-Xlinker", "-weak_framework", "-Xlinker", "MetalFX",
-                    "-Wl,-install_name,@executable_path/MetalRTX.dylib"
+                    "-Wl,-install_name,@executable_path/Frameworks/MetalRTX.dylib"
                 ])
             ]
         ),
