@@ -1,5 +1,5 @@
-// MRTXPackManager.mm — Universal Native Metal `.mclpack` Loader, Async Compiler,
-// MTLBinaryArchive Caching & Bundled MetalRTX_Cinema v2.1.0 Reference Pack (v0.4.4).
+// MRTXPackManager.mm — Universal Native Metal `.mclpack` Loader, 8-Target MRT Ping-Pong Pool,
+// Native 2D/3D LUT Loader, Async Compiler & Bundled MetalRTX_Cinema v2.1.0 (v0.5.0).
 //
 // Strictly ARC-safe, zero non-trivial C++ global constructors, zero UI-thread stalls,
 // sandbox-relative paths via NSSearchPathForDirectoriesInDomains only.
@@ -7,10 +7,16 @@
 #import "MRTXPackManager.h"
 #import "MetalRTXShaders.h"
 
+#import <CoreGraphics/CoreGraphics.h>
 #import <QuartzCore/QuartzCore.h>
 #import <os/lock.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <vector>
+
+@implementation MRTXLUTInfo
+@end
 
 @implementation MRTXPackOption
 @end
@@ -910,6 +916,256 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
     return tex;
 }
 
+static NSInteger parseColortexIndex(NSString *name) {
+    if (![name isKindOfClass:[NSString class]] || !name.length) return -1;
+    NSString *low = name.lowercaseString;
+    if ([low isEqualToString:@"gcolor"]) return 0;
+    if ([low isEqualToString:@"gdepth"]) return 1;
+    if ([low isEqualToString:@"gnormal"]) return 2;
+    if ([low isEqualToString:@"composite"]) return 3;
+    if ([low isEqualToString:@"gaux1"]) return 4;
+    if ([low isEqualToString:@"gaux2"]) return 5;
+    if ([low isEqualToString:@"gaux3"]) return 6;
+    if ([low isEqualToString:@"gaux4"]) return 7;
+    if ([low hasPrefix:@"colortex"]) {
+        NSString *rest = [low substringFromIndex:8];
+        // Support both "colortex3" and "colortex3_composite1".
+        NSRange under = [rest rangeOfString:@"_"];
+        NSString *numPart = (under.location != NSNotFound) ? [rest substringToIndex:under.location] : rest;
+        if (numPart.length > 0) {
+            NSInteger idx = [numPart integerValue];
+            if (idx >= 0 && idx < 8) return idx;
+        }
+    }
+    return -1;
+}
+
+static NSArray<NSNumber *> *parseMRTColorSlotsFromSource(NSString *src, NSString *fragName, NSUInteger fallbackCount) {
+    if (src.length && fragName.length) {
+        NSString *marker = [NSString stringWithFormat:@"fragment MRTXFragOut %@(", fragName];
+        NSRange fragRange = [src rangeOfString:marker];
+        if (fragRange.location != NSNotFound) {
+            NSRange structRange = [src rangeOfString:@"struct MRTXFragOut"];
+            if (structRange.location != NSNotFound) {
+                NSRange openB = [src rangeOfString:@"{" options:0 range:NSMakeRange(structRange.location, src.length - structRange.location)];
+                NSRange closeB = (openB.location != NSNotFound)
+                    ? [src rangeOfString:@"}" options:0 range:NSMakeRange(openB.location, src.length - openB.location)]
+                    : NSMakeRange(NSNotFound, 0);
+                if (openB.location != NSNotFound && closeB.location != NSNotFound && closeB.location > openB.location) {
+                    NSString *body = [src substringWithRange:NSMakeRange(openB.location + 1, closeB.location - openB.location - 1)];
+                    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"\\[\\[color\\((\\d+)\\)\\]\\]"
+                                                                                        options:0
+                                                                                          error:nil];
+                    NSArray<NSTextCheckingResult *> *matches = [re matchesInString:body options:0 range:NSMakeRange(0, body.length)];
+                    NSMutableArray<NSNumber *> *slots = [NSMutableArray array];
+                    for (NSTextCheckingResult *m in matches) {
+                        if (m.numberOfRanges >= 2) {
+                            NSInteger sl = [[body substringWithRange:[m rangeAtIndex:1]] integerValue];
+                            if (sl >= 0 && sl < 8 && ![slots containsObject:@(sl)]) {
+                                [slots addObject:@(sl)];
+                            }
+                        }
+                    }
+                    if (slots.count > 0) {
+                        [slots sortUsingSelector:@selector(compare:)];
+                        return slots;
+                    }
+                }
+            }
+        }
+    }
+    NSUInteger count = std::min<NSUInteger>(fallbackCount > 0 ? fallbackCount : 1, 8);
+    NSMutableArray<NSNumber *> *slots = [NSMutableArray arrayWithCapacity:count];
+    for (NSUInteger i = 0; i < count; ++i) [slots addObject:@(i)];
+    return slots;
+}
+
+static BOOL isSafeRelativeAssetPath(NSString *relPath) {
+    if (![relPath isKindOfClass:[NSString class]] || !relPath.length) return NO;
+    if ([relPath hasPrefix:@"/"] || [relPath hasPrefix:@"\\"] || [relPath containsString:@":"]) return NO;
+    for (NSString *part in [relPath componentsSeparatedByString:@"/"]) {
+        if ([part isEqualToString:@".."]) return NO;
+    }
+    return YES;
+}
+
+static id<MTLTexture> makeFallback2DLUT(id<MTLDevice> device) {
+    if (!device) return nil;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                  width:1
+                                                                                 height:1
+                                                                              mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> tex = [device newTextureWithDescriptor:td];
+    if (!tex) return nil;
+    uint8_t pixel[4] = {128, 128, 128, 255};
+    [tex replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:pixel bytesPerRow:4];
+    tex.label = @"MRTX_FallbackLUT2D";
+    return tex;
+}
+
+static id<MTLTexture> makeFallback3DLUT(id<MTLDevice> device) {
+    if (!device) return nil;
+    MTLTextureDescriptor *td = [[MTLTextureDescriptor alloc] init];
+    td.textureType = MTLTextureType3D;
+    td.pixelFormat = MTLPixelFormatRGBA8Unorm;
+    td.width = 1;
+    td.height = 1;
+    td.depth = 1;
+    td.mipmapLevelCount = 1;
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> tex = [device newTextureWithDescriptor:td];
+    if (!tex) return nil;
+    uint8_t pixel[4] = {128, 128, 128, 255};
+    [tex replaceRegion:MTLRegionMake3D(0, 0, 0, 1, 1, 1)
+           mipmapLevel:0
+                 slice:0
+             withBytes:pixel
+           bytesPerRow:4
+         bytesPerImage:4];
+    tex.label = @"MRTX_FallbackLUT3D";
+    return tex;
+}
+
+static id<MTLTexture> loadPNGLut2D(id<MTLDevice> device, NSString *fullPath, NSString *label) {
+    NSData *data = [NSData dataWithContentsOfFile:fullPath];
+    if (!data.length) return nil;
+    CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
+    if (!provider) return nil;
+    CGImageRef cgImg = CGImageCreateWithPNGDataProvider(provider, NULL, true, kCGRenderingIntentDefault);
+    CGDataProviderRelease(provider);
+    if (!cgImg) return nil;
+
+    size_t w = CGImageGetWidth(cgImg);
+    size_t h = CGImageGetHeight(cgImg);
+    if (w == 0 || h == 0 || w > 4096 || h > 4096) {
+        CGImageRelease(cgImg);
+        return nil;
+    }
+
+    std::vector<uint8_t> rgba(w * h * 4, 0);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    uint32_t bi = static_cast<uint32_t>(kCGImageAlphaPremultipliedLast) |
+                  static_cast<uint32_t>(kCGBitmapByteOrder32Big);
+    CGContextRef ctx = CGBitmapContextCreate(rgba.data(), w, h, 8, w * 4, cs, bi);
+    CGColorSpaceRelease(cs);
+    if (!ctx) {
+        CGImageRelease(cgImg);
+        return nil;
+    }
+    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cgImg);
+    CGContextRelease(ctx);
+    CGImageRelease(cgImg);
+
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                  width:w
+                                                                                 height:h
+                                                                              mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> tex = [device newTextureWithDescriptor:td];
+    if (!tex) return nil;
+    [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:rgba.data() bytesPerRow:w * 4];
+    tex.label = label;
+    return tex;
+}
+
+static id<MTLTexture> loadRawDatLUT(id<MTLDevice> device, NSString *fullPath, MRTXLUTInfo *lut, NSString *label) {
+    NSData *raw = [NSData dataWithContentsOfFile:fullPath];
+    if (!raw.length || lut.width == 0 || lut.height == 0) return nil;
+    BOOL is3D = ([lut.dimension isEqualToString:@"3d"] && lut.depth > 0);
+    NSUInteger w = lut.width;
+    NSUInteger h = lut.height;
+    NSUInteger d = is3D ? lut.depth : 1;
+    NSUInteger count = w * h * d;
+    if (count == 0 || count > (256 * 256 * 256)) return nil;
+
+    NSString *ifmt = (lut.internalFormat ?: @"").uppercaseString;
+    MTLPixelFormat targetFmt = MTLPixelFormatRGBA8Unorm;
+    NSUInteger bytesPerPixel = 4;
+    std::vector<uint8_t> upload;
+
+    if ([ifmt isEqualToString:@"R8"] && raw.length >= count) {
+        targetFmt = MTLPixelFormatR8Unorm;
+        bytesPerPixel = 1;
+        upload.assign(static_cast<const uint8_t *>(raw.bytes), static_cast<const uint8_t *>(raw.bytes) + count);
+    } else if ([ifmt isEqualToString:@"RGB16F"] && raw.length >= count * 6) {
+        // Expand 3x uint16 half-float -> RGBA16Float (alpha = 0x3C00 = 1.0f).
+        targetFmt = MTLPixelFormatRGBA16Float;
+        bytesPerPixel = 8;
+        upload.resize(count * 8);
+        const uint16_t *src16 = static_cast<const uint16_t *>(raw.bytes);
+        uint16_t *dst16 = reinterpret_cast<uint16_t *>(upload.data());
+        for (NSUInteger i = 0; i < count; ++i) {
+            dst16[i * 4 + 0] = src16[i * 3 + 0];
+            dst16[i * 4 + 1] = src16[i * 3 + 1];
+            dst16[i * 4 + 2] = src16[i * 3 + 2];
+            dst16[i * 4 + 3] = 0x3C00;
+        }
+    } else if ([ifmt isEqualToString:@"RGBA16F"] && raw.length >= count * 8) {
+        targetFmt = MTLPixelFormatRGBA16Float;
+        bytesPerPixel = 8;
+        upload.assign(static_cast<const uint8_t *>(raw.bytes), static_cast<const uint8_t *>(raw.bytes) + count * 8);
+    } else if (raw.length >= count * 4) {
+        targetFmt = MTLPixelFormatRGBA8Unorm;
+        bytesPerPixel = 4;
+        upload.assign(static_cast<const uint8_t *>(raw.bytes), static_cast<const uint8_t *>(raw.bytes) + count * 4);
+    } else {
+        return nil;
+    }
+
+    MTLTextureDescriptor *td = nil;
+    if (is3D) {
+        td = [[MTLTextureDescriptor alloc] init];
+        td.textureType = MTLTextureType3D;
+        td.pixelFormat = targetFmt;
+        td.width = w;
+        td.height = h;
+        td.depth = d;
+        td.mipmapLevelCount = 1;
+    } else {
+        td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:targetFmt width:w height:h mipmapped:NO];
+    }
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> tex = [device newTextureWithDescriptor:td];
+    if (!tex) return nil;
+
+    NSUInteger bpr = w * bytesPerPixel;
+    NSUInteger bpi = bpr * h;
+    if (is3D) {
+        [tex replaceRegion:MTLRegionMake3D(0, 0, 0, w, h, d)
+               mipmapLevel:0
+                     slice:0
+                 withBytes:upload.data()
+               bytesPerRow:bpr
+             bytesPerImage:bpi];
+    } else {
+        [tex replaceRegion:MTLRegionMake2D(0, 0, w, h)
+               mipmapLevel:0
+                 withBytes:upload.data()
+               bytesPerRow:bpr];
+    }
+    tex.label = label;
+    return tex;
+}
+
+static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLabel) {
+    NSString *base = profLabel.length ? [NSString stringWithFormat:@"Active · %@", profLabel] : @"Active";
+    if (!pack) return base;
+    NSMutableString *s = [NSMutableString stringWithFormat:@"%@ · %lu passes · %lu MRT · %lu LUTs",
+                          base,
+                          (unsigned long)pack.passes.count,
+                          (unsigned long)pack.mrtPassCount,
+                          (unsigned long)pack.lutCount];
+    if (pack.skippedPassCount > 0) {
+        [s appendFormat:@" (%lu skipped)", (unsigned long)pack.skippedPassCount];
+    }
+    return s;
+}
+
 // ---------------------------------------------------------------------------
 // MRTXPackManager Implementation
 // ---------------------------------------------------------------------------
@@ -1015,6 +1271,58 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
     info.formatVersion = [dict[@"format_version"] respondsToSelector:@selector(integerValue)]
         ? [dict[@"format_version"] integerValue] : 1;
     info.packType = [dict[@"type"] isKindOfClass:[NSString class]] ? dict[@"type"] : @"native_metal";
+    info.runtimeTarget = [dict[@"runtime_target"] isKindOfClass:[NSString class]] ? dict[@"runtime_target"] : @"v0.4";
+
+    NSDictionary *dt = [dict[@"device_target"] isKindOfClass:[NSDictionary class]] ? dict[@"device_target"] : nil;
+    if (dt) {
+        info.deviceTargetId = [dt[@"id"] isKindOfClass:[NSString class]] ? dt[@"id"] : @"ipad_a16";
+        info.deviceMaxActivePasses = [dt[@"max_active_passes"] respondsToSelector:@selector(integerValue)]
+            ? [dt[@"max_active_passes"] integerValue] : 24;
+        info.deviceBufferScale = [dt[@"buffer_scale"] respondsToSelector:@selector(floatValue)]
+            ? [dt[@"buffer_scale"] floatValue] : 1.0f;
+    } else {
+        info.deviceTargetId = @"ipad_a16";
+        info.deviceMaxActivePasses = 24;
+        info.deviceBufferScale = 1.0f;
+    }
+
+    // Parse luts from manifest.json (supports both legacy string paths and v0.4.0 structured objects).
+    NSMutableArray<MRTXLUTInfo *> *lutList = [NSMutableArray array];
+    NSArray *rawLuts = [dict[@"luts"] isKindOfClass:[NSArray class]] ? dict[@"luts"] : @[];
+    for (id item in rawLuts) {
+        MRTXLUTInfo *lut = [[MRTXLUTInfo alloc] init];
+        if ([item isKindOfClass:[NSString class]]) {
+            NSString *p = (NSString *)item;
+            lut.path = p;
+            lut.samplerName = [[p lastPathComponent] stringByDeletingPathExtension] ?: p;
+            lut.stage = @"global";
+            lut.dimension = @"2d";
+            lut.internalFormat = @"RGBA8";
+            [lutList addObject:lut];
+        } else if ([item isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *ld = (NSDictionary *)item;
+            NSString *p = [ld[@"path"] isKindOfClass:[NSString class]] ? ld[@"path"] : nil;
+            if (!p.length) continue;
+            NSString *sname = [ld[@"sampler"] isKindOfClass:[NSString class]] ? ld[@"sampler"]
+                            : [ld[@"name"] isKindOfClass:[NSString class]] ? ld[@"name"]
+                            : [[p lastPathComponent] stringByDeletingPathExtension];
+            NSString *dimStr = [ld[@"dimension"] isKindOfClass:[NSString class]] ? [ld[@"dimension"] lowercaseString]
+                             : [ld[@"type"] isKindOfClass:[NSString class]] ? [ld[@"type"] lowercaseString]
+                             : @"2d";
+            lut.samplerName = sname ?: p;
+            lut.stage = [ld[@"stage"] isKindOfClass:[NSString class]] ? ld[@"stage"] : @"global";
+            lut.path = p;
+            lut.dimension = [dimStr containsString:@"3d"] ? @"3d" : @"2d";
+            lut.internalFormat = [ld[@"internal_format"] isKindOfClass:[NSString class]] ? ld[@"internal_format"] : @"RGBA8";
+            lut.width = [ld[@"width"] respondsToSelector:@selector(unsignedIntegerValue)] ? [ld[@"width"] unsignedIntegerValue] : 0;
+            lut.height = [ld[@"height"] respondsToSelector:@selector(unsignedIntegerValue)] ? [ld[@"height"] unsignedIntegerValue] : 0;
+            lut.depth = [ld[@"depth"] respondsToSelector:@selector(unsignedIntegerValue)] ? [ld[@"depth"] unsignedIntegerValue] : 0;
+            lut.pixelFormat = [ld[@"pixel_format"] isKindOfClass:[NSString class]] ? ld[@"pixel_format"] : @"";
+            lut.dataType = [ld[@"data_type"] isKindOfClass:[NSString class]] ? ld[@"data_type"] : @"";
+            [lutList addObject:lut];
+        }
+    }
+    info.luts = lutList;
 
     NSDictionary *rawProfiles = [dict[@"profiles"] isKindOfClass:[NSDictionary class]] ? dict[@"profiles"] : @{};
     info.profiles = rawProfiles;
@@ -1312,10 +1620,17 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
 
     if (!target.length) {
         _compileGen++;
+        MRTXCompiledPack *prev = self.compiledPack;
         self.selectedPackId = @"";
         [self loadPersistedStateForPackLocked:nil];
         self.compiledPack = nil;
         os_unfair_lock_unlock(&_lock);
+        if (prev) {
+            prev.colortexPingA = nil;
+            prev.colortexPingB = nil;
+            prev.lutTextures = nil;
+            prev.passes = nil;
+        }
         [self emitStatus:@"Built-in Post-Process" compiling:NO hasError:NO];
         return;
     }
@@ -1384,7 +1699,10 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
     if (constantsChanged && dev) {
         [self compilePackAsync:info optionValues:vals profileName:profileName device:dev];
     } else {
-        [self emitStatus:[NSString stringWithFormat:@"Active · %@", profileName] compiling:NO hasError:NO];
+        os_unfair_lock_lock(&_lock);
+        MRTXCompiledPack *cur = self.compiledPack;
+        os_unfair_lock_unlock(&_lock);
+        [self emitStatus:formatTelemetryStatus(cur, profileName) compiling:NO hasError:NO];
     }
 }
 
@@ -1513,6 +1831,7 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
                 }
 
                 NSMutableDictionary<NSString *, id<MTLLibrary>> *libraries = [NSMutableDictionary dictionary];
+                NSMutableDictionary<NSString *, NSString *> *shaderSources = [NSMutableDictionary dictionary];
                 NSMutableSet<NSString *> *failedShaderFiles = [NSMutableSet set];
                 MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
                 opts.fastMathEnabled = YES;
@@ -1541,6 +1860,7 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
                         continue;
                     }
                     libraries[shaderFile] = lib;
+                    shaderSources[shaderFile] = src;
                 }
 
                 id<MTLBinaryArchive> archive = nil;
@@ -1568,6 +1888,9 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
                 id<MTLLibrary> fallbackVSLib = nil;
                 BOOL addedToArchive = NO;
                 NSUInteger skippedPassCount = 0;
+                NSUInteger mrtPassCount = 0;
+                uint32_t referencedColortexMask = 0;
+                BOOL needsSynthGBuffer = NO;
                 NSMutableArray<MRTXCompiledPass *> *compiledPasses = [NSMutableArray arrayWithCapacity:rawPasses.count];
 
                 for (id pObj in rawPasses) {
@@ -1610,13 +1933,38 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
 
                     BOOL isFinal = [pdDict[@"is_final"] boolValue];
                     MTLPixelFormat outFmt = parsePixelFormat(pdDict[@"pixel_format"]);
+                    NSArray<NSString *> *inNames = [pdDict[@"inputs"] isKindOfClass:[NSArray class]] ? pdDict[@"inputs"] : @[];
+                    NSString *outName = [pdDict[@"output"] isKindOfClass:[NSString class]] ? pdDict[@"output"] : passName;
+                    NSArray<NSString *> *outTargets = nil;
+                    if ([pdDict[@"output_targets"] isKindOfClass:[NSArray class]] && [(NSArray *)pdDict[@"output_targets"] count] > 0) {
+                        outTargets = pdDict[@"output_targets"];
+                    } else {
+                        outTargets = @[isFinal ? @"final" : @"colortex0"];
+                    }
+
+                    NSString *srcText = shaderSources[shaderFile];
+                    BOOL shaderUsesMRT = (srcText.length > 0 && [srcText containsString:[NSString stringWithFormat:@"fragment MRTXFragOut %@(", fragName]]);
+                    BOOL isMRT = (!isFinal && (shaderUsesMRT || outTargets.count >= 2));
+                    NSArray<NSNumber *> *mrtSlots = isMRT
+                        ? parseMRTColorSlotsFromSource(srcText, fragName, outTargets.count)
+                        : @[@0];
 
                     MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
                     rpd.label = [NSString stringWithFormat:@"MRTX_Pack_%@_%@", info.packId, passName];
                     rpd.vertexFunction = vs;
                     rpd.fragmentFunction = fs;
-                    rpd.colorAttachments[0].pixelFormat = outFmt;
-                    rpd.colorAttachments[0].blendingEnabled = NO;
+                    if (isMRT) {
+                        for (NSNumber *slNum in mrtSlots) {
+                            NSUInteger sl = [slNum unsignedIntegerValue];
+                            if (sl < 8) {
+                                rpd.colorAttachments[sl].pixelFormat = MTLPixelFormatRGBA16Float;
+                                rpd.colorAttachments[sl].blendingEnabled = NO;
+                            }
+                        }
+                    } else {
+                        rpd.colorAttachments[0].pixelFormat = outFmt;
+                        rpd.colorAttachments[0].blendingEnabled = NO;
+                    }
                     if (archive) rpd.binaryArchives = @[archive];
 
                     NSError *psoErr = nil;
@@ -1644,15 +1992,41 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
                         }
                     }
 
+                    // Track referenced colortex0..7 slots for lazy ping-pong allocation.
+                    for (NSString *inName in inNames) {
+                        NSInteger ci = parseColortexIndex(inName);
+                        if (ci >= 0 && ci < 8) referencedColortexMask |= (1u << (uint32_t)ci);
+                        NSString *lowIn = inName.lowercaseString;
+                        if ([lowIn isEqualToString:@"colortex1"] || [lowIn isEqualToString:@"colortex2"] ||
+                            [lowIn isEqualToString:@"colortex3"] || [lowIn isEqualToString:@"gdepth"] ||
+                            [lowIn isEqualToString:@"gnormal"] || [lowIn isEqualToString:@"composite"]) {
+                            needsSynthGBuffer = YES;
+                        }
+                    }
+                    for (NSString *otName in outTargets) {
+                        NSInteger ci = parseColortexIndex(otName);
+                        if (ci >= 0 && ci < 8) referencedColortexMask |= (1u << (uint32_t)ci);
+                    }
+                    if (isMRT) {
+                        mrtPassCount++;
+                        for (NSNumber *slNum in mrtSlots) {
+                            NSInteger sl = [slNum integerValue];
+                            if (sl >= 0 && sl < 8) referencedColortexMask |= (1u << (uint32_t)sl);
+                        }
+                    }
+
                     MRTXCompiledPass *cp = [[MRTXCompiledPass alloc] init];
                     cp.name = passName;
                     cp.fragmentFunction = fragName;
                     float sc = [pdDict[@"scale"] respondsToSelector:@selector(floatValue)] ? [pdDict[@"scale"] floatValue] : 1.0f;
                     if (sc <= 0.1f) sc = 1.0f;
                     cp.scale = sc;
-                    cp.inputNames = [pdDict[@"inputs"] isKindOfClass:[NSArray class]] ? pdDict[@"inputs"] : @[];
-                    cp.outputName = [pdDict[@"output"] isKindOfClass:[NSString class]] ? pdDict[@"output"] : passName;
-                    cp.outputPixelFormat = outFmt;
+                    cp.inputNames = inNames;
+                    cp.outputName = outName;
+                    cp.outputTargets = outTargets;
+                    cp.mrtColorSlots = mrtSlots;
+                    cp.isMRT = isMRT;
+                    cp.outputPixelFormat = isMRT ? MTLPixelFormatRGBA16Float : outFmt;
                     cp.isFinal = isFinal;
                     cp.pipelineState = pso;
                     [compiledPasses addObject:cp];
@@ -1672,33 +2046,94 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
                     }
                 }
 
+                // Always seed synthetic G-buffer slots 0..2 when converted pack reads colortex1/2/3.
+                BOOL useSynth = (needsSynthGBuffer && ![info.packType isEqualToString:@"native_metal"]);
+                if (useSynth) {
+                    referencedColortexMask |= 0x07u;
+                }
+
+                // Load bundled 2D & 3D LUT textures cleanly; fall back to 1x1 / 1x1x1 neutral textures.
+                id<MTLTexture> fb2D = makeFallback2DLUT(device);
+                id<MTLTexture> fb3D = makeFallback3DLUT(device);
+                NSMutableDictionary<NSString *, id<MTLTexture>> *lutTexMap = [NSMutableDictionary dictionary];
+                NSUInteger loadedLUTCount = 0;
+                for (MRTXLUTInfo *lut in info.luts) {
+                    if (!lut.samplerName.length) continue;
+                    id<MTLTexture> loaded = nil;
+                    if (isSafeRelativeAssetPath(lut.path)) {
+                        NSString *fullPath = [packDir stringByAppendingPathComponent:lut.path];
+                        if ([[NSFileManager defaultManager] fileExistsAtPath:fullPath]) {
+                            NSString *ext = fullPath.pathExtension.lowercaseString;
+                            NSString *lbl = [NSString stringWithFormat:@"MRTX_LUT_%@", lut.samplerName];
+                            if ([ext isEqualToString:@"png"]) {
+                                loaded = loadPNGLut2D(device, fullPath, lbl);
+                            } else if ([ext isEqualToString:@"dat"]) {
+                                loaded = loadRawDatLUT(device, fullPath, lut, lbl);
+                            }
+                        }
+                    }
+                    if (loaded) {
+                        lutTexMap[lut.samplerName] = loaded;
+                        loadedLUTCount++;
+                    } else {
+                        BOOL is3D = [lut.dimension isEqualToString:@"3d"];
+                        id<MTLTexture> fb = is3D ? fb3D : fb2D;
+                        if (fb) lutTexMap[lut.samplerName] = fb;
+                        MRTXPackManagerLogDebug([NSString stringWithFormat:@"lut_fallback id=%@ sampler=%@ path=%@ dim=%@",
+                                                 info.packId, lut.samplerName, lut.path ?: @"", lut.dimension ?: @"2d"]);
+                    }
+                }
+
                 MRTXCompiledPack *compiled = [[MRTXCompiledPack alloc] init];
                 compiled.info = info;
                 compiled.passes = compiledPasses;
+                compiled.referencedColortexMask = referencedColortexMask;
+                compiled.needsSynthGBuffer = useSynth;
+                compiled.mrtPassCount = mrtPassCount;
+                compiled.skippedPassCount = skippedPassCount;
+                compiled.lutCount = info.luts.count;
+                compiled.colortexPingA = [NSMutableArray arrayWithCapacity:8];
+                compiled.colortexPingB = [NSMutableArray arrayWithCapacity:8];
+                for (int i = 0; i < 8; ++i) {
+                    [compiled.colortexPingA addObject:[NSNull null]];
+                    [compiled.colortexPingB addObject:[NSNull null]];
+                }
+                compiled.lutTextures = lutTexMap;
+                compiled.fallbackLUT2D = fb2D;
+                compiled.fallbackLUT3D = fb3D;
                 compiled.ready = YES;
 
+                MRTXCompiledPack *previousPack = nil;
                 BOOL swapped = NO;
                 os_unfair_lock_lock(&self->_lock);
                 if (myGen == self->_compileGen && [self.selectedPackId isEqualToString:info.packId]) {
+                    previousPack = self.compiledPack;
                     self.compiledPack = compiled;
                     swapped = YES;
                 }
                 os_unfair_lock_unlock(&self->_lock);
 
+                // Explicitly drop previous pack's ping-pong pool & LUTs to prevent Jetsam on 6 GB iPad A16.
+                if (swapped && previousPack && previousPack != compiled) {
+                    previousPack.colortexPingA = nil;
+                    previousPack.colortexPingB = nil;
+                    previousPack.lutTextures = nil;
+                    previousPack.passes = nil;
+                }
+
                 if (swapped) {
                     double elapsedMs = (CACurrentMediaTime() - t0) * 1000.0;
-                    if (skippedPassCount > 0) {
-                        MRTXPackManagerLogDebug([NSString stringWithFormat:@"pack_partial_compile id=%@ profile=%@ ok=%lu skipped=%lu ms=%.1f",
-                                                 info.packId, profLabel, (unsigned long)compiledPasses.count,
-                                                 (unsigned long)skippedPassCount, elapsedMs]);
-                        [self emitStatus:[NSString stringWithFormat:@"Active · %@ (%lu skipped)", profLabel, (unsigned long)skippedPassCount]
-                               compiling:NO
-                                hasError:NO];
-                    } else {
-                        MRTXPackManagerLogDebug([NSString stringWithFormat:@"pack_compiled id=%@ profile=%@ ms=%.1f",
-                                                 info.packId, profLabel, elapsedMs]);
-                        [self emitStatus:[NSString stringWithFormat:@"Active · %@", profLabel] compiling:NO hasError:NO];
-                    }
+                    MRTXPackManagerLogDebug([NSString stringWithFormat:@"pack_compiled id=%@ profile=%@ passes=%lu mrt=%lu luts=%lu(%lu loaded) skipped=%lu poolMask=0x%02x synth=%d ms=%.1f",
+                                             info.packId, profLabel,
+                                             (unsigned long)compiledPasses.count,
+                                             (unsigned long)mrtPassCount,
+                                             (unsigned long)info.luts.count,
+                                             (unsigned long)loadedLUTCount,
+                                             (unsigned long)skippedPassCount,
+                                             referencedColortexMask,
+                                             useSynth ? 1 : 0,
+                                             elapsedMs]);
+                    [self emitStatus:formatTelemetryStatus(compiled, profLabel) compiling:NO hasError:NO];
                 }
             } @catch (NSException *ex) {
                 writePackErrorLog(info.packId, [NSString stringWithFormat:@"Exception: %@", ex]);
@@ -1714,27 +2149,77 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
                                baseH:(NSUInteger)baseH
                          finalFormat:(MTLPixelFormat)finalFormat {
     if (!pack || !pack.ready || !device) return NO;
-    if (pack.baseW == baseW && pack.baseH == baseH) {
-        BOOL allPresent = YES;
+
+    BOOL needPassRTs = (pack.baseW != baseW || pack.baseH != baseH);
+    if (!needPassRTs) {
         for (MRTXCompiledPass *cp in pack.passes) {
-            if (!cp.renderTargetTex) { allPresent = NO; break; }
+            if (!cp.isMRT && !cp.renderTargetTex) { needPassRTs = YES; break; }
         }
-        if (allPresent) return YES;
+    }
+    if (needPassRTs) {
+        for (MRTXCompiledPass *cp in pack.passes) {
+            if (cp.isMRT) {
+                cp.renderTargetTex = nil; // MRT passes write directly into the lazy colortex ping-pong pool.
+                continue;
+            }
+            NSUInteger tw = (NSUInteger)((double)baseW * (double)cp.scale + 0.5);
+            NSUInteger th = (NSUInteger)((double)baseH * (double)cp.scale + 0.5);
+            if (tw < 1) tw = 1;
+            if (th < 1) th = 1;
+            MTLPixelFormat fmt = cp.outputPixelFormat;
+            NSString *lbl = [NSString stringWithFormat:@"MRTX_PackRT_%@", cp.outputName];
+            cp.renderTargetTex = makePackPrivateTexture(device, tw, th, fmt, lbl);
+            if (!cp.renderTargetTex) return NO;
+        }
+        pack.baseW = baseW;
+        pack.baseH = baseH;
     }
 
-    for (MRTXCompiledPass *cp in pack.passes) {
-        NSUInteger tw = (NSUInteger)((double)baseW * (double)cp.scale + 0.5);
-        NSUInteger th = (NSUInteger)((double)baseH * (double)cp.scale + 0.5);
-        if (tw < 1) tw = 1;
-        if (th < 1) th = 1;
-        MTLPixelFormat fmt = cp.outputPixelFormat;
-        NSString *lbl = [NSString stringWithFormat:@"MRTX_PackRT_%@", cp.outputName];
-        cp.renderTargetTex = makePackPrivateTexture(device, tw, th, fmt, lbl);
-        if (!cp.renderTargetTex) return NO;
+    // Lazy 8-target colortex0..colortex7 RGBA16Float ping-pong pool:
+    // ONLY allocate slots whose bit is set in pack.referencedColortexMask.
+    BOOL needPool = (pack.poolW != baseW || pack.poolH != baseH);
+    if (!needPool && pack.colortexPingA.count == 8 && pack.colortexPingB.count == 8) {
+        for (int i = 0; i < 8; ++i) {
+            if ((pack.referencedColortexMask & (1u << (uint32_t)i)) == 0) continue;
+            if (pack.colortexPingA[i] == [NSNull null] || pack.colortexPingB[i] == [NSNull null]) {
+                needPool = YES;
+                break;
+            }
+        }
     }
-    pack.baseW = baseW;
-    pack.baseH = baseH;
+    if (needPool && pack.colortexPingA.count == 8 && pack.colortexPingB.count == 8) {
+        for (int i = 0; i < 8; ++i) {
+            if ((pack.referencedColortexMask & (1u << (uint32_t)i)) == 0) {
+                pack.colortexPingA[i] = [NSNull null];
+                pack.colortexPingB[i] = [NSNull null];
+                continue;
+            }
+            id<MTLTexture> texA = makePackPrivateTexture(device, baseW, baseH, MTLPixelFormatRGBA16Float,
+                                                         [NSString stringWithFormat:@"MRTX_Colortex%d_A", i]);
+            id<MTLTexture> texB = makePackPrivateTexture(device, baseW, baseH, MTLPixelFormatRGBA16Float,
+                                                         [NSString stringWithFormat:@"MRTX_Colortex%d_B", i]);
+            if (!texA || !texB) return NO;
+            pack.colortexPingA[i] = texA;
+            pack.colortexPingB[i] = texB;
+        }
+        pack.poolW = baseW;
+        pack.poolH = baseH;
+    }
+
+    if (!pack.fallbackLUT2D) pack.fallbackLUT2D = makeFallback2DLUT(device);
+    if (!pack.fallbackLUT3D) pack.fallbackLUT3D = makeFallback3DLUT(device);
     return YES;
+}
+
+- (id<MTLTexture>)resolveLUTForCompiledPack:(MRTXCompiledPack *)pack
+                                samplerName:(NSString *)samplerName
+                                   prefer3D:(BOOL)prefer3D {
+    if (!pack) return nil;
+    if (samplerName.length && pack.lutTextures) {
+        id<MTLTexture> hit = pack.lutTextures[samplerName];
+        if (hit) return hit;
+    }
+    return prefer3D ? pack.fallbackLUT3D : pack.fallbackLUT2D;
 }
 
 @end

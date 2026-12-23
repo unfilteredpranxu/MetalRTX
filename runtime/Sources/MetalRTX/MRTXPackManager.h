@@ -15,8 +15,21 @@ void MRTXPackManagerLogDebug(NSString *line);
 }
 #endif
 
-// Universal Native Metal `.mclpack` Loader & Async Compiler (v0.4.4).
+// Universal Native Metal `.mclpack` Loader, MRT Ping-Pong Pool, LUT Loader & Async Compiler (v0.5.0).
 // ARC-safety rule: NO @property names starting with copy/new/alloc/mutableCopy + [A-Z].
+
+@interface MRTXLUTInfo : NSObject
+@property (nonatomic, strong) NSString *samplerName;
+@property (nonatomic, strong) NSString *stage;
+@property (nonatomic, strong) NSString *path;
+@property (nonatomic, strong) NSString *dimension;      // "2d" | "3d"
+@property (nonatomic, strong) NSString *internalFormat; // e.g. "R8", "RGB16F", "RGBA8"
+@property (nonatomic, assign) NSUInteger width;
+@property (nonatomic, assign) NSUInteger height;
+@property (nonatomic, assign) NSUInteger depth;
+@property (nonatomic, strong) NSString *pixelFormat;
+@property (nonatomic, strong) NSString *dataType;
+@end
 
 @interface MRTXPackOption : NSObject
 @property (nonatomic, strong) NSString *optionId;
@@ -41,6 +54,11 @@ void MRTXPackManagerLogDebug(NSString *line);
 @property (nonatomic, strong) NSString *version;
 @property (nonatomic, assign) NSInteger formatVersion;
 @property (nonatomic, strong) NSString *packType;     // "java_converted" | "native_metal" | "builtin"
+@property (nonatomic, strong) NSString *runtimeTarget; // "v0.5" | "v0.4"
+@property (nonatomic, strong) NSString *deviceTargetId;
+@property (nonatomic, assign) NSInteger deviceMaxActivePasses;
+@property (nonatomic, assign) float deviceBufferScale;
+@property (nonatomic, strong) NSArray<MRTXLUTInfo *> *luts;
 @property (nonatomic, strong) NSArray<NSString *> *profileOrder;
 @property (nonatomic, strong) NSDictionary<NSString *, NSDictionary<NSString *, id> *> *profiles;
 @property (nonatomic, strong) NSArray<MRTXPackOption *> *options;
@@ -52,6 +70,9 @@ void MRTXPackManagerLogDebug(NSString *line);
 @property (nonatomic, assign) float scale;
 @property (nonatomic, strong) NSArray<NSString *> *inputNames;
 @property (nonatomic, strong) NSString *outputName;
+@property (nonatomic, strong) NSArray<NSString *> *outputTargets;
+@property (nonatomic, strong) NSArray<NSNumber *> *mrtColorSlots;
+@property (nonatomic, assign) BOOL isMRT;
 @property (nonatomic, assign) MTLPixelFormat outputPixelFormat;
 @property (nonatomic, assign) BOOL isFinal;
 @property (nonatomic, strong) id<MTLRenderPipelineState> pipelineState;
@@ -61,6 +82,18 @@ void MRTXPackManagerLogDebug(NSString *line);
 @interface MRTXCompiledPack : NSObject
 @property (nonatomic, strong) MRTXPackInfo *info;
 @property (nonatomic, strong) NSArray<MRTXCompiledPass *> *passes;
+@property (nonatomic, assign) uint32_t referencedColortexMask; // bits 0..7 for colortex0..colortex7
+@property (nonatomic, assign) BOOL needsSynthGBuffer;
+@property (nonatomic, assign) NSUInteger mrtPassCount;
+@property (nonatomic, assign) NSUInteger skippedPassCount;
+@property (nonatomic, assign) NSUInteger lutCount;
+@property (nonatomic, strong) NSMutableArray *colortexPingA;   // 8 entries (id<MTLTexture> or NSNull)
+@property (nonatomic, strong) NSMutableArray *colortexPingB;   // 8 entries (id<MTLTexture> or NSNull)
+@property (nonatomic, assign) NSUInteger poolW;
+@property (nonatomic, assign) NSUInteger poolH;
+@property (nonatomic, strong) NSDictionary<NSString *, id<MTLTexture>> *lutTextures;
+@property (nonatomic, strong) id<MTLTexture> fallbackLUT2D;
+@property (nonatomic, strong) id<MTLTexture> fallbackLUT3D;
 @property (nonatomic, assign) NSUInteger baseW;
 @property (nonatomic, assign) NSUInteger baseH;
 @property (nonatomic, assign) BOOL ready;
@@ -123,12 +156,17 @@ typedef void (^MRTXPackStatusBlock)(NSString *status, BOOL isCompiling, BOOL has
 /// Fills customParams[0..31] from active pack's "uniform" options (lock-protected).
 - (void)fillCustomUniformParams:(float *)outParams32;
 
-/// Ensures intermediate pass textures match (baseW, baseH) for the compiled pack.
+/// Ensures intermediate pass textures and lazy 8-target colortex0..7 ping-pong pool match (baseW, baseH).
 - (BOOL)ensureTargetsForCompiledPack:(MRTXCompiledPack *)pack
                               device:(id<MTLDevice>)device
                                baseW:(NSUInteger)baseW
                                baseH:(NSUInteger)baseH
                          finalFormat:(MTLPixelFormat)finalFormat;
+
+/// Safely resolves a bundled 2D/3D LUT texture by sampler name, or returns the safe 1x1 / 1x1x1 fallback.
+- (id<MTLTexture>)resolveLUTForCompiledPack:(MRTXCompiledPack *)pack
+                                samplerName:(NSString *)samplerName
+                                   prefer3D:(BOOL)prefer3D;
 
 @end
 

@@ -17,6 +17,8 @@ typedef struct MetalRTXSettingsSnapshot {
     float renderScale;        // 1.0, 0.75, 0.65
     BOOL vignetteSharpen;
     BOOL useMetalFXSpatial;   // Optional beta toggle (default OFF)
+    int weatherOverride;      // 0=Auto, 1=Clear, 2=Rain, 3=Storm
+    int timeOverride;         // 0=Auto, 1=Noon, 2=Sunset, 3=Night
 } MetalRTXSettingsSnapshot;
 
 typedef void (*MetalRTXDumpCallback)(void);
@@ -28,7 +30,7 @@ void MetalRTXMenuLoadSettings(void);
 /// Snapshot current settings (lock-protected, safe from render thread).
 MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void);
 
-/// Install the draggable "MRTX · FPS" pill and lightweight v0.4.4 panel.
+/// Install the draggable "MRTX · FPS" pill and lightweight v0.5.0 panel.
 void MetalRTXMenuInstallWithRetry(int remainingAttempts,
                                   MetalRTXDumpCallback dumpCallback,
                                   MetalRTXDeviceCallback deviceCallback);

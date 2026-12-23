@@ -1,7 +1,7 @@
-// MetalRTXMenu.mm — Lightweight v0.4.4 iOS/iPadOS UI for MetalRTX.
+// MetalRTXMenu.mm — Lightweight v0.5.0 iOS/iPadOS UI for MetalRTX.
 // Plain UIKit controls only (zero blur views, zero system popup menus),
 // draggable "MRTX · FPS" capsule pill, inline collapsible pack switcher,
-// live status footer, and clean Shaders / Performance tabs.
+// live v0.5 telemetry footer, Environment (Weather/Time) overrides, and clean Shaders / Performance tabs.
 // Zero non-trivial C++ global constructors; zero ARC-banned property names.
 
 #import "MetalRTXMenu.h"
@@ -11,8 +11,8 @@
 #import <UIKit/UIKit.h>
 #import <os/lock.h>
 
-static NSString *const kMRTXVersionBanner = @"MetalRTX v0.4.4";
-static NSString *const kMRTXVersionBadge  = @"v0.4.4";
+static NSString *const kMRTXVersionBanner = @"MetalRTX v0.5.0";
+static NSString *const kMRTXVersionBadge  = @"v0.5.0";
 
 static os_unfair_lock g_settingsLock = OS_UNFAIR_LOCK_INIT;
 static MetalRTXSettingsSnapshot g_settings = {
@@ -23,7 +23,9 @@ static MetalRTXSettingsSnapshot g_settings = {
     0.20f, // vibrance
     1.00f, // renderScale
     YES,   // vignetteSharpen
-    NO     // useMetalFXSpatial (default OFF on iPadOS 27.4 Beta)
+    NO,    // useMetalFXSpatial (default OFF on iPadOS 27.4 Beta)
+    0,     // weatherOverride (Auto)
+    0      // timeOverride (Auto)
 };
 static BOOL g_settingsLoaded = NO;
 static MetalRTXDumpCallback g_dumpCallback = nullptr;
@@ -43,6 +45,8 @@ static NSString *const kKeyVibrance          = @"com.metalrtx.vibrance";
 static NSString *const kKeyRenderScale       = @"com.metalrtx.renderScale";
 static NSString *const kKeyVignetteSharpen   = @"com.metalrtx.vignetteSharpen";
 static NSString *const kKeyUseMetalFXSpatial = @"com.metalrtx.useMetalFXSpatial";
+static NSString *const kKeyWeatherOverride   = @"com.metalrtx.weatherOverride";
+static NSString *const kKeyTimeOverride      = @"com.metalrtx.timeOverride";
 
 static inline float clampf(float v, float lo, float hi) {
     if (v < lo) return lo;
@@ -88,6 +92,8 @@ static void saveSettingsLocked(const MetalRTXSettingsSnapshot *s) {
     [ud setFloat:s->renderScale forKey:kKeyRenderScale];
     [ud setBool:s->vignetteSharpen forKey:kKeyVignetteSharpen];
     [ud setBool:s->useMetalFXSpatial forKey:kKeyUseMetalFXSpatial];
+    [ud setInteger:s->weatherOverride forKey:kKeyWeatherOverride];
+    [ud setInteger:s->timeOverride forKey:kKeyTimeOverride];
 }
 
 static MetalRTXSettingsSnapshot defaultSettingsSnapshot(void) {
@@ -99,7 +105,9 @@ static MetalRTXSettingsSnapshot defaultSettingsSnapshot(void) {
         0.20f, // vibrance
         1.00f, // renderScale
         YES,   // vignetteSharpen
-        NO     // useMetalFXSpatial
+        NO,    // useMetalFXSpatial
+        0,     // weatherOverride (Auto)
+        0      // timeOverride (Auto)
     };
     return d;
 }
@@ -127,6 +135,14 @@ extern "C" void MetalRTXMenuLoadSettings(void) {
                 }
                 if ([ud objectForKey:kKeyVignetteSharpen])   g_settings.vignetteSharpen = [ud boolForKey:kKeyVignetteSharpen];
                 if ([ud objectForKey:kKeyUseMetalFXSpatial]) g_settings.useMetalFXSpatial = [ud boolForKey:kKeyUseMetalFXSpatial];
+                if ([ud objectForKey:kKeyWeatherOverride]) {
+                    NSInteger wo = [ud integerForKey:kKeyWeatherOverride];
+                    g_settings.weatherOverride = (wo >= 0 && wo <= 3) ? (int)wo : 0;
+                }
+                if ([ud objectForKey:kKeyTimeOverride]) {
+                    NSInteger to = [ud integerForKey:kKeyTimeOverride];
+                    g_settings.timeOverride = (to >= 0 && to <= 3) ? (int)to : 0;
+                }
             }
         }
     }
@@ -181,6 +197,8 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
 
 @property (nonatomic, weak) UIStackView *perfTabStack;
 @property (nonatomic, weak) UISegmentedControl *scaleControl;
+@property (nonatomic, weak) UISegmentedControl *weatherControl;
+@property (nonatomic, weak) UISegmentedControl *timeControl;
 @property (nonatomic, weak) UISwitch *metalFXSwitch;
 @property (nonatomic, weak) UIButton *dumpButton;
 
@@ -579,6 +597,9 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
         lbl.textColor = mrtxAmber();
     } else if (!pack) {
         lbl.text = @"● Built-in Post-Process";
+        lbl.textColor = mrtxEmerald();
+    } else if ([raw containsString:@"passes"] && [raw hasPrefix:@"Active"]) {
+        lbl.text = [NSString stringWithFormat:@"● %@", raw];
         lbl.textColor = mrtxEmerald();
     } else if (prof.length > 0) {
         lbl.text = [NSString stringWithFormat:@"● Active · %@", prof];
@@ -989,9 +1010,11 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     self.packListStack = packList;
 
     UILabel *statusLbl = [self makeLabel:@"● Built-in Post-Process"
-                                    font:[UIFont systemFontOfSize:11.0 weight:UIFontWeightSemibold]
+                                    font:[UIFont systemFontOfSize:10.5 weight:UIFontWeightSemibold]
                                    color:mrtxEmerald()];
     statusLbl.numberOfLines = 1;
+    statusLbl.adjustsFontSizeToFitWidth = YES;
+    statusLbl.minimumScaleFactor = 0.78;
     statusLbl.lineBreakMode = NSLineBreakByTruncatingTail;
     [cardStack addArrangedSubview:statusLbl];
     self.statusLabel = statusLbl;
@@ -1133,6 +1156,69 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
                                                          tag:0
                                                    outSwitch:&fxSw]];
     self.metalFXSwitch = fxSw;
+
+    // Live Environment overrides (Weather & Time) for testing v0.5 lighting/wetness on-device.
+    UIView *weatherSection = [[UIView alloc] init];
+    weatherSection.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *weatherLbl = [self makeLabel:@"Weather Override"
+                                     font:[UIFont systemFontOfSize:12.0 weight:UIFontWeightMedium]
+                                    color:[UIColor colorWithWhite:0.92 alpha:1.0]];
+    UISegmentedControl *weatherSeg = [[UISegmentedControl alloc] initWithItems:@[@"Auto", @"Clear", @"Rain", @"Storm"]];
+    weatherSeg.translatesAutoresizingMaskIntoConstraints = NO;
+    weatherSeg.selectedSegmentIndex = (s.weatherOverride >= 0 && s.weatherOverride <= 3) ? s.weatherOverride : 0;
+    weatherSeg.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.07];
+    weatherSeg.selectedSegmentTintColor = [UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:0.28];
+    [weatherSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.76 alpha:1.0],
+                                         NSFontAttributeName: [UIFont systemFontOfSize:11.0 weight:UIFontWeightMedium]}
+                              forState:UIControlStateNormal];
+    [weatherSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor],
+                                         NSFontAttributeName: [UIFont systemFontOfSize:11.0 weight:UIFontWeightSemibold]}
+                              forState:UIControlStateSelected];
+    [weatherSeg addTarget:self action:@selector(onWeatherChanged:) forControlEvents:UIControlEventValueChanged];
+    [weatherSection addSubview:weatherLbl];
+    [weatherSection addSubview:weatherSeg];
+    [NSLayoutConstraint activateConstraints:@[
+        [weatherLbl.topAnchor constraintEqualToAnchor:weatherSection.topAnchor],
+        [weatherLbl.leadingAnchor constraintEqualToAnchor:weatherSection.leadingAnchor],
+        [weatherSeg.topAnchor constraintEqualToAnchor:weatherLbl.bottomAnchor constant:5.0],
+        [weatherSeg.leadingAnchor constraintEqualToAnchor:weatherSection.leadingAnchor],
+        [weatherSeg.trailingAnchor constraintEqualToAnchor:weatherSection.trailingAnchor],
+        [weatherSeg.bottomAnchor constraintEqualToAnchor:weatherSection.bottomAnchor],
+        [weatherSeg.heightAnchor constraintEqualToConstant:28.0]
+    ]];
+    [perfTab addArrangedSubview:weatherSection];
+    self.weatherControl = weatherSeg;
+
+    UIView *timeSection = [[UIView alloc] init];
+    timeSection.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *timeLbl = [self makeLabel:@"Time Override"
+                                  font:[UIFont systemFontOfSize:12.0 weight:UIFontWeightMedium]
+                                 color:[UIColor colorWithWhite:0.92 alpha:1.0]];
+    UISegmentedControl *timeSeg = [[UISegmentedControl alloc] initWithItems:@[@"Auto", @"Noon", @"Sunset", @"Night"]];
+    timeSeg.translatesAutoresizingMaskIntoConstraints = NO;
+    timeSeg.selectedSegmentIndex = (s.timeOverride >= 0 && s.timeOverride <= 3) ? s.timeOverride : 0;
+    timeSeg.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.07];
+    timeSeg.selectedSegmentTintColor = [UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:0.28];
+    [timeSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.76 alpha:1.0],
+                                      NSFontAttributeName: [UIFont systemFontOfSize:11.0 weight:UIFontWeightMedium]}
+                           forState:UIControlStateNormal];
+    [timeSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor],
+                                      NSFontAttributeName: [UIFont systemFontOfSize:11.0 weight:UIFontWeightSemibold]}
+                           forState:UIControlStateSelected];
+    [timeSeg addTarget:self action:@selector(onTimeChanged:) forControlEvents:UIControlEventValueChanged];
+    [timeSection addSubview:timeLbl];
+    [timeSection addSubview:timeSeg];
+    [NSLayoutConstraint activateConstraints:@[
+        [timeLbl.topAnchor constraintEqualToAnchor:timeSection.topAnchor],
+        [timeLbl.leadingAnchor constraintEqualToAnchor:timeSection.leadingAnchor],
+        [timeSeg.topAnchor constraintEqualToAnchor:timeLbl.bottomAnchor constant:5.0],
+        [timeSeg.leadingAnchor constraintEqualToAnchor:timeSection.leadingAnchor],
+        [timeSeg.trailingAnchor constraintEqualToAnchor:timeSection.trailingAnchor],
+        [timeSeg.bottomAnchor constraintEqualToAnchor:timeSection.bottomAnchor],
+        [timeSeg.heightAnchor constraintEqualToConstant:28.0]
+    ]];
+    [perfTab addArrangedSubview:timeSection];
+    self.timeControl = timeSeg;
 
     UIView *actionDivider = [[UIView alloc] init];
     actionDivider.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1408,6 +1494,22 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     os_unfair_lock_unlock(&g_settingsLock);
 }
 
+- (void)onWeatherChanged:(UISegmentedControl *)sender {
+    int wo = (sender.selectedSegmentIndex >= 0 && sender.selectedSegmentIndex <= 3) ? (int)sender.selectedSegmentIndex : 0;
+    os_unfair_lock_lock(&g_settingsLock);
+    g_settings.weatherOverride = wo;
+    saveSettingsLocked(&g_settings);
+    os_unfair_lock_unlock(&g_settingsLock);
+}
+
+- (void)onTimeChanged:(UISegmentedControl *)sender {
+    int to = (sender.selectedSegmentIndex >= 0 && sender.selectedSegmentIndex <= 3) ? (int)sender.selectedSegmentIndex : 0;
+    os_unfair_lock_lock(&g_settingsLock);
+    g_settings.timeOverride = to;
+    saveSettingsLocked(&g_settings);
+    os_unfair_lock_unlock(&g_settingsLock);
+}
+
 - (void)onVignetteSharpenChanged:(UISwitch *)sender {
     os_unfair_lock_lock(&g_settingsLock);
     g_settings.vignetteSharpen = sender.on;
@@ -1424,6 +1526,8 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
 
     if (self.masterSwitch) self.masterSwitch.on = defs.shadersEnabled;
     if (self.scaleControl) self.scaleControl.selectedSegmentIndex = 0;
+    if (self.weatherControl) self.weatherControl.selectedSegmentIndex = 0;
+    if (self.timeControl) self.timeControl.selectedSegmentIndex = 0;
     if (self.metalFXSwitch) self.metalFXSwitch.on = defs.useMetalFXSpatial;
 
     [[MRTXPackManager shared] resetActivePackDefaultsWithDevice:[self currentDevice]];

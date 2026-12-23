@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 2 — `MetalRTX Studio v0.4.0` Self-Healing Compiler Loop + `v0.5` MRT/LUT Codegen & `MetalRTX v0.4.4` (ready for CI + review)
-- **Last updated:** 2026-12-23 (Prompt 015 — `MetalRTX Studio v0.4.0`: fixed OptiFine directive constants, function-selector enum macros, duplicate varyings, nested-paren `depthtex0` rewrite, and legacy `gl_Fog`; added `auto_repair.py` loop + `v0.5` `MRTXFragOut` MRT + 2D/3D `luts` metadata; `14/14` tests OK; `photon-src` `26/0`, `SEUS Renewed` `8/0`, `MakeUp UltraFast` `5/0`, all `validator.py: PASSED (0e/0w)`)
+- **Active phase:** Phase 3 — `MetalRTX v0.5.0` (8-Target MRT Pool + Synth G-Buffer + Live Lighting/Weather + 2D/3D LUT Loader) & `MetalRTX Studio v0.4.0` (ready for CI + review)
+- **Last updated:** 2026-12-23 (Prompt 016 — `MetalRTX v0.5.0`: lazy `colortex0..7` ping-pong pool, `mrtx_synth_gbuffer_frag`, final NaN/Inf clamp, `MRTXExtendedUniforms` live lighting/weather/matrices + Environment overrides, PNG/DAT 2D/3D LUT loader, live telemetry footer; runtime static audit `0` errors & `studio/tests` `14/14` OK)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -226,7 +226,27 @@
   - [x] Write handoff log `docs/agent_logs/2026-12-23_015_studio_v04_self_healing_and_v05_codegen.md`
 - [ ] `MetalRTX v0.5` follow-ups: native `sampler3D` 3D LUTs (replacing 2D fallback), compute/`imageStore` support (`deferred4`, `composite`, `.csh`), `gbuffers_*` / `shadow` passes, multi-MRT color attachments, live `worldTime`/`rainStrength`/`modelView` uniforms, Nether (`world-1/`) & End (`world1/`) dimension packs
 
-## Phase 3 — Custom Metal Frame Graph (Vibrant Visuals-free) (PLANNED)
+## Phase 3 — `MetalRTX v0.5.0` Runtime & Custom Frame Graph (IN PROGRESS)
+
+### Prompt 016 — `MetalRTX v0.5.0` (MRT Pool, Synth G-Buffer, Live Lighting/Weather & LUTs)
+
+- [x] **8-Target MRT Ping-Pong Pool & Synthetic G-Buffer (`MRTXPackManager.{h,mm}`, `MetalRTXShaders.h`, `MetalRTX.mm`):**
+  - [x] Parses `output_targets` (default `["colortex0"]` for `v0.4` compat), `device_target`, `runtime_target`, and `[[color(0..7)]]` slots from `struct MRTXFragOut`
+  - [x] Lazy `colortex0..colortex7` `RGBA16Float` `Private` ping-pong pool allocates ONLY referenced slots and releases immediately on pack/Built-in switch
+  - [x] Built-in `mrtx_synth_gbuffer_frag` (3 MRT outputs: `colortex0` sanitized color, `colortex1` `gdepth` linear depth + emissive + water/sky mask, `colortex2` `gnormal` NaN-free unit-length view-space normal `* 0.5 + 0.5`) runs for converted Java packs while preserving `mrtx_gbuf_normal_water_fs` for `MetalRTX_Cinema v2.1.0`
+  - [x] Final NaN/Inf guard clamp (`safeFinalRGB`) in `mrtx_copy_fs` and `mrtx_composite_fs`; routes pack final output through `mrtx_copy_fs` (zero raw blits)
+  - [x] Per-pass compile/PSO isolation (`failedShaderFiles` + `skippedPassCount`) preserved
+- [x] **Live Lighting, Weather & Camera Matrix Uniforms (`MetalRTXShaders.h`, `MetalRTX.mm`, `MetalRTXMenu.{h,mm}`):**
+  - [x] Preserved `[[buffer(0)]]` `MRTXFrameUniforms` (`368 B`) ABI and added `[[buffer(1)]]` `MRTXExtendedUniforms` (`592 B`) with valid invertible `gbufferProjection`/`ModelView`/previous matrices, `worldTime`, `sunAngle`, `sunPosition`, `moonPosition`, `shadowLightPosition`, `upPosition`, `skyColor`, `fogColor`, `eyeBrightness`/`eyeBrightnessSmooth`, `rainStrength`, smoothly damped `wetness`, `thunderStrength`, `isEyeInWater`, `nightVision`, `blindness`, `frameTimeCounter`, `frameTime`, `frameCounter`
+  - [x] Added `Weather Override` (`Auto / Clear / Rain / Storm`) and `Time Override` (`Auto / Noon / Sunset / Night`) controls persisted in `NSUserDefaults`
+- [x] **Native 2D & 3D LUT Texture Loader (`MRTXPackManager.mm`):**
+  - [x] Parses `luts` (both legacy strings and `v0.4.0` structured objects) with path-traversal protection
+  - [x] Loads `.png` (`CGImage` → `MTLTextureType2D` `RGBA8Unorm`) and raw `.dat` (`R8`, `RGB16F`→`RGBA16Float`, `RGBA16F`, `RGBA8` → `2D`/`3D`), with guaranteed `1×1` 2D & `1×1×1` 3D fallbacks
+- [x] **`MetalRTX v0.5.0` UI & Verification:**
+  - [x] Bumped version banner/badge/literal to `"MetalRTX v0.5.0"` / `"v0.5.0"`, kept non-collapsing `scrollHeightConstraint` (`[120.0, 310.0]`) and tight `Performance` tab, added live telemetry (`Active · <Profile> · <P> passes · <M> MRT · <L> LUTs`)
+  - [x] Runtime static audit **PASSED** (`0` errors, `32` unique `mrx_` hooks, `0` banned tokens, `0` global `std::` ctors, balanced C++/ObjC++/MSL, valid JSON, `clang++` `static_assert` `48 / 368 / 592 B` OK); `studio/tests` **`14/14` OK** (`14.786s`)
+  - [x] Write handoff log `docs/agent_logs/2026-12-23_016_metalrtx_v05_ultimate_engine.md`
+  - [ ] Push `main` to run CI (`build-runtime` `MetalRTX v0.5.0` + `verify-studio-metal` `-Werror`) and test on A16 (`iPad15,7`)
 
 - [ ] Frame graph core with strict memoryless (`MTLStorageModeMemoryless`) vs private (`MTLStorageModePrivate`) texture policy
 - [ ] G-buffer pass
@@ -261,8 +281,8 @@
 
 ## Exact Next Step
 
-**Review & push `main` to run the `v0.5` MRT + `v0.4` compat Apple `xcrun -sdk iphoneos metal -Werror` CI gate and `MetalRTX v0.4.4` build:**
-1. After review, run `git push origin main` — `.github/workflows/build-runtime.yml` runs `verify-studio-metal` (all 5 shader families in `v0.5` MRT + `MakeUp_SEUS_Renewed` in `v0.4` compat compiled with `-Werror`) and `build-runtime` (`MetalRTX.dylib` `v0.4.4`).
+**Review & push `main` to run the `MetalRTX v0.5.0` build and `v0.5` MRT + `v0.4` compat Apple `xcrun -sdk iphoneos metal -Werror` CI gate:**
+1. After review, run `git push origin main` — `.github/workflows/build-runtime.yml` runs `build-runtime` (`MetalRTX.dylib` **`v0.5.0`**) and `verify-studio-metal` (all 5 shader families in `v0.5` MRT + `MakeUp_SEUS_Renewed` in `v0.4` compat compiled with `-Werror`).
 2. Download `MetalRTX.dylib` and inject locally:
-   `~/mc_re/venv/bin/python scripts/inject_dylib.py --ipa <input.ipa> --dylib <MetalRTX.dylib> --version v0.4.4`
-3. Transfer `build/MetalRTX-v0.4.4.ipa` + `v0.4`-target `.mclpack.zip` bundles via **LocalSend → LiveContainer** (or start the converter web UI via `python3 -m studio.server`), then implement `MetalRTX v0.5` runtime support for `MRTXFragOut` multi-MRT and native 2D/3D LUTs.
+   `~/mc_re/venv/bin/python scripts/inject_dylib.py --ipa <input.ipa> --dylib <MetalRTX.dylib> --version v0.5.0`
+3. Transfer `build/MetalRTX-v0.5.0.ipa` + `v0.5`-converted `.mclpack.zip` packs (`photon-src`, `SEUS Renewed`, `MakeUp - Ultra Fast`) via **LocalSend → LiveContainer** and test MRT rendering, live Weather/Time overrides, and `MetalRTX_Cinema v2.1.0` on iPad A16.

@@ -3,7 +3,7 @@
 
 #include <cstdint>
 
-// Embedded Metal Shading Language (MSL) pipelines for MetalRTX v0.4.
+// Embedded Metal Shading Language (MSL) pipelines for MetalRTX v0.5.0.
 // Compiled once on-device via newLibraryWithSource: and cached in MTLBinaryArchive.
 // Strictly TBDR-friendly: full-screen triangle, zero ShaderWrite compute barriers,
 // zero raw blit-to-drawable, all working textures are Private (RenderTarget | ShaderRead).
@@ -46,6 +46,44 @@ struct MRTXFrameUniforms {
     float customParams[32];     // offset 240 (128 bytes)
 };
 static_assert(sizeof(MRTXFrameUniforms) == 368, "MRTXFrameUniforms must stay 368 bytes");
+
+// Extended live lighting, weather, and camera matrix block bound at [[buffer(1)]]
+// for MetalRTX v0.5.0 shaders (leaves [[buffer(0)]] 368-byte ABI untouched).
+struct MRTXExtendedUniforms {
+    float gbufferProjection[16];
+    float gbufferProjectionInverse[16];
+    float gbufferModelView[16];
+    float gbufferModelViewInverse[16];
+    float gbufferPreviousProjection[16];
+    float gbufferPreviousModelView[16];
+    float cameraPosition[4];
+    float previousCameraPosition[4];
+    float sunPosition[4];
+    float moonPosition[4];
+    float shadowLightPosition[4];
+    float upPosition[4];
+    float skyColor[4];
+    float fogColor[4];
+    float eyeBrightness[2];
+    float eyeBrightnessSmooth[2];
+    float viewWidth;
+    float viewHeight;
+    float aspectRatio;
+    float nearPlane;
+    float farPlane;
+    float worldTime;
+    float sunAngle;
+    float rainStrength;
+    float wetness;
+    float thunderStrength;
+    float isEyeInWater;
+    float nightVision;
+    float blindness;
+    float frameTimeCounter;
+    float frameTime;
+    uint32_t frameCounter;
+};
+static_assert(sizeof(MRTXExtendedUniforms) == 592, "MRTXExtendedUniforms must stay 592 bytes");
 
 static const char *const kPostProcessMSL = R"MSL(
 #include <metal_stdlib>
@@ -180,13 +218,91 @@ static inline float3 sampleColorCAS(
     return clamp(out, minRGB, maxRGB);
 }
 
-// Simple upright fullscreen copy pass (used for MetalFX / .mclpack output -> drawable).
+// NaN/Inf-safe final color clamp (prevents single bad pixel from blooming into black/white artifacts).
+static inline float3 safeFinalRGB(float3 c) {
+    float r = isfinite(c.r) ? c.r : 0.0;
+    float g = isfinite(c.g) ? c.g : 0.0;
+    float b = isfinite(c.b) ? c.b : 0.0;
+    return clamp(float3(r, g, b), 0.0, 1.0);
+}
+
+// Simple upright fullscreen copy pass with NaN/Inf guard clamp (MetalFX / .mclpack output -> drawable).
 fragment float4 mrtx_copy_fs(
     FullscreenOut in [[stage_in]],
     texture2d<float> srcTex [[texture(0)]],
     sampler samp [[sampler(0)]]
 ) {
-    return float4(srcTex.sample(samp, in.uv).rgb, 1.0);
+    return float4(safeFinalRGB(srcTex.sample(samp, in.uv).rgb), 1.0);
+}
+
+struct SynthGBufferOut {
+    float4 colortex0 [[color(0)]]; // sanitized scene color (NaN/Inf clamped)
+    float4 colortex1 [[color(1)]]; // gdepth: (linearNormDepth, emissiveMask, waterMask, skyMask)
+    float4 colortex2 [[color(2)]]; // gnormal: unit-length view-space normal * 0.5 + 0.5
+};
+
+// Built-in synthetic G-buffer pre-pass for converted Java packs reading colortex1/colortex2/colortex3.
+// Guarantees smooth, unit-length, NaN-free normals so shaders never evaluate normalize(vec3(0.0)).
+fragment SynthGBufferOut mrtx_synth_gbuffer_frag(
+    FullscreenOut in [[stage_in]],
+    texture2d<float> colorTex [[texture(0)]],
+    depth2d<float> depthTex0 [[texture(1)]],
+    texture2d<float> depthTex1 [[texture(2)]],
+    sampler linSamp [[sampler(0)]],
+    sampler nearSamp [[sampler(1)]],
+    constant PostProcessUniforms &u [[buffer(0)]]
+) {
+    float2 t = max(u.texelSize, float2(1e-5));
+    float2 uvC = clamp(in.uv, 0.0, 1.0);
+    float3 rawCol = colorTex.sample(linSamp, uvC).rgb;
+    float3 cleanCol = float3(
+        isfinite(rawCol.r) ? clamp(rawCol.r, 0.0, 4.0) : 0.0,
+        isfinite(rawCol.g) ? clamp(rawCol.g, 0.0, 4.0) : 0.0,
+        isfinite(rawCol.b) ? clamp(rawCol.b, 0.0, 4.0) : 0.0
+    );
+
+    float dC = depthTex0.sample(nearSamp, uvC);
+    float dL = depthTex0.sample(nearSamp, clamp(uvC + float2(-t.x, 0.0), 0.0, 1.0));
+    float dR = depthTex0.sample(nearSamp, clamp(uvC + float2( t.x, 0.0), 0.0, 1.0));
+    float dU = depthTex0.sample(nearSamp, clamp(uvC + float2(0.0, -t.y), 0.0, 1.0));
+    float dD = depthTex0.sample(nearSamp, clamp(uvC + float2(0.0,  t.y), 0.0, 1.0));
+
+    float nC = clamp(normalizeDepth(dC, u.isDepthReversed), 0.0, 1.0);
+    float nOpaque = clamp(normalizeDepth(depthTex1.sample(nearSamp, uvC).r, u.isDepthReversed), 0.0, 1.0);
+    bool isSky = (nC >= 0.999995);
+
+    float zC = linearizeDepth(nC, u.nearPlane, u.farPlane);
+    float zOpaque = linearizeDepth(nOpaque, u.nearPlane, u.farPlane);
+    float linearNorm = isSky ? 1.0 : clamp(zC / max(u.farPlane, 1.0), 0.0, 1.0);
+
+    // Emissive / bright-source mask (torches, lava, glowstone, lanterns).
+    float3 linCol = srgbToLinear(cleanCol);
+    float lum = luminance(linCol);
+    float warmth = clamp((linCol.r - linCol.b) * 1.4, 0.0, 1.0);
+    float emissive = isSky ? 0.0 : clamp(smoothstep(0.62, 1.15, lum) * (0.45 + 0.55 * warmth), 0.0, 1.0);
+    float waterMask = (!isSky && nOpaque > nC && (zOpaque - zC) > 0.04) ? 1.0 : 0.0;
+    float skyMask = isSky ? 1.0 : 0.0;
+
+    // 4-tap closer-derivative view-space normal with strict zero-length NaN guard.
+    float3 pC = reconstructViewPos(uvC, dC, u.isDepthReversed, u.nearPlane, u.farPlane, t);
+    float3 pL = reconstructViewPos(clamp(uvC + float2(-t.x, 0.0), 0.0, 1.0), dL, u.isDepthReversed, u.nearPlane, u.farPlane, t);
+    float3 pR = reconstructViewPos(clamp(uvC + float2( t.x, 0.0), 0.0, 1.0), dR, u.isDepthReversed, u.nearPlane, u.farPlane, t);
+    float3 pU = reconstructViewPos(clamp(uvC + float2(0.0, -t.y), 0.0, 1.0), dU, u.isDepthReversed, u.nearPlane, u.farPlane, t);
+    float3 pD = reconstructViewPos(clamp(uvC + float2(0.0,  t.y), 0.0, 1.0), dD, u.isDepthReversed, u.nearPlane, u.farPlane, t);
+
+    float3 dX = (abs(pR.z - pC.z) < abs(pC.z - pL.z)) ? (pR - pC) : (pC - pL);
+    float3 dY = (abs(pD.z - pC.z) < abs(pC.z - pU.z)) ? (pD - pC) : (pC - pU);
+    float3 rawN = cross(dX, dY);
+    float lenSq = dot(rawN, rawN);
+    float3 safeN = (isSky || !isfinite(lenSq) || lenSq <= 1e-8)
+        ? float3(0.0, 0.0, -1.0)
+        : (rawN * rsqrt(lenSq));
+
+    SynthGBufferOut out;
+    out.colortex0 = float4(cleanCol, 1.0);
+    out.colortex1 = float4(linearNorm, emissive, waterMask, skyMask);
+    out.colortex2 = float4(safeN * 0.5 + 0.5, 1.0);
+    return out;
 }
 
 // Pre-water opaque depth snapshot pass: worldDepth (Depth32Float_Stencil8) -> opaqueDepthTex (R32Float).
@@ -361,7 +477,7 @@ fragment float4 mrtx_composite_fs(
     }
 
     float3 outColor = (u.encodeSRGB > 0.5) ? linearToSrgb(mapped) : mapped;
-    return float4(outColor, 1.0);
+    return float4(safeFinalRGB(outColor), 1.0);
 }
 )MSL";
 
