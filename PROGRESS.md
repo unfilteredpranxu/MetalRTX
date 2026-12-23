@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 2 — Accurate RenderDragon Depth (`near=0.025`), `MetalRTX_Cinema v2.1.0` & Tight UI Layout (`v0.4.3` ready for CI + device test)
-- **Last updated:** 2026-12-23 (Prompt 011 — `MetalRTX Studio v0.2`: Overworld `world0/` discovery, `deferred0..99`/`composite0..99`, recursive option scanning, Photon Shaders real-world test `23/29` passes compiled + `spirv-opt -O` `-53.6%`)
+- **Active phase:** Phase 2 — Pre-iPad Apple `xcrun metal` CI Gate, `Studio v0.2.1` & `MetalRTX v0.4.4` (ready for CI + review)
+- **Last updated:** 2026-12-23 (Prompt 012 — fixed duplicate `[[position]]` & `main0_out`, added `skipped_by_profile` + validator checks, added `verify-studio-metal` macOS `xcrun -sdk iphoneos metal` CI gate, bumped `MetalRTX v0.4.4` with always-active scroll height & per-pass runtime isolation)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -185,6 +185,16 @@
   - [x] Extended `IRIS_UNIFORM_MAP` (`sunAngle`, `shadowAngle`, `moonPosition`, `upPosition`, `shadowLightPosition`, `skyColor`, `fogColor`, `eyeAltitude`, `heldItemId`, `heldBlockLightValue`, `biome_temperature`, `biome_humidity`, `frameTime`, `cameraPositionFract`/`Int`, `gbufferPreviousProjection`/`ModelView`, `shadowProjection`/`ModelView`, etc.)
   - [x] Real Photon Shaders verification (`/home/ocean/Downloads/photon-src` → `build/converted/photon-src.mclpack.zip`, `54,776 B`): **`23/29` `world0/` passes converted + optimized** (`deferred2`, `deferred3`, `composite1`, `composite4`–`composite22`, `final`), **`2` cleanly deferred** (`deferred4`, `composite` — `imageStore`), **`4` failed with exact v0.5 checklist** (`deferred`, `deferred1` — `sampler3D` LUT; `composite2` — `#error` disabled `!DOF`; `composite3` — upstream `#endif` mismatch); `spirv-opt -O`: **`281,292 B → 130,624 B` (saved `150,668 B`, `-53.6%`)**; `46` mapped / `300` discovered options, `4` profiles (`Low/Medium/High/Ultra`), `validator.py`: **`PASSED` (`0` errors, `0` warnings)**
   - [x] Bumped UI/CLI/server to `MetalRTX Studio v0.2`; **`8/8` unit & integration tests passing** (`docs/agent_logs/2026-12-23_011_gemini-helium-high_studio_v02_real_packs.md`)
+- [x] **Prompt 012 — `Studio v0.2.1`, Pre-iPad Apple `xcrun metal` CI Gate & `MetalRTX v0.4.4`:**
+  - [x] Fixed duplicate `[[position]]` (`gl_FragCoord`) in `studio/converter/msl_compiler.py`: strips fragment `[[position]]` param when `FullscreenOut in [[stage_in]]` is present and injects `float4 <name> = in.position;` as the first line of the fragment body (`0` duplicate `[[position]]` across all `23` Photon `.metal` files)
+  - [x] Fixed undeclared `out` struct (`main0_out`) in `studio/converter/msl_compiler.py`: preserves `struct main0_out` (with `[[color(N)]]` stripped) and `main0_out out = {};` whenever the body references `out.<member>`, promoting `color(0)` to `float4` on `return out;` (`deferred2.metal`, `deferred3.metal`, `composite4.metal` verified clean)
+  - [x] Added `skipped_by_profile` classification for disabled-option `#error` passes (`composite2` when `!DOF`) in `studio/converter/pipeline.py` & CLI summary in `studio/mclpack_convert.py`
+  - [x] Added strict static checks in `studio/converter/validator.py`: duplicate `[[position]]`, undeclared `out.`, missing/attributed `struct main0_out`, and unbalanced `#if`/`#ifdef`/`#ifndef`/`#else`/`#elif`/`#endif` directives
+  - [x] Added regression tests in `studio/tests/test_studio.py`: **`10/10` tests OK** (`7.811s`)
+  - [x] Re-converted Photon Shaders (`/home/ocean/Downloads/photon-src` → `build/converted/photon-src.mclpack`): **`23` converted, `1` `skipped_by_profile` (`composite2`), `182` deferred, `3` failed** (`deferred`/`deferred1` `sampler3D`, `composite3` upstream `#endif`), `spirv-opt -O`: `281,292 B → 130,624 B` (`-53.6%`), `validator.py`: **`PASSED` (`0` errors, `0` warnings)**
+  - [x] Added `verify-studio-metal` job on `macos-15-intel` in `.github/workflows/build-runtime.yml` (runs `studio/tests`, converts `MiniVibrant_Java.zip` + GLSL 330 `world0/`/`gl_FragCoord`/multi-output `main0_out`/`sampler2D`-helper gate fixture, compiles **every** generated `.metal` via `xcrun -sdk iphoneos metal -std=ios-metal2.4 -Werror -c`)
+  - [x] **`MetalRTX v0.4.4` (`runtime/Sources/MetalRTX/`):** bumped version strings to `"MetalRTX v0.4.4"`, kept `scrollHeightConstraint` always active with explicit height recalculation (`[120, 310]`) on every tab switch/pack switch/profile rebuild while hiding `scroll` on `Performance` tab, and added per-pass runtime isolation in `MRTXPackManager.mm` (plus nil-output fallback in `resolvePackInputTexture` in `MetalRTX.mm`)
+  - [x] Write handoff log `docs/agent_logs/2026-12-23_012_pre_ipad_metal_gate_and_v044.md`
 - [ ] `MetalRTX v0.5` follow-ups from Photon checklist: `sampler3D` 3D LUT support (`deferred`, `deferred1`), compute/`imageStore` support (`deferred4`, `composite`, `deferred4_a.csh`), `gbuffers_*` / `shadow` passes, multi-MRT color attachments, live `worldTime`/`rainStrength`/`modelView` uniforms, Nether (`world-1/`) & End (`world1/`) dimension packs
 
 ## Phase 3 — Custom Metal Frame Graph (Vibrant Visuals-free) (PLANNED)
@@ -222,7 +232,8 @@
 
 ## Exact Next Step
 
-**Build & device-test `MetalRTX v0.4.3`:**
-1. Push `main` (`git push origin main`) so `.github/workflows/build-runtime.yml` builds `MetalRTX-arm64-dylib` (`v0.4.3`) on `macos-15-intel`; download `MetalRTX.dylib`.
-2. Run `~/mc_re/venv/bin/python scripts/inject_dylib.py --ipa <input.ipa> --dylib <MetalRTX.dylib> --version v0.4.3` to create `build/MetalRTX-v0.4.3.ipa`.
-3. Transfer via **LocalSend → LiveContainer** and confirm: zero vertical sky/ocean strips on distant water, zero sand-block dark triangles, tightly focused god rays, crisp distant terrain at `Atmospheric Fog = 0.00`, tight `Performance` tab height, and unclipped bottom slider on `Shaders` tab.
+**Review & push `main` to run both the Apple `xcrun metal` CI gate and `MetalRTX v0.4.4` build:**
+1. After review, run `git push origin main` — `.github/workflows/build-runtime.yml` will run `verify-studio-metal` (`unittest` + fixture conversion + `xcrun -sdk iphoneos metal -std=ios-metal2.4 -Werror -c` on every generated `.metal`) and `build-runtime` (`MetalRTX.dylib` `v0.4.4`).
+2. Download `MetalRTX.dylib` and inject locally:
+   `~/mc_re/venv/bin/python scripts/inject_dylib.py --ipa <input.ipa> --dylib <MetalRTX.dylib> --version v0.4.4`
+3. Transfer `build/MetalRTX-v0.4.4.ipa` via **LocalSend → LiveContainer** and test Photon (`build/converted/photon-src.mclpack.zip`) + `MetalRTX_Cinema v2.1.0`, confirming uncollapsed sliders across tab switches and clean per-pass isolation if any single pass fails.

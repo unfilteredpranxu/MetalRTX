@@ -208,11 +208,16 @@ def convert_pack(
                 enable_spirv_opt=enable_spirv_opt,
             )
         except CompileError as exc:
-            any_failed = True
+            err_text = str(exc)
+            # Cleanly skip passes intentionally guarded by a disabled-option #error directive
+            # (e.g. Photon composite2 when !DOF).
+            is_disabled_error = bool(re.search(r"['\"]#error['\"]\s*:|\B#error\b", err_text))
+            if not is_disabled_error:
+                any_failed = True
             pass_reports.append(
                 PassReport(
                     name=dp.name,
-                    status="failed",
+                    status="skipped_by_profile" if is_disabled_error else "failed",
                     source_file=dp.rel_path,
                     source_glsl_version=patch.source_version,
                     includes=exp.included_files,
@@ -224,7 +229,8 @@ def convert_pack(
                     fallback_uniforms=patch.used_fallback_uniforms,
                     unsupported_extensions=patch.unsupported_extensions,
                     warnings=pass_warnings,
-                    error=str(exc),
+                    error=None if is_disabled_error else err_text,
+                    reason=(f"Skipped by profile (#error): {err_text.splitlines()[-1]}" if is_disabled_error else None),
                 )
             )
             continue
@@ -303,6 +309,7 @@ def convert_pack(
     validation = validate_mclpack(pack_dir)
 
     converted_count = sum(1 for pr in pass_reports if pr.status == "converted")
+    skipped_profile_count = sum(1 for pr in pass_reports if pr.status == "skipped_by_profile")
     deferred_count = sum(1 for pr in pass_reports if pr.status == "deferred")
     failed_count = sum(1 for pr in pass_reports if pr.status == "failed")
     spirv_opt_any = any(pr.spirv_opt_used for pr in pass_reports)
@@ -314,7 +321,7 @@ def convert_pack(
         success = False
 
     report: dict[str, Any] = {
-        "studio_version": "0.2.0",
+        "studio_version": "0.2.1",
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "source_path": str(in_path),
         "shaders_root_prefix": contents.shaders_root_prefix,
@@ -344,6 +351,7 @@ def convert_pack(
         },
         "summary": {
             "converted": converted_count,
+            "skipped_by_profile": skipped_profile_count,
             "deferred": deferred_count,
             "failed": failed_count,
         },

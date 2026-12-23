@@ -66,6 +66,76 @@ def _check_balanced_delimiters(clean_src: str, file_label: str, errors: list[str
         errors.append(f"{file_label}:{ln}: unclosed delimiter '{ch}'.")
 
 
+def _check_balanced_directives(clean_src: str, file_label: str, errors: list[str]) -> None:
+    stack: list[tuple[str, int]] = []
+    dir_re = re.compile(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b")
+    for line_no, line in enumerate(clean_src.splitlines(), start=1):
+        m = dir_re.match(line)
+        if not m:
+            continue
+        kw = m.group(1)
+        if kw in ("if", "ifdef", "ifndef"):
+            stack.append((kw, line_no))
+        elif kw in ("elif", "else"):
+            if not stack:
+                errors.append(f"{file_label}:{line_no}: stray '#{kw}' without matching '#if'.")
+        elif kw == "endif":
+            if not stack:
+                errors.append(f"{file_label}:{line_no}: stray '#endif' without matching '#if'.")
+            else:
+                stack.pop()
+    if stack:
+        kw, ln = stack[-1]
+        errors.append(f"{file_label}:{ln}: unclosed '#{kw}' directive.")
+
+
+def _find_matching_brace(src: str, open_idx: int) -> int:
+    depth = 0
+    for i in range(open_idx, len(src)):
+        ch = src[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def _check_fragment_safety(clean_msl: str, sig: str, body_open: int, file_label: str, pass_name: str, errors: list[str]) -> None:
+    # 1. Reject duplicate [[position]] (both explicit duplicates and alongside [[stage_in]]).
+    pos_count = len(re.findall(r"\[\[position\]\]", sig))
+    has_stage_in = "[[stage_in]]" in sig
+    if pos_count > 1 or (has_stage_in and pos_count >= 1):
+        errors.append(
+            f"{file_label}: pass '{pass_name}' has duplicate [[position]] attribute "
+            "(remove fragment [[position]] param and initialize from in.position)."
+        )
+
+    # 2. Reject undeclared `out.` member accesses inside fragment body.
+    body_close = _find_matching_brace(clean_msl, body_open)
+    if body_close == -1:
+        return
+    body = clean_msl[body_open + 1 : body_close]
+    if re.search(r"(?<![A-Za-z0-9_])out\.[A-Za-z_]", body):
+        has_param_decl = bool(re.search(r"\b[A-Za-z_][A-Za-z0-9_]*\s+out\b", sig))
+        has_local_decl = bool(re.search(r"\b[A-Za-z_][A-Za-z0-9_]*\s+out\s*(?:=|;|\[)", body))
+        if not has_param_decl and not has_local_decl:
+            errors.append(
+                f"{file_label}: pass '{pass_name}' references undeclared 'out.' identifier in fragment body."
+            )
+        elif re.search(r"\bmain0_out\s+out\b", body):
+            out_struct = re.search(r"\bstruct\s+main0_out\s*\{(.*?)\}\s*;", clean_msl, re.DOTALL)
+            if not out_struct:
+                errors.append(
+                    f"{file_label}: pass '{pass_name}' declares 'main0_out out' without 'struct main0_out'."
+                )
+            elif "[[color(" in out_struct.group(1):
+                errors.append(
+                    f"{file_label}: pass '{pass_name}' 'struct main0_out' must not retain [[color(N)]] attributes."
+                )
+
+
 def _validate_uniforms_struct(clean_src: str, file_label: str, errors: list[str]) -> None:
     m = re.search(r"\bstruct\s+MRTXFrameUniforms\s*\{(.*?)\}\s*;", clean_src, re.DOTALL)
     if not m:
@@ -270,6 +340,7 @@ def validate_mclpack(pack_dir: str | Path) -> ValidationResult:
                 continue
 
             _check_balanced_delimiters(clean_msl, sf, errors)
+            _check_balanced_directives(clean_msl, sf, errors)
             _validate_uniforms_struct(clean_msl, sf, errors)
 
             if not re.search(r"\bvertex\s+FullscreenOut\s+mrtx_fullscreen_vs\s*\(", clean_msl):
@@ -293,6 +364,7 @@ def validate_mclpack(pack_dir: str | Path) -> ValidationResult:
             continue
 
         sig = fm.group(1)
+        _check_fragment_safety(clean_msl, sig, fm.end() - 1, sf, pass_name, errors)
         if f"[[buffer({FRAME_UNIFORMS_BUFFER_SLOT})]]" not in sig:
             errors.append(f"{sf}: pass '{pass_name}' missing MRTXFrameUniforms [[buffer({FRAME_UNIFORMS_BUFFER_SLOT})]].")
 

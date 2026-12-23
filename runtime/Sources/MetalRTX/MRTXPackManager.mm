@@ -1,5 +1,5 @@
 // MRTXPackManager.mm — Universal Native Metal `.mclpack` Loader, Async Compiler,
-// MTLBinaryArchive Caching & Bundled MetalRTX_Cinema v2.1.0 Reference Pack (v0.4.3).
+// MTLBinaryArchive Caching & Bundled MetalRTX_Cinema v2.1.0 Reference Pack (v0.4.4).
 //
 // Strictly ARC-safe, zero non-trivial C++ global constructors, zero UI-thread stalls,
 // sandbox-relative paths via NSSearchPathForDirectoriesInDomains only.
@@ -1513,6 +1513,7 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
                 }
 
                 NSMutableDictionary<NSString *, id<MTLLibrary>> *libraries = [NSMutableDictionary dictionary];
+                NSMutableSet<NSString *> *failedShaderFiles = [NSMutableSet set];
                 MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
                 opts.fastMathEnabled = YES;
 
@@ -1520,13 +1521,13 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
                     if (![pObj isKindOfClass:[NSDictionary class]]) continue;
                     NSString *shaderFile = pObj[@"shader_file"];
                     if (![shaderFile isKindOfClass:[NSString class]] || !shaderFile.length) continue;
-                    if (libraries[shaderFile]) continue;
+                    if (libraries[shaderFile] || [failedShaderFiles containsObject:shaderFile]) continue;
                     NSString *fullShaderPath = [packDir stringByAppendingPathComponent:shaderFile];
                     NSString *src = [NSString stringWithContentsOfFile:fullShaderPath encoding:NSUTF8StringEncoding error:nil];
                     if (!src.length) {
-                        writePackErrorLog(info.packId, [NSString stringWithFormat:@"Missing shader file '%@'", shaderFile]);
-                        [self emitStatus:[NSString stringWithFormat:@"Error: missing %@", shaderFile] compiling:NO hasError:YES];
-                        return;
+                        writePackErrorLog(info.packId, [NSString stringWithFormat:@"Missing shader file '%@' (bypassing pass)", shaderFile]);
+                        [failedShaderFiles addObject:shaderFile];
+                        continue;
                     }
                     NSData *srcData = [src dataUsingEncoding:NSUTF8StringEncoding];
                     hashKey = fnv1aBytes(srcData.bytes, srcData.length, hashKey);
@@ -1534,9 +1535,10 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
                     NSError *libErr = nil;
                     id<MTLLibrary> lib = [device newLibraryWithSource:src options:opts error:&libErr];
                     if (!lib) {
-                        writePackErrorLog(info.packId, [NSString stringWithFormat:@"MSL compile error (%@): %@", shaderFile, libErr.localizedDescription ?: @"unknown"]);
-                        [self emitStatus:@"Error: MSL compile failed" compiling:NO hasError:YES];
-                        return;
+                        writePackErrorLog(info.packId, [NSString stringWithFormat:@"MSL compile error (%@) (bypassing pass): %@",
+                                                        shaderFile, libErr.localizedDescription ?: @"unknown"]);
+                        [failedShaderFiles addObject:shaderFile];
+                        continue;
                     }
                     libraries[shaderFile] = lib;
                 }
@@ -1565,6 +1567,7 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
 
                 id<MTLLibrary> fallbackVSLib = nil;
                 BOOL addedToArchive = NO;
+                NSUInteger skippedPassCount = 0;
                 NSMutableArray<MRTXCompiledPass *> *compiledPasses = [NSMutableArray arrayWithCapacity:rawPasses.count];
 
                 for (id pObj in rawPasses) {
@@ -1574,13 +1577,17 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
                     NSString *shaderFile = [pdDict[@"shader_file"] isKindOfClass:[NSString class]] ? pdDict[@"shader_file"] : @"shaders.metal";
                     NSString *fragName = [pdDict[@"fragment_function"] isKindOfClass:[NSString class]] ? pdDict[@"fragment_function"] : nil;
                     if (!fragName.length) {
-                        writePackErrorLog(info.packId, [NSString stringWithFormat:@"Pass '%@' missing fragment_function", passName]);
-                        [self emitStatus:@"Error: bad pass manifest" compiling:NO hasError:YES];
-                        return;
+                        writePackErrorLog(info.packId, [NSString stringWithFormat:@"Pass '%@' missing fragment_function (bypassed)", passName]);
+                        skippedPassCount++;
+                        continue;
                     }
 
                     id<MTLLibrary> lib = libraries[shaderFile];
-                    id<MTLFunction> vs = lib ? [lib newFunctionWithName:@"mrtx_fullscreen_vs"] : nil;
+                    if (!lib) {
+                        skippedPassCount++;
+                        continue;
+                    }
+                    id<MTLFunction> vs = [lib newFunctionWithName:@"mrtx_fullscreen_vs"];
                     if (!vs) {
                         if (!fallbackVSLib) {
                             NSString *builtinSrc = [NSString stringWithUTF8String:metalrtx::kPostProcessMSL];
@@ -1590,15 +1597,15 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
                     }
 
                     NSError *fnErr = nil;
-                    id<MTLFunction> fs = lib ? [lib newFunctionWithName:fragName constantValues:fcv error:&fnErr] : nil;
-                    if (!fs && lib) {
+                    id<MTLFunction> fs = [lib newFunctionWithName:fragName constantValues:fcv error:&fnErr];
+                    if (!fs) {
                         fs = [lib newFunctionWithName:fragName];
                     }
                     if (!vs || !fs) {
-                        writePackErrorLog(info.packId, [NSString stringWithFormat:@"Pass '%@' function '%@' error: %@",
+                        writePackErrorLog(info.packId, [NSString stringWithFormat:@"Pass '%@' function '%@' error (bypassed): %@",
                                                         passName, fragName, fnErr.localizedDescription ?: @"not found"]);
-                        [self emitStatus:[NSString stringWithFormat:@"Error: fn %@", fragName] compiling:NO hasError:YES];
-                        return;
+                        skippedPassCount++;
+                        continue;
                     }
 
                     BOOL isFinal = [pdDict[@"is_final"] boolValue];
@@ -1621,10 +1628,10 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
                         pso = [device newRenderPipelineStateWithDescriptor:rpd error:&psoErr];
                     }
                     if (!pso) {
-                        writePackErrorLog(info.packId, [NSString stringWithFormat:@"Pass '%@' PSO error: %@",
+                        writePackErrorLog(info.packId, [NSString stringWithFormat:@"Pass '%@' PSO error (bypassed): %@",
                                                         passName, psoErr.localizedDescription ?: @"unknown"]);
-                        [self emitStatus:@"Error: PSO build failed" compiling:NO hasError:YES];
-                        return;
+                        skippedPassCount++;
+                        continue;
                     }
 
                     if (archive && rpd.binaryArchives.count > 0) {
@@ -1651,6 +1658,12 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
                     [compiledPasses addObject:cp];
                 }
 
+                if (compiledPasses.count == 0) {
+                    writePackErrorLog(info.packId, @"All passes failed to compile; keeping built-in/previous pipeline.");
+                    [self emitStatus:@"Error: MSL compile failed" compiling:NO hasError:YES];
+                    return;
+                }
+
                 if (addedToArchive && archive && archURL) {
                     @try {
                         [archive serializeToURL:archURL error:nil];
@@ -1662,7 +1675,7 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
                 MRTXCompiledPack *compiled = [[MRTXCompiledPack alloc] init];
                 compiled.info = info;
                 compiled.passes = compiledPasses;
-                compiled.ready = (compiledPasses.count > 0);
+                compiled.ready = YES;
 
                 BOOL swapped = NO;
                 os_unfair_lock_lock(&self->_lock);
@@ -1674,9 +1687,18 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
 
                 if (swapped) {
                     double elapsedMs = (CACurrentMediaTime() - t0) * 1000.0;
-                    MRTXPackManagerLogDebug([NSString stringWithFormat:@"pack_compiled id=%@ profile=%@ ms=%.1f",
-                                             info.packId, profLabel, elapsedMs]);
-                    [self emitStatus:[NSString stringWithFormat:@"Active · %@", profLabel] compiling:NO hasError:NO];
+                    if (skippedPassCount > 0) {
+                        MRTXPackManagerLogDebug([NSString stringWithFormat:@"pack_partial_compile id=%@ profile=%@ ok=%lu skipped=%lu ms=%.1f",
+                                                 info.packId, profLabel, (unsigned long)compiledPasses.count,
+                                                 (unsigned long)skippedPassCount, elapsedMs]);
+                        [self emitStatus:[NSString stringWithFormat:@"Active · %@ (%lu skipped)", profLabel, (unsigned long)skippedPassCount]
+                               compiling:NO
+                                hasError:NO];
+                    } else {
+                        MRTXPackManagerLogDebug([NSString stringWithFormat:@"pack_compiled id=%@ profile=%@ ms=%.1f",
+                                                 info.packId, profLabel, elapsedMs]);
+                        [self emitStatus:[NSString stringWithFormat:@"Active · %@", profLabel] compiling:NO hasError:NO];
+                    }
                 }
             } @catch (NSException *ex) {
                 writePackErrorLog(info.packId, [NSString stringWithFormat:@"Exception: %@", ex]);

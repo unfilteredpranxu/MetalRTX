@@ -102,6 +102,21 @@ def _strip_struct_block(text: str, struct_name: str) -> str:
     return text
 
 
+def _strip_color_attrs_from_struct(text: str, struct_name: str) -> str:
+    """Keep struct main0_out intact while removing [[color(N)]] attributes from members."""
+    pat = re.compile(rf"\bstruct\s+{re.escape(struct_name)}\s*\{{")
+    m = pat.search(text)
+    if not m:
+        return text
+    open_idx = m.end() - 1
+    close_idx = _find_matching_brace(text, open_idx)
+    if close_idx == -1:
+        return text
+    inner = text[open_idx + 1 : close_idx]
+    inner_clean = re.sub(r"\s*\[\[color\(\d+\)\]\]", "", inner)
+    return text[: open_idx + 1] + inner_clean + text[close_idx:]
+
+
 def _rewrite_custom_params_vec(msl: str) -> str:
     """Map mrtx_u.customParamsVec[k].x/y/z/w -> mrtx_u.customParams[k*4 + idx]."""
     comp_map = {"x": 0, "y": 1, "z": 2, "w": 3}
@@ -125,6 +140,16 @@ def _rewrite_depth0_samples(msl: str, depth0_var_names: list[str]) -> str:
         pat_read = re.compile(rf"\b{re.escape(var)}\.read\s*\(([^,\)]+)(?:,[^\)]*)?\)")
         out = pat_read.sub(rf"mrtx_read_depth({var}, \1)", out)
     return out
+
+
+def _promote_to_float4(expr: str, ftype: str) -> str:
+    if ftype == "float3":
+        return f"float4({expr}, 1.0)"
+    if ftype == "float2":
+        return f"float4({expr}, 0.0, 1.0)"
+    if ftype == "float":
+        return f"float4({expr}, {expr}, {expr}, 1.0)"
+    return expr
 
 
 def _normalize_function_signature(
@@ -152,6 +177,7 @@ def _normalize_function_signature(
     # Parse fragment parameter list cleanly.
     params = [p.strip() for p in raw_params.split(",") if p.strip()]
     new_params: list[str] = ["FullscreenOut in [[stage_in]]"]
+    pos_inject_lines: list[str] = []
     depth0_var_names: list[str] = []
     has_ubo_param = False
 
@@ -164,8 +190,23 @@ def _normalize_function_signature(
     need_lin_samp = False
     need_near_samp = False
 
+    pos_param_re = re.compile(r"\b(float4|half4)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\[position\]\]")
+
     for p in params:
         if "[[stage_in]]" in p:
+            continue
+        pm_pos = pos_param_re.search(p)
+        if pm_pos:
+            ptype, pname = pm_pos.group(1), pm_pos.group(2)
+            if ptype == "half4":
+                pos_inject_lines.append(f"    half4 {pname} = half4(in.position);")
+            else:
+                pos_inject_lines.append(f"    float4 {pname} = in.position;")
+            continue
+        if "[[position]]" in p:
+            pm_any = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*\[\[position\]\]", p)
+            if pm_any:
+                pos_inject_lines.append(f"    float4 {pm_any.group(1)} = in.position;")
             continue
         if "[[buffer(" in p or "MRTXFrameUniforms" in p:
             has_ubo_param = True
@@ -214,11 +255,7 @@ def _normalize_function_signature(
     if need_near_samp:
         new_params.append(f"sampler _mrtx_near_samp [[sampler({NEAREST_SAMPLER_SLOT})]]")
 
-    # Ensure buffer(0), linSamp(0), nearSamp(1) exist on signature when referenced or missing?
-    # Note: MetalRTX always binds buffer(0), sampler(0), sampler(1); omitting unused ones is legal,
-    # keeping used ones at exact slot indices guarantees contract compliance.
     if not has_ubo_param:
-        # Leave optional or add unused MRTXFrameUniforms parameter so contract checker & runtime agree.
         new_params.append(f"constant MRTXFrameUniforms& mrtx_u [[buffer({FRAME_UNIFORMS_BUFFER_SLOT})]]")
 
     # Remap SPIRV-Cross stage_in texcoord field (`in._mrtx_texcoord` or `in.texcoord`) -> `in.uv`.
@@ -228,7 +265,10 @@ def _normalize_function_signature(
         for fn in field_names:
             body = re.sub(rf"\bin\.{re.escape(fn)}\b", "in.uv", body)
 
-    # Flatten main0_out struct -> direct `float4` return (MRTXPackManager attaches colorAttachments[0]).
+    # Handle main0_out safely:
+    # NEVER strip struct main0_out or `main0_out out = {};` when the body writes to `out.<member>`.
+    # Strip [[color(N)]] attributes from struct members and promote color(0) to float4 on `return out;`.
+    keep_main0_out_struct = False
     if ret_type == "main0_out":
         out_struct_m = re.search(r"struct\s+main0_out\s*\{(.*?)\};", msl, re.DOTALL)
         primary_field = "mrt_out_0"
@@ -245,25 +285,31 @@ def _normalize_function_signature(
                     primary_type = ftype
                 else:
                     secondary_fields.append(fname)
+
+        out_var_m = re.search(r"\bmain0_out\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:=\s*\{\s*\})?\s*;", body)
+        out_var_name = out_var_m.group(1) if out_var_m else "out"
+        has_out_member_refs = bool(re.search(rf"\b{re.escape(out_var_name)}\.", body))
+
         if secondary_fields:
             warnings.append(
-                f"Pass '{patch.pass_name}': trimmed secondary MRT color outputs {secondary_fields} "
-                "to match MRTXPackManager v0.4.3 single color attachment."
+                f"Pass '{patch.pass_name}': kept struct main0_out for secondary MRT writes {secondary_fields} "
+                "and returned color(0) only to match MRTXPackManager single color attachment."
             )
-            for sf in secondary_fields:
-                body = re.sub(rf"^[ \t]*out\.{re.escape(sf)}\s*=[^;]+;[ \t]*\n?", "", body, flags=re.MULTILINE)
-        zero_expr = f"{primary_type}(0.0)"
-        body = re.sub(r"\bmain0_out\s+out\s*=\s*\{\s*\}\s*;", f"{primary_type} _mrtx_out0 = {zero_expr};", body)
-        body = re.sub(rf"\bout\.{re.escape(primary_field)}\b", "_mrtx_out0", body)
-        if primary_type == "float3":
-            ret_expr = "return float4(_mrtx_out0, 1.0);"
-        elif primary_type == "float2":
-            ret_expr = "return float4(_mrtx_out0, 0.0, 1.0);"
-        elif primary_type == "float":
-            ret_expr = "return float4(_mrtx_out0, _mrtx_out0, _mrtx_out0, 1.0);"
+
+        if has_out_member_refs and out_struct_m:
+            keep_main0_out_struct = True
+            ret_expr = f"return {_promote_to_float4(f'{out_var_name}.{primary_field}', primary_type)};"
+            body = re.sub(rf"\breturn\s+{re.escape(out_var_name)}\s*;", ret_expr, body)
         else:
-            ret_expr = "return _mrtx_out0;"
-        body = re.sub(r"\breturn\s+out\s*;", ret_expr, body)
+            zero_expr = f"{primary_type}(0.0)"
+            body = re.sub(
+                rf"\bmain0_out\s+{re.escape(out_var_name)}\s*(?:=\s*\{{\s*\}})?\s*;",
+                f"{primary_type} _mrtx_out0 = {zero_expr};",
+                body,
+            )
+            body = re.sub(rf"\b{re.escape(out_var_name)}\.{re.escape(primary_field)}\b", "_mrtx_out0", body)
+            ret_expr = f"return {_promote_to_float4('_mrtx_out0', primary_type)};"
+            body = re.sub(rf"\breturn\s+{re.escape(out_var_name)}\s*;", ret_expr, body)
 
     # Rewrite per-texture SPIRV-Cross Smplr aliases -> shared runtime linear/nearest samplers.
     for old_s, new_s in sampler_rewrites.items():
@@ -273,16 +319,24 @@ def _normalize_function_signature(
     if depth0_var_names:
         body = _rewrite_depth0_samples(body, depth0_var_names)
 
+    # Inject `float4 gl_FragCoord = in.position;` as the first line(s) of the fragment body.
+    if pos_inject_lines:
+        stripped_leading = body.lstrip("\n")
+        body = "\n" + "\n".join(pos_inject_lines) + "\n" + stripped_leading
+
     # Reconstruct fragment function with exact indentation.
     sig_params = ",\n    ".join(new_params)
     new_frag = f"fragment float4 {frag_name}(\n    {sig_params}\n) {{{body}}}"
 
-    # Remove old main0_in / main0_out / MRTXFrameUniforms / main0, preserve helper code & constants.
+    # Remove old main0_in / MRTXFrameUniforms / main0; preserve or strip main0_out safely.
     head = msl[: m.start()]
     tail = msl[body_close + 1 :]
     combined = head + "\n" + new_frag + "\n" + tail
     combined = _strip_struct_block(combined, "main0_in")
-    combined = _strip_struct_block(combined, "main0_out")
+    if keep_main0_out_struct:
+        combined = _strip_color_attrs_from_struct(combined, "main0_out")
+    else:
+        combined = _strip_struct_block(combined, "main0_out")
     combined = _strip_struct_block(combined, "MRTXFrameUniforms")
 
     # Clean duplicate standard headers and inject exact runtime contract preamble.
@@ -291,9 +345,8 @@ def _normalize_function_signature(
     combined = re.sub(r"^[ \t]*using\s+namespace\s+metal;\s*\n?", "", combined, flags=re.MULTILINE)
     combined = _rewrite_custom_params_vec(combined)
 
-    # Ensure SPIRV-Cross helper functions keep clean spacing.
     preamble_parts = [
-        f"// Generated by MetalRTX Studio v0.2 — Pass: {patch.pass_name}",
+        f"// Generated by MetalRTX Studio v0.2.1 — Pass: {patch.pass_name}",
         "// Target: Apple Silicon iOS/iPadOS Metal 2.4 (full float precision preserved)",
         "#include <metal_stdlib>",
         "#include <simd/simd.h>",
@@ -307,7 +360,6 @@ def _normalize_function_signature(
         preamble_parts.extend(["", _DEPTH_HELPERS_MSL])
 
     final_msl = "\n".join(preamble_parts) + "\n\n" + combined.strip() + "\n"
-    # Collapse excessive blank lines.
     final_msl = re.sub(r"\n{3,}", "\n\n", final_msl)
     return final_msl, depth0_var_names
 
@@ -318,11 +370,9 @@ def _postprocess_msl_bindings(
     patch: PatchResult,
     warnings: list[str],
 ) -> str:
-    """Also normalize any SPIRV-Cross textures that got synthetic names or missing unused inputs."""
+    """Normalize SPIRV-Cross textures and ensure deterministic input texture bindings."""
     final_msl, _ = _normalize_function_signature(msl, frag_name, patch, warnings)
 
-    # Guarantee every manifest input texture has an exact matching [[texture(idx)]] parameter
-    # even if spirv-opt eliminated a dead reference (rare, keeps binding table 100% deterministic).
     frag_m = re.search(rf"\bfragment\s+float4\s+{re.escape(frag_name)}\s*\((.*?)\)\s*\{{", final_msl, re.DOTALL)
     if frag_m:
         param_block = frag_m.group(1)
@@ -336,7 +386,6 @@ def _postprocess_msl_bindings(
             updated_params = param_block.rstrip() + ",\n    " + ",\n    ".join(missing_params) + "\n"
             final_msl = final_msl[: frag_m.start(1)] + updated_params + final_msl[frag_m.end(1) :]
 
-    # Verify unused function constants remain declared cleanly if spirv-opt stripped them.
     for mo in patch.used_constant_options:
         if f"[[function_constant({mo.slot})]]" not in final_msl:
             warnings.append(
@@ -394,7 +443,7 @@ def compile_pass_to_msl(
         spv_opt_bytes = spv_raw_bytes
         spirv_opt_used = False
 
-        # Stage 2: Lossless SPIR-V optimization (-O: DCE, algebraic simplification, register pressure reduction)
+        # Stage 2: Lossless SPIR-V optimization (-O)
         if enable_spirv_opt and toolchain.spirv_opt_path:
             opt_cmd = [toolchain.spirv_opt_path, "-O", str(spv_raw_path), "-o", str(spv_opt_path)]
             opt_proc = subprocess.run(opt_cmd, capture_output=True, text=True)
@@ -427,7 +476,7 @@ def compile_pass_to_msl(
 
         raw_msl = raw_msl_path.read_text(encoding="utf-8")
 
-    # Stage 4: Inject exact MRTXPackManager contract & clean stage_in/depth0 bindings.
+    # Stage 4: Inject exact MRTXPackManager contract & clean stage_in/position/main0_out/depth0 bindings.
     final_msl = _postprocess_msl_bindings(raw_msl, frag_name, patch, warnings)
 
     return CompiledPassResult(

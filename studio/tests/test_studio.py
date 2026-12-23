@@ -186,6 +186,133 @@ class EndToEndConversionTests(unittest.TestCase):
         self.assertIn("depth2d_ms", joined)
         self.assertIn("mrtx_fullscreen_vs", joined)
 
+    def test_validator_catches_position_undeclared_out_and_directives(self) -> None:
+        bad_dir = self.tmpdir / "BadSafety.mclpack"
+        (bad_dir / "shaders").mkdir(parents=True)
+        (bad_dir / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "id": "BadSafety",
+                    "name": "BadSafety",
+                    "author": "Test",
+                    "version": "1.0.0",
+                    "format_version": 1,
+                    "type": "java_converted",
+                    "profiles": {"High": {}},
+                    "options": [],
+                    "passes": [
+                        {
+                            "name": "final",
+                            "shader_file": "shaders/final.metal",
+                            "fragment_function": "mrtx_final_fs",
+                            "scale": 1.0,
+                            "inputs": ["colortex0"],
+                            "output": "final",
+                            "pixel_format": "bgra8",
+                            "is_final": True,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Valid MRTXFrameUniforms + VS, but has duplicate [[position]], undeclared out., and unclosed #ifdef.
+        fields = "\n    ".join(
+            "float customParams[32];" if fname == "customParams" else f"{ftype} {fname};"
+            for fname, ftype, _off, _sz in FRAME_UNIFORMS_STRUCT_FIELDS
+        )
+        (bad_dir / "shaders" / "final.metal").write_text(
+            f"#ifdef UNCLOSED_DIRECTIVE\n"
+            f"struct MRTXFrameUniforms {{\n    {fields}\n}};\n"
+            "struct FullscreenOut { float4 position [[position]]; float2 uv; };\n"
+            "vertex FullscreenOut mrtx_fullscreen_vs(uint vid [[vertex_id]]) { return FullscreenOut{}; }\n"
+            "fragment float4 mrtx_final_fs(\n"
+            "    FullscreenOut in [[stage_in]],\n"
+            "    float4 gl_FragCoord [[position]],\n"
+            "    constant MRTXFrameUniforms& mrtx_u [[buffer(0)]],\n"
+            "    texture2d<float> t0 [[texture(0)]]\n"
+            ") {\n"
+            "    out.clouds_data.x = 1.0;\n"
+            "    return out.result;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        vres = validate_mclpack(bad_dir)
+        self.assertFalse(vres.passed)
+        joined = "\n".join(vres.errors)
+        self.assertIn("duplicate [[position]]", joined)
+        self.assertIn("undeclared 'out.'", joined)
+        self.assertIn("unclosed '#ifdef'", joined)
+
+    def test_fragcoord_multiout_sampler_helper_and_skipped_profile_pass(self) -> None:
+        pack_root = self.tmpdir / "RegressionPack"
+        (pack_root / "shaders" / "world0").mkdir(parents=True)
+        (pack_root / "shaders" / "include").mkdir(parents=True)
+        (pack_root / "shaders" / "shaders.properties").write_text(
+            "profile.HIGH = !ENABLE_DOF\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "include" / "helpers.glsl").write_text(
+            "vec3 sampleBoosted(sampler2D s, vec2 uv) { return texture(s, uv).rgb * 1.05; }\n",
+            encoding="utf-8",
+        )
+        # Pass 1: GLSL 330 world0 with gl_FragCoord, multi-output main0_out (float3 color(0) + secondary color(1)),
+        # and sampler2D helper function.
+        (pack_root / "shaders" / "world0" / "composite.fsh").write_text(
+            "#version 330 compatibility\n"
+            "/* RENDERTARGETS: 0,1 */\n"
+            "uniform sampler2D colortex0;\n"
+            "uniform float viewWidth;\n"
+            "uniform float viewHeight;\n"
+            "in vec2 texcoord;\n"
+            '#include "/include/helpers.glsl"\n'
+            "layout(location = 0) out vec3 out_color;\n"
+            "layout(location = 1) out vec4 out_meta;\n"
+            "void main() {\n"
+            "    vec2 p = gl_FragCoord.xy / max(vec2(viewWidth, viewHeight), vec2(1.0));\n"
+            "    vec3 c = sampleBoosted(colortex0, mix(texcoord, p, 0.25));\n"
+            "    out_color = c;\n"
+            "    out_meta = vec4(p, 0.0, 1.0);\n"
+            "    if (int(gl_FragCoord.x) == 0) { out_meta.w = 0.0; }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        # Pass 2: disabled by #error (must classify as skipped_by_profile, not failed).
+        (pack_root / "shaders" / "world0" / "composite2.fsh").write_text(
+            "#version 330 compatibility\n"
+            "#error This program should be disabled when DOF is off\n"
+            "void main() {}\n",
+            encoding="utf-8",
+        )
+        # Pass 3: GLSL 120 final pass reading composite output.
+        (pack_root / "shaders" / "world0" / "final.fsh").write_text(
+            "#version 120\n"
+            "uniform sampler2D colortex0;\n"
+            "varying vec2 texcoord;\n"
+            "void main() {\n"
+            "    gl_FragColor = vec4(texture2D(colortex0, texcoord).rgb, 1.0);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+        res = convert_pack(pack_root, self.tmpdir / "out_reg", make_zip=False, enable_spirv_opt=True)
+        self.assertTrue(res.success, f"Errors: {res.validation.errors} / {res.report}")
+        self.assertEqual(res.report["summary"]["failed"], 0)
+        self.assertEqual(res.report["summary"]["skipped_by_profile"], 1)
+        by_name = {p["name"]: p for p in res.report["passes"]}
+        self.assertEqual(by_name["composite2"]["status"], "skipped_by_profile")
+
+        comp_msl = (Path(res.output_dir) / "shaders" / "composite.metal").read_text(encoding="utf-8")
+        # Duplicate [[position]] must be replaced by local init from in.position.
+        frag_sig = comp_msl.split("fragment float4 mrtx_composite_fs(", 1)[1].split(")", 1)[0]
+        self.assertNotIn("[[position]]", frag_sig)
+        self.assertIn("float4 gl_FragCoord = in.position;", comp_msl)
+        # main0_out struct preserved cleanly without [[color(N)]] attributes and float3 promoted to float4.
+        self.assertIn("struct main0_out", comp_msl)
+        self.assertIn("main0_out out = {};", comp_msl)
+        self.assertNotIn("[[color(", comp_msl)
+        self.assertIn("return float4(out.", comp_msl)
+
     def test_cli_invocation(self) -> None:
         out_dir = self.tmpdir / "cli_out"
         proc = subprocess.run(

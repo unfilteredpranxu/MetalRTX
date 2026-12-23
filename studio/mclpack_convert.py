@@ -69,8 +69,10 @@ def main(argv: list[str] | None = None) -> int:
             f"{res.report['options_count']} mapped / "
             f"{res.report.get('total_options_discovered', res.report['options_count'])} discovered"
         )
+        skipped = summ.get("skipped_by_profile", 0)
         print(
-            f"  Passes:    {summ['converted']} converted, {summ['deferred']} deferred to v0.5, {summ['failed']} failed"
+            f"  Passes:    {summ['converted']} converted, {skipped} skipped by profile, "
+            f"{summ['deferred']} deferred to v0.5, {summ['failed']} failed"
         )
         print(
             f"  spirv-opt: {'YES' if tc['spirv_opt_ran'] else 'NO'} "

@@ -1186,7 +1186,12 @@ id<MTLTexture> resolvePackInputTexture(NSString *inputName,
     if ([inputName isEqualToString:@"colortex1"]) return res.gbufNormalWaterTex;
     if ([inputName isEqualToString:@"depthtex0"]) return res.worldDepth;
     if ([inputName isEqualToString:@"depthtex1"]) return res.opaqueDepthTex;
-    return passOutputs[inputName];
+    id<MTLTexture> resolved = passOutputs[inputName];
+    if (resolved) return resolved;
+    // Safe fallback if a preceding intermediate pass was isolated/bypassed at runtime.
+    if ([inputName hasPrefix:@"colortex1"]) return res.gbufNormalWaterTex ?: res.worldColor;
+    if ([inputName hasPrefix:@"depthtex"])  return res.opaqueDepthTex ?: res.worldDepth;
+    return res.worldColor;
 }
 
 BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
@@ -2547,7 +2552,7 @@ static void MetalRTXInit(void) {
                 }
             };
             int rc = rebind_symbols(rebs, 1);
-            NSLog(@"[MetalRTX v0.4.3] initialized (fishhook rc=%d)", rc);
+            NSLog(@"[MetalRTX v0.4.4] initialized (fishhook rc=%d)", rc);
 
             MetalRTXMenuInstallWithRetry(15, MetalRTXRequestFrameDump, getActiveMetalDevice);
         }

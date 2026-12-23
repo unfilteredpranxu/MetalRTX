@@ -1,4 +1,4 @@
-// MetalRTXMenu.mm — Lightweight v0.4.3 iOS/iPadOS UI for MetalRTX.
+// MetalRTXMenu.mm — Lightweight v0.4.4 iOS/iPadOS UI for MetalRTX.
 // Plain UIKit controls only (zero blur views, zero system popup menus),
 // draggable "MRTX · FPS" capsule pill, inline collapsible pack switcher,
 // live status footer, and clean Shaders / Performance tabs.
@@ -11,8 +11,8 @@
 #import <UIKit/UIKit.h>
 #import <os/lock.h>
 
-static NSString *const kMRTXVersionBanner = @"MetalRTX v0.4.3";
-static NSString *const kMRTXVersionBadge  = @"v0.4.3";
+static NSString *const kMRTXVersionBanner = @"MetalRTX v0.4.4";
+static NSString *const kMRTXVersionBadge  = @"v0.4.4";
 
 static os_unfair_lock g_settingsLock = OS_UNFAIR_LOCK_INIT;
 static MetalRTXSettingsSnapshot g_settings = {
@@ -633,6 +633,41 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     }
 }
 
+- (CGFloat)computeDesiredScrollHeightForPack:(MRTXPackInfo *)pack {
+    CGFloat contentH = 0.0;
+    if (!pack) {
+        // Built-in: 4 sliders (43pt) + 1 switch (30pt) + 4 gaps (6pt) + top/bottom insets (20pt) = 246pt
+        contentH = 4.0 * 43.0 + 30.0 + 4.0 * 6.0 + 20.0;
+    } else {
+        NSUInteger visibleCount = 0;
+        for (MRTXPackOption *opt in pack.options) {
+            if (opt.hidden) continue;
+            if ([opt.type isEqualToString:@"bool"]) {
+                contentH += 30.0;
+            } else if ([opt.type isEqualToString:@"enum"] && opt.enumValues.count > 0) {
+                contentH += 48.0;
+            } else {
+                contentH += 43.0;
+            }
+            visibleCount++;
+        }
+        if (visibleCount > 1) {
+            contentH += (CGFloat)(visibleCount - 1) * 6.0;
+        }
+        contentH += 20.0;
+    }
+    if (contentH < 120.0) contentH = 120.0;
+    if (contentH > 310.0) contentH = 310.0;
+    return contentH;
+}
+
+- (void)applyScrollHeightForPack:(MRTXPackInfo *)pack {
+    if (!self.scrollHeightConstraint) return;
+    self.scrollHeightConstraint.constant = [self computeDesiredScrollHeightForPack:pack];
+    // Keep scrollHeightConstraint always active so sliders can never collapse to 0pt on tab switches.
+    self.scrollHeightConstraint.active = YES;
+}
+
 - (void)rebuildDynamicOptionsUI {
     UIStackView *dyn = self.dynamicStack;
     if (!dyn) return;
@@ -673,16 +708,10 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
                                                       action:@selector(onVignetteSharpenChanged:)
                                                          tag:0
                                                    outSwitch:&vigSw]];
-        if (self.scrollHeightConstraint) {
-            self.scrollHeightConstraint.constant = 236.0;
-            self.scrollHeightConstraint.active = (self.tabSwitch.selectedSegmentIndex != 1);
-        }
     } else {
         NSDictionary<NSString *, id> *vals = [pm activeOptionValues];
-        NSUInteger visibleSliderCount = 0;
         for (MRTXPackOption *opt in pack.options) {
             if (opt.hidden) continue;
-            visibleSliderCount++;
             NSInteger tag = (NSInteger)self.activeBindings.count;
             id curVal = vals[opt.optionId] ?: opt.defaultVal;
 
@@ -737,17 +766,12 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
                 binding.valueLabel = valLbl;
             }
         }
-        if (self.scrollHeightConstraint) {
-            CGFloat desiredH = (CGFloat)visibleSliderCount * 43.0 + (CGFloat)(visibleSliderCount > 0 ? visibleSliderCount - 1 : 0) * 6.0 + 20.0;
-            if (desiredH < 120.0) desiredH = 120.0;
-            if (desiredH > 310.0) desiredH = 310.0;
-            self.scrollHeightConstraint.constant = desiredH;
-            self.scrollHeightConstraint.active = (self.tabSwitch.selectedSegmentIndex != 1);
-        }
     }
 
+    [self applyScrollHeightForPack:pack];
     if (self.optionsScrollView) {
         [self.optionsScrollView setContentOffset:CGPointZero animated:NO];
+        [self.optionsScrollView setNeedsLayout];
     }
     [self refreshStatusFooter];
     if (self.panelView && !self.panelView.hidden) {
@@ -835,7 +859,7 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     rootStack.spacing = 10.0;
     [panel addSubview:rootStack];
 
-    // 2a. Header Row: MetalRTX [v0.4.3] | [Shaders UISwitch] [✕]
+    // 2a. Header Row: MetalRTX [v0.4.4] | [Shaders UISwitch] [✕]
     UIView *header = [[UIView alloc] init];
     header.translatesAutoresizingMaskIntoConstraints = NO;
     header.userInteractionEnabled = YES;
@@ -1276,12 +1300,16 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
 
 - (void)onTabChanged:(UISegmentedControl *)sender {
     BOOL showPerf = (sender.selectedSegmentIndex == 1);
-    if (self.scrollHeightConstraint) {
-        self.scrollHeightConstraint.active = !showPerf;
+    MRTXPackInfo *pack = [[MRTXPackManager shared] activePackInfo];
+    // Always keep scrollHeightConstraint active and updated so sliders never collapse to 0pt.
+    [self applyScrollHeightForPack:pack];
+    if (self.optionsScrollView) {
+        self.optionsScrollView.hidden = showPerf;
     }
     self.shadersTabStack.hidden = showPerf;
     self.perfTabStack.hidden = !showPerf;
     if (self.panelView && self.panelView.superview) {
+        [self.optionsScrollView setNeedsLayout];
         [self.panelView.superview layoutIfNeeded];
     }
 }
