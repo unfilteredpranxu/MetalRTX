@@ -279,7 +279,7 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     }
     [picker setTitle:[NSString stringWithFormat:@"%@ ▾", activeTitle] forState:UIControlStateNormal];
 
-    __weak typeof(self) weakSelf = self;
+    __weak __typeof__(self) weakSelf = self;
     NSMutableArray<UIAction *> *actions = [NSMutableArray array];
 
     UIAction *builtinAct = [UIAction actionWithTitle:@"Built-in"
@@ -642,7 +642,7 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
         [rootStack.trailingAnchor constraintEqualToAnchor:panel.trailingAnchor constant:-12.0]
     ]];
 
-    __weak typeof(self) weakSelf = self;
+    __weak __typeof__(self) weakSelf = self;
     [[MRTXPackManager shared] setStatusHandler:^(NSString *status, BOOL compiling, BOOL hasErr) {
         [weakSelf applyStatusText:status compiling:compiling hasError:hasErr];
     }];
