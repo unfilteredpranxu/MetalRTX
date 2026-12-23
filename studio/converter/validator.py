@@ -14,7 +14,9 @@ from .contract import (
     FORMAT_VERSION,
     FRAME_UNIFORMS_BUFFER_SLOT,
     FRAME_UNIFORMS_STRUCT_FIELDS,
+    MAX_METAL_COLOR_ATTACHMENTS,
     MAX_UNIFORM_SLOTS,
+    MRTX_MRT_STRUCT_NAME,
     RUNTIME_TEXTURES,
     SUPPORTED_OPTION_BINDINGS,
     SUPPORTED_OPTION_TYPES,
@@ -282,6 +284,14 @@ def _validate_manifest(manifest: Any, pack_dir: Path, errors: list[str], warning
             final_count += 1
         elif not isinstance(p.get("is_final"), bool):
             errors.append(f"manifest.json: passes[{i}] 'is_final' must be a boolean.")
+        out_targets = p.get("output_targets")
+        if out_targets is not None:
+            if not isinstance(out_targets, list) or not all(isinstance(x, str) for x in out_targets) or not out_targets:
+                errors.append(f"manifest.json: passes[{i}] 'output_targets' must be a non-empty array of strings.")
+            elif len(out_targets) > MAX_METAL_COLOR_ATTACHMENTS:
+                errors.append(
+                    f"manifest.json: passes[{i}] 'output_targets' exceeds Metal limit ({MAX_METAL_COLOR_ATTACHMENTS})."
+                )
         sf = p.get("shader_file")
         if isinstance(sf, str) and sf:
             if not (pack_dir / sf).is_file():
@@ -358,12 +368,36 @@ def validate_mclpack(pack_dir: str | Path) -> ValidationResult:
         if not isinstance(frag_fn, str) or not frag_fn:
             continue
 
-        fm = re.search(rf"\bfragment\s+float4\s+{re.escape(frag_fn)}\s*\((.*?)\)\s*\{{", clean_msl, re.DOTALL)
+        fm = re.search(
+            rf"\bfragment\s+(float4|{re.escape(MRTX_MRT_STRUCT_NAME)})\s+{re.escape(frag_fn)}\s*\((.*?)\)\s*\{{",
+            clean_msl,
+            re.DOTALL,
+        )
         if not fm:
-            errors.append(f"{sf}: pass '{pass_name}' missing fragment entry point 'fragment float4 {frag_fn}(...)'.")
+            errors.append(
+                f"{sf}: pass '{pass_name}' missing fragment entry point "
+                f"'fragment (float4|{MRTX_MRT_STRUCT_NAME}) {frag_fn}(...)'."
+            )
             continue
 
-        sig = fm.group(1)
+        ret_kind = fm.group(1)
+        sig = fm.group(2)
+        if ret_kind == MRTX_MRT_STRUCT_NAME:
+            if p.get("is_final") is True:
+                errors.append(
+                    f"{sf}: final pass '{pass_name}' must return float4, not '{MRTX_MRT_STRUCT_NAME}'."
+                )
+            mrt_m = re.search(rf"\bstruct\s+{re.escape(MRTX_MRT_STRUCT_NAME)}\s*\{{(.*?)\}}\s*;", clean_msl, re.DOTALL)
+            if not mrt_m:
+                errors.append(f"{sf}: pass '{pass_name}' returns '{MRTX_MRT_STRUCT_NAME}' without defining the struct.")
+            else:
+                color_slots = [int(s) for s in re.findall(r"\[\[color\((\d+)\)\]\]", mrt_m.group(1))]
+                if not color_slots:
+                    errors.append(f"{sf}: struct {MRTX_MRT_STRUCT_NAME} has no [[color(N)]] outputs.")
+                elif any(sl >= MAX_METAL_COLOR_ATTACHMENTS for sl in color_slots):
+                    errors.append(
+                        f"{sf}: struct {MRTX_MRT_STRUCT_NAME} contains color slot >= {MAX_METAL_COLOR_ATTACHMENTS}."
+                    )
         _check_fragment_safety(clean_msl, sig, fm.end() - 1, sf, pass_name, errors)
         if f"[[buffer({FRAME_UNIFORMS_BUFFER_SLOT})]]" not in sig:
             errors.append(f"{sf}: pass '{pass_name}' missing MRTXFrameUniforms [[buffer({FRAME_UNIFORMS_BUFFER_SLOT})]].")

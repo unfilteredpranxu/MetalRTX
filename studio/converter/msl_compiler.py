@@ -9,11 +9,15 @@ import shutil
 import subprocess
 import tempfile
 
+from .auto_repair import MAX_REPAIR_ITERATIONS, repair_glsl_errors
 from .contract import (
+    DEFAULT_RUNTIME_TARGET,
     FRAME_UNIFORMS_BUFFER_SLOT,
     LINEAR_SAMPLER_SLOT,
+    MAX_METAL_COLOR_ATTACHMENTS,
     MRTX_FRAME_UNIFORMS_MSL,
     MRTX_FULLSCREEN_VS_MSL,
+    MRTX_MRT_STRUCT_NAME,
     NEAREST_SAMPLER_SLOT,
 )
 from .glsl_patcher import PatchResult
@@ -51,6 +55,10 @@ class CompiledPassResult:
     spv_raw_bytes: int
     spv_opt_bytes: int
     spirv_opt_used: bool
+    is_mrt: bool = False
+    mrt_color_slots: list[int] = field(default_factory=lambda: [0])
+    repairs_applied: list[str] = field(default_factory=list)
+    repair_notes: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
 
@@ -129,16 +137,61 @@ def _rewrite_custom_params_vec(msl: str) -> str:
     return re.sub(r"customParamsVec\[(\d+)\]\.([xyzw])\b", repl, msl)
 
 
+def _split_top_level_args(arg_str: str) -> list[str]:
+    args: list[str] = []
+    depth = 0
+    start = 0
+    for i, ch in enumerate(arg_str):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            args.append(arg_str[start:i].strip())
+            start = i + 1
+    tail = arg_str[start:].strip()
+    if tail:
+        args.append(tail)
+    return args
+
+
 def _rewrite_depth0_samples(msl: str, depth0_var_names: list[str]) -> str:
-    """Rewrite depthtex0 sample()/read() calls through float4 wrapper helpers so swizzles work."""
+    """Rewrite depthtex0 sample()/read() calls using balanced paren matching (handles level(0.0), etc.)."""
     out = msl
     for var in depth0_var_names:
-        # tex.sample(samp, uv, ...) -> mrtx_sample_depth(tex, samp, uv)
-        pat_sample = re.compile(rf"\b{re.escape(var)}\.sample\s*\(([^,]+),\s*([^,\)]+)(?:,[^\)]*)?\)")
-        out = pat_sample.sub(rf"mrtx_sample_depth({var}, \1, \2)", out)
-        # tex.read(uint2(...), ...) -> mrtx_read_depth(tex, uint2(...))
-        pat_read = re.compile(rf"\b{re.escape(var)}\.read\s*\(([^,\)]+)(?:,[^\)]*)?\)")
-        out = pat_read.sub(rf"mrtx_read_depth({var}, \1)", out)
+        call_re = re.compile(rf"\b{re.escape(var)}\.(sample|read)\s*\(")
+        parts: list[str] = []
+        pos = 0
+        while True:
+            m = call_re.search(out, pos)
+            if not m:
+                parts.append(out[pos:])
+                break
+            parts.append(out[pos : m.start()])
+            kind = m.group(1)
+            open_p = m.end() - 1
+            depth = 0
+            close_p = -1
+            for i in range(open_p, len(out)):
+                if out[i] == "(":
+                    depth += 1
+                elif out[i] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        close_p = i
+                        break
+            if close_p == -1:
+                parts.append(out[m.start() :])
+                break
+            args = _split_top_level_args(out[open_p + 1 : close_p])
+            if kind == "sample" and len(args) >= 2:
+                parts.append(f"mrtx_sample_depth({var}, {args[0]}, {args[1]})")
+            elif kind == "read" and len(args) >= 1:
+                parts.append(f"mrtx_read_depth({var}, {args[0]})")
+            else:
+                parts.append(out[m.start() : close_p + 1])
+            pos = close_p + 1
+        out = "".join(parts)
     return out
 
 
@@ -157,8 +210,11 @@ def _normalize_function_signature(
     frag_name: str,
     patch: PatchResult,
     warnings: list[str],
-) -> tuple[str, list[str]]:
-    """Patch main0 -> frag_name, exact FullscreenOut stage_in, buffer/texture/sampler slots."""
+    *,
+    runtime_target: str = DEFAULT_RUNTIME_TARGET,
+    is_final: bool = False,
+) -> tuple[str, list[str], bool, list[int]]:
+    """Patch main0 -> frag_name, exact FullscreenOut stage_in, buffer/texture/sampler slots, and v0.5 MRT."""
     frag_re = re.compile(r"\bfragment\s+(main0_out|float4)\s+main0\s*\((.*?)\)\s*\{", re.DOTALL)
     m = frag_re.search(msl)
     if not m:
@@ -267,49 +323,75 @@ def _normalize_function_signature(
 
     # Handle main0_out safely:
     # NEVER strip struct main0_out or `main0_out out = {};` when the body writes to `out.<member>`.
-    # Strip [[color(N)]] attributes from struct members and promote color(0) to float4 on `return out;`.
+    # Strip [[color(N)]] attributes from struct main0_out always.
+    # In v0.5 mode (for non-final passes with >= 2 targets), emit struct MRTXFragOut { float4 colorN [[color(N)]]; ... }.
     keep_main0_out_struct = False
+    is_mrt = False
+    mrt_color_slots: list[int] = [0]
+    mrt_struct_decl = ""
+    frag_ret_type = "float4"
+
     if ret_type == "main0_out":
         out_struct_m = re.search(r"struct\s+main0_out\s*\{(.*?)\};", msl, re.DOTALL)
         primary_field = "mrt_out_0"
         primary_type = "float4"
-        secondary_fields: list[str] = []
+        color_fields: list[tuple[int, str, str]] = []  # (slot, ftype, fname)
         if out_struct_m:
             fields = re.findall(
                 r"(float[234]?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\[color\((\d+)\)\]\]",
                 out_struct_m.group(1),
             )
             for ftype, fname, fslot in fields:
-                if int(fslot) == 0:
+                slot_i = int(fslot)
+                if slot_i < MAX_METAL_COLOR_ATTACHMENTS:
+                    color_fields.append((slot_i, ftype, fname))
+                if slot_i == 0:
                     primary_field = fname
                     primary_type = ftype
-                else:
-                    secondary_fields.append(fname)
+            color_fields.sort(key=lambda t: t[0])
 
         out_var_m = re.search(r"\bmain0_out\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:=\s*\{\s*\})?\s*;", body)
         out_var_name = out_var_m.group(1) if out_var_m else "out"
         has_out_member_refs = bool(re.search(rf"\b{re.escape(out_var_name)}\.", body))
+        secondary_fields = [fn for sl, _ft, fn in color_fields if sl > 0]
 
-        if secondary_fields:
-            warnings.append(
-                f"Pass '{patch.pass_name}': kept struct main0_out for secondary MRT writes {secondary_fields} "
-                "and returned color(0) only to match MRTXPackManager single color attachment."
-            )
-
-        if has_out_member_refs and out_struct_m:
+        if runtime_target == "v0.5" and not is_final and len(color_fields) >= 2 and out_struct_m:
+            is_mrt = True
             keep_main0_out_struct = True
-            ret_expr = f"return {_promote_to_float4(f'{out_var_name}.{primary_field}', primary_type)};"
-            body = re.sub(rf"\breturn\s+{re.escape(out_var_name)}\s*;", ret_expr, body)
+            frag_ret_type = MRTX_MRT_STRUCT_NAME
+            mrt_color_slots = [sl for sl, _ft, _fn in color_fields]
+            struct_members = [
+                f"    float4 color{sl} [[color({sl})]];" for sl, _ft, _fn in color_fields
+            ]
+            mrt_struct_decl = f"struct {MRTX_MRT_STRUCT_NAME} {{\n" + "\n".join(struct_members) + "\n};"
+            assign_lines = [f"{MRTX_MRT_STRUCT_NAME} _mrtx_mrt_out;"]
+            for sl, ft, fn in color_fields:
+                promoted = _promote_to_float4(f"{out_var_name}.{fn}", ft)
+                assign_lines.append(f"_mrtx_mrt_out.color{sl} = {promoted};")
+            assign_lines.append("return _mrtx_mrt_out;")
+            mrt_ret_block = "{\n        " + "\n        ".join(assign_lines) + "\n    }"
+            body = re.sub(rf"\breturn\s+{re.escape(out_var_name)}\s*;", mrt_ret_block, body)
         else:
-            zero_expr = f"{primary_type}(0.0)"
-            body = re.sub(
-                rf"\bmain0_out\s+{re.escape(out_var_name)}\s*(?:=\s*\{{\s*\}})?\s*;",
-                f"{primary_type} _mrtx_out0 = {zero_expr};",
-                body,
-            )
-            body = re.sub(rf"\b{re.escape(out_var_name)}\.{re.escape(primary_field)}\b", "_mrtx_out0", body)
-            ret_expr = f"return {_promote_to_float4('_mrtx_out0', primary_type)};"
-            body = re.sub(rf"\breturn\s+{re.escape(out_var_name)}\s*;", ret_expr, body)
+            if secondary_fields:
+                warnings.append(
+                    f"Pass '{patch.pass_name}': kept struct main0_out for secondary MRT writes {secondary_fields} "
+                    "and returned color(0) only to match MRTXPackManager single color attachment."
+                )
+
+            if has_out_member_refs and out_struct_m:
+                keep_main0_out_struct = True
+                ret_expr = f"return {_promote_to_float4(f'{out_var_name}.{primary_field}', primary_type)};"
+                body = re.sub(rf"\breturn\s+{re.escape(out_var_name)}\s*;", ret_expr, body)
+            else:
+                zero_expr = f"{primary_type}(0.0)"
+                body = re.sub(
+                    rf"\bmain0_out\s+{re.escape(out_var_name)}\s*(?:=\s*\{{\s*\}})?\s*;",
+                    f"{primary_type} _mrtx_out0 = {zero_expr};",
+                    body,
+                )
+                body = re.sub(rf"\b{re.escape(out_var_name)}\.{re.escape(primary_field)}\b", "_mrtx_out0", body)
+                ret_expr = f"return {_promote_to_float4('_mrtx_out0', primary_type)};"
+                body = re.sub(rf"\breturn\s+{re.escape(out_var_name)}\s*;", ret_expr, body)
 
     # Rewrite per-texture SPIRV-Cross Smplr aliases -> shared runtime linear/nearest samplers.
     for old_s, new_s in sampler_rewrites.items():
@@ -326,7 +408,7 @@ def _normalize_function_signature(
 
     # Reconstruct fragment function with exact indentation.
     sig_params = ",\n    ".join(new_params)
-    new_frag = f"fragment float4 {frag_name}(\n    {sig_params}\n) {{{body}}}"
+    new_frag = f"fragment {frag_ret_type} {frag_name}(\n    {sig_params}\n) {{{body}}}"
 
     # Remove old main0_in / MRTXFrameUniforms / main0; preserve or strip main0_out safely.
     head = msl[: m.start()]
@@ -346,7 +428,7 @@ def _normalize_function_signature(
     combined = _rewrite_custom_params_vec(combined)
 
     preamble_parts = [
-        f"// Generated by MetalRTX Studio v0.2.1 — Pass: {patch.pass_name}",
+        f"// Generated by MetalRTX Studio v0.4.0 — Pass: {patch.pass_name} (target: {runtime_target})",
         "// Target: Apple Silicon iOS/iPadOS Metal 2.4 (full float precision preserved)",
         "#include <metal_stdlib>",
         "#include <simd/simd.h>",
@@ -356,12 +438,14 @@ def _normalize_function_signature(
         "",
         MRTX_FULLSCREEN_VS_MSL,
     ]
+    if mrt_struct_decl:
+        preamble_parts.extend(["", mrt_struct_decl])
     if depth0_var_names:
         preamble_parts.extend(["", _DEPTH_HELPERS_MSL])
 
     final_msl = "\n".join(preamble_parts) + "\n\n" + combined.strip() + "\n"
     final_msl = re.sub(r"\n{3,}", "\n\n", final_msl)
-    return final_msl, depth0_var_names
+    return final_msl, depth0_var_names, is_mrt, mrt_color_slots
 
 
 def _postprocess_msl_bindings(
@@ -369,11 +453,20 @@ def _postprocess_msl_bindings(
     frag_name: str,
     patch: PatchResult,
     warnings: list[str],
-) -> str:
+    *,
+    runtime_target: str = DEFAULT_RUNTIME_TARGET,
+    is_final: bool = False,
+) -> tuple[str, bool, list[int]]:
     """Normalize SPIRV-Cross textures and ensure deterministic input texture bindings."""
-    final_msl, _ = _normalize_function_signature(msl, frag_name, patch, warnings)
+    final_msl, _, is_mrt, mrt_color_slots = _normalize_function_signature(
+        msl, frag_name, patch, warnings, runtime_target=runtime_target, is_final=is_final
+    )
 
-    frag_m = re.search(rf"\bfragment\s+float4\s+{re.escape(frag_name)}\s*\((.*?)\)\s*\{{", final_msl, re.DOTALL)
+    frag_m = re.search(
+        rf"\bfragment\s+(?:{re.escape(MRTX_MRT_STRUCT_NAME)}|float4)\s+{re.escape(frag_name)}\s*\((.*?)\)\s*\{{",
+        final_msl,
+        re.DOTALL,
+    )
     if frag_m:
         param_block = frag_m.group(1)
         existing_tex_slots = {int(s) for s in re.findall(r"\[\[texture\((\d+)\)\]\]", param_block)}
@@ -393,15 +486,21 @@ def _postprocess_msl_bindings(
                 "was eliminated as dead code by optimizer."
             )
 
-    return final_msl
+    return final_msl, is_mrt, mrt_color_slots
 
 
 def compile_pass_to_msl(
     patch: PatchResult,
     toolchain: ToolchainInfo,
     enable_spirv_opt: bool = True,
+    *,
+    runtime_target: str = DEFAULT_RUNTIME_TARGET,
+    is_final: bool = False,
+    enable_auto_repair: bool = True,
+    pack_constants: dict[str, tuple[str, str]] | None = None,
+    prior_buffer_outputs: dict[str, str] | None = None,
 ) -> CompiledPassResult:
-    """Run glslangValidator -> spirv-opt (-O) -> spirv-cross (MSL 2.4 iOS) -> post-process."""
+    """Run glslangValidator (with deterministic auto-repair loop) -> spirv-opt (-O) -> spirv-cross."""
     if not toolchain.glslang_path:
         raise CompileError("Neither 'glslangValidator' nor 'glslang' was found on PATH.")
     if not toolchain.spirv_cross_path:
@@ -411,6 +510,10 @@ def compile_pass_to_msl(
     frag_name = f"mrtx_{safe_name}_fs"
     shader_rel_path = f"shaders/{safe_name}.metal"
     warnings = list(patch.warnings)
+    repairs_applied: list[str] = []
+    repair_notes: list[str] = []
+    active_glsl = patch.glsl_source
+    next_binding = len(patch.input_logical_names)
 
     with tempfile.TemporaryDirectory(prefix="mrtx_studio_") as tmpdir:
         tmp = Path(tmpdir)
@@ -419,9 +522,6 @@ def compile_pass_to_msl(
         spv_opt_path = tmp / f"{safe_name}.opt.spv"
         raw_msl_path = tmp / f"{safe_name}.raw.metal"
 
-        frag_path.write_text(patch.glsl_source, encoding="utf-8")
-
-        # Stage 1: Vulkan GLSL 450 -> SPIR-V
         glsl_cmd = [
             toolchain.glslang_path,
             "-V",
@@ -433,10 +533,41 @@ def compile_pass_to_msl(
             str(spv_raw_path),
             str(frag_path),
         ]
-        proc = subprocess.run(glsl_cmd, capture_output=True, text=True)
-        if proc.returncode != 0 or not spv_raw_path.exists():
+
+        # Stage 1: Vulkan GLSL 450 -> SPIR-V (with up to MAX_REPAIR_ITERATIONS deterministic repairs)
+        attempt = 0
+        while True:
+            frag_path.write_text(active_glsl, encoding="utf-8")
+            if spv_raw_path.exists():
+                spv_raw_path.unlink()
+            proc = subprocess.run(glsl_cmd, capture_output=True, text=True)
+            if proc.returncode == 0 and spv_raw_path.exists():
+                break
             detail = (proc.stdout + "\n" + proc.stderr).strip()
-            raise CompileError(f"glslang failed for pass '{patch.pass_name}':\n{detail}")
+            is_profile_error = bool(re.search(r"['\"]#error['\"]\s*:|\B#error\b", detail))
+            if not enable_auto_repair or is_profile_error or attempt >= MAX_REPAIR_ITERATIONS:
+                raise CompileError(f"glslang failed for pass '{patch.pass_name}':\n{detail}")
+            outcome = repair_glsl_errors(
+                active_glsl,
+                detail,
+                pack_constants=pack_constants,
+                next_binding=next_binding,
+                prior_buffer_outputs=prior_buffer_outputs,
+            )
+            if not outcome.changed:
+                raise CompileError(f"glslang failed for pass '{patch.pass_name}':\n{detail}")
+            active_glsl = outcome.glsl_source
+            next_binding = outcome.next_binding
+            for tag in outcome.tags:
+                if tag not in repairs_applied:
+                    repairs_applied.append(tag)
+            repair_notes.extend(outcome.notes)
+            for s_name, s_manifest, s_depth_any in outcome.new_samplers:
+                patch.input_logical_names.append(f"auto_{s_name}")
+                patch.input_manifest_names.append(s_manifest)
+                patch.input_is_depth0.append(False)
+                patch.input_is_depth_any.append(s_depth_any)
+            attempt += 1
 
         spv_raw_bytes = spv_raw_path.stat().st_size
         active_spv_path = spv_raw_path
@@ -476,8 +607,10 @@ def compile_pass_to_msl(
 
         raw_msl = raw_msl_path.read_text(encoding="utf-8")
 
-    # Stage 4: Inject exact MRTXPackManager contract & clean stage_in/position/main0_out/depth0 bindings.
-    final_msl = _postprocess_msl_bindings(raw_msl, frag_name, patch, warnings)
+    # Stage 4: Inject exact MRTXPackManager contract & clean stage_in/position/main0_out/MRT/depth0 bindings.
+    final_msl, is_mrt, mrt_color_slots = _postprocess_msl_bindings(
+        raw_msl, frag_name, patch, warnings, runtime_target=runtime_target, is_final=is_final
+    )
 
     return CompiledPassResult(
         pass_name=patch.pass_name,
@@ -487,5 +620,9 @@ def compile_pass_to_msl(
         spv_raw_bytes=spv_raw_bytes,
         spv_opt_bytes=spv_opt_bytes,
         spirv_opt_used=spirv_opt_used,
+        is_mrt=is_mrt,
+        mrt_color_slots=mrt_color_slots,
+        repairs_applied=repairs_applied,
+        repair_notes=repair_notes,
         warnings=warnings,
     )

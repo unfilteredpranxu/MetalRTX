@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Generate all 5 shader-family stress-test fixtures for MetalRTX Studio v0.3 & CI Metal gate.
+"""Generate all 5 shader-family stress-test fixtures for MetalRTX Studio v0.4.0 & CI Metal gate.
 
 Families covered:
 1. MiniVibrant_Java.zip        — Baseline GLSL 120/130 post-process + profiles
 2. MakeUp_SEUS_Renewed.zip     — Legacy GLSL 120 (varying, attribute, texture2D*, shadow2D*,
-                                 gl_FragData[0..3], gl_TexCoord[0], gl_Color, #extension GL_ARB_*)
+                                 gl_FragData[0..3] MRT, gl_TexCoord[0], gl_Color, #extension GL_ARB_*,
+                                 OptiFine constants, function-selector enum macro, duplicate varying)
 3. Complementary_Style.zip     — GLSL 330 + nested #include + profiles + sampler2D helpers + gl_FragCoord
 4. Bliss_Photon_Style.zip      — world0/ override + composite..composite22 + disabled #error +
-                                 orphan trailing #endif + sampler3D 3D LUT lookup
+                                 orphan trailing #endif + sampler3D 3D LUT lookup + level(0.0) depth read
 5. SEUS_PTGI_Style.zip         — imageLoad/imageStore + .csh compute pass cleanly deferred while
                                  remaining fragment passes compile cleanly to valid MSL
 """
@@ -57,20 +58,25 @@ def write_all_family_fixtures(out_dir: str | Path) -> list[Path]:
                 "#version 120\n"
                 "#extension GL_ARB_shader_texture_lod : enable\n"
                 "#extension GL_ARB_enhanced_layouts : require\n"
+                "const int noiseTextureResolution = 64;\n"
                 "attribute vec3 mc_unused_attr;\n"
                 "uniform sampler2D colortex0;\n"
                 "uniform sampler2D depthtex0;\n"
                 "uniform sampler2D shadowtex0;\n"
                 "varying vec2 texcoord;\n"
+                "varying vec3 duplicateLight;\n"
+                "varying vec3 duplicateLight;\n"
                 "#define EXPOSURE 1.05 // [0.6 0.95 1.05 1.12 1.4]\n"
                 "/* DRAWBUFFERS:0123 */\n"
                 "void main() {\n"
                 "    vec2 uv = gl_TexCoord[0].st;\n"
                 "    vec3 c0 = texture2D(colortex0, uv).rgb * gl_Color.rgb;\n"
                 "    vec3 c1 = texture2DLod(colortex0, texcoord, 0.0).rgb;\n"
-                "    float d = texture2D(depthtex0, uv).r;\n"
-                "    vec3 sh = shadow2D(shadowtex0, vec3(uv, d)).rgb;\n"
-                "    vec3 outCol = (c0 * 0.5 + c1 * 0.5) * EXPOSURE * (0.9 + 0.1 * sh);\n"
+                "    float d = texture2DLod(depthtex0, uv, 0.0).r;\n"
+                "    vec2 ncoord = uv / float(noiseTextureResolution);\n"
+                "    vec3 sh = shadow2D(shadowtex0, vec3(uv + ncoord * 0.01, d)).rgb;\n"
+                "    vec3 outCol = (c0 * 0.5 + c1 * 0.5) * EXPOSURE * (0.9 + 0.1 * sh) + duplicateLight * 0.0;\n"
+                "    outCol = mix(outCol, gl_Fog.color.rgb, 0.0 * gl_Fog.density);\n"
                 "    gl_FragData[0] = vec4(outCol, 1.0);\n"
                 "    gl_FragData[1] = vec4(d, d, d, 1.0);\n"
                 "    gl_FragData[2] = vec4(uv, 0.0, 1.0);\n"
@@ -108,8 +114,11 @@ def write_all_family_fixtures(out_dir: str | Path) -> list[Path]:
                 "#version 120\n"
                 "uniform sampler2D colortex0;\n"
                 "varying vec2 texcoord;\n"
+                "#define TONEMAP_OPERATOR DemoTonemap // [DemoTonemap AltTonemap]\n"
+                "vec3 DemoTonemap(vec3 c) { return c / (1.0 + c); }\n"
+                "vec3 AltTonemap(vec3 c) { return clamp(c, 0.0, 1.0); }\n"
                 "void main() {\n"
-                "    gl_FragColor = vec4(texture2D(colortex0, texcoord).rgb, 1.0);\n"
+                "    gl_FragColor = vec4(TONEMAP_OPERATOR(texture2D(colortex0, texcoord).rgb), 1.0);\n"
                 "}\n"
             ),
         },

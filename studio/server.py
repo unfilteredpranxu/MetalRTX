@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MetalRTX Studio v0.3.1 — Lightweight stdlib HTTP server for batch drag-and-drop conversion."""
+"""MetalRTX Studio v0.4.0 — Lightweight stdlib HTTP server for batch drag-and-drop conversion."""
 
 from __future__ import annotations
 
@@ -29,7 +29,12 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from studio import __version__  # noqa: E402
-from studio.converter.contract import DEFAULT_DEVICE_TARGET, DEVICE_TARGETS  # noqa: E402
+from studio.converter.contract import (  # noqa: E402
+    DEFAULT_DEVICE_TARGET,
+    DEFAULT_RUNTIME_TARGET,
+    DEVICE_TARGETS,
+    RUNTIME_TARGETS,
+)
 from studio.converter.msl_compiler import detect_toolchain  # noqa: E402
 from studio.converter.pipeline import convert_pack, sanitize_pack_id  # noqa: E402
 from studio.converter.preprocessor import PreprocessorError  # noqa: E402
@@ -241,6 +246,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     "max_upload_mb": MAX_UPLOAD_BYTES // (1024 * 1024),
                     "session_ttl_seconds": SESSION_TTL_SECONDS,
                     "device_targets": list(DEVICE_TARGETS.values()),
+                    "runtime_targets": list(RUNTIME_TARGETS),
+                    "default_runtime_target": DEFAULT_RUNTIME_TARGET,
                     "toolchain": {
                         "glslang": tc.glslang_path,
                         "glslang_version": _probe_tool_version(tc.glslang_path, ["--version"]),
@@ -323,6 +330,9 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         device_target = fields.get("device_target", DEFAULT_DEVICE_TARGET).strip() or DEFAULT_DEVICE_TARGET
         if device_target not in DEVICE_TARGETS:
             device_target = DEFAULT_DEVICE_TARGET
+        runtime_target = fields.get("runtime_target", DEFAULT_RUNTIME_TARGET).strip() or DEFAULT_RUNTIME_TARGET
+        if runtime_target not in RUNTIME_TARGETS:
+            runtime_target = DEFAULT_RUNTIME_TARGET
         pack_id_override = fields.get("pack_id") or None
         if pack_id_override:
             pack_id_override = sanitize_pack_id(pack_id_override)
@@ -341,6 +351,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 enable_spirv_opt=enable_opt,
                 strict=strict,
                 device_target=device_target,
+                runtime_target=runtime_target,
             )
 
             job_id: str | None = None
@@ -390,7 +401,7 @@ def create_server(host: str = "127.0.0.1", port: int = 8787) -> ThreadingHTTPSer
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="metalrtx-studio-server",
-        description="Serve the MetalRTX Studio v0.3.1 batch drag-and-drop shader converter web UI.",
+        description="Serve the MetalRTX Studio v0.4.0 batch drag-and-drop shader converter web UI.",
     )
     parser.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"), help="Bind address")
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8787")), help="Listen port")

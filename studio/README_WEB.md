@@ -1,4 +1,4 @@
-# MetalRTX Studio v0.3 — Web Hosting & Local Run Guide
+# MetalRTX Studio v0.4.0 — Web Hosting & Local Run Guide
 
 ## 1. Local Launch (Pond OS / Linux / macOS)
 
@@ -13,8 +13,8 @@ Open `http://127.0.0.1:8787/` on desktop (or pass `--host 0.0.0.0` to open from 
 ## 2. One-Click Docker Build
 
 ```bash
-docker build -f studio/Dockerfile -t metalrtx-studio:v0.3 .
-docker run --rm -p 7860:7860 metalrtx-studio:v0.3
+docker build -f studio/Dockerfile -t metalrtx-studio:v0.4.0 .
+docker run --rm -p 7860:7860 metalrtx-studio:v0.4.0
 ```
 
 ## 3. Free Hosting Deployment
@@ -24,7 +24,7 @@ docker run --rm -p 7860:7860 metalrtx-studio:v0.3
 
 ## API Endpoints
 
-- `GET /api/health` — Returns `studio_version`, `device_targets`, upload/TTL limits, and installed tool versions.
-- `POST /api/convert` — Multipart form upload (`file`, optional `device_target=ipad_a16|ios_4gb|apple_m_series`, `no_opt`, `strict`). Returns JSON report + `job_id` + `download_url`.
+- `GET /api/health` — Returns `studio_version`, `device_targets`, `runtime_targets`, upload/TTL limits, and installed tool versions.
+- `POST /api/convert` — Multipart form upload (`file`, optional `runtime_target=v0.5|v0.4`, `device_target=ipad_a16|ios_4gb|apple_m_series`, `no_opt`, `strict`). Returns JSON report + `job_id` + `download_url`.
 - `GET /api/download/<job_id>` — Downloads the converted `<PackID>.mclpack.zip`.
 - `POST /api/download-batch` — JSON body `{"job_ids": [...]}` returns `MetalRTX_Converted_Packs.zip` containing all requested converted packs.

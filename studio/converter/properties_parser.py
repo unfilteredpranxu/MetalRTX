@@ -15,7 +15,12 @@ from dataclasses import dataclass, field
 import re
 from typing import Any
 
-from .contract import CANONICAL_PROFILE_ORDER, MAX_CONSTANT_SLOTS, MAX_UNIFORM_SLOTS
+from .contract import (
+    CANONICAL_PROFILE_ORDER,
+    MAX_CONSTANT_SLOTS,
+    MAX_UNIFORM_SLOTS,
+    OPTIFINE_DEFAULT_CONSTANTS,
+)
 
 _PROFILE_CANON_MAP = {
     "LOW": "Low",
@@ -166,6 +171,8 @@ class ParsedPackConfig:
     raw_sliders: list[str]
     colortex_formats: dict[str, str]
     custom_textures: dict[str, str]  # sampler_name -> asset path / descriptor from shaders.properties
+    lut_metadata: list[dict[str, Any]]  # structured 2D/3D LUT entries for MetalRTX v0.5
+    optifine_constants: dict[str, tuple[str, str]]  # pack-wide OptiFine directive constants
     lang_labels: dict[str, str]
     value_labels: dict[str, dict[str, str]]
     warnings: list[str] = field(default_factory=list)
@@ -221,19 +228,79 @@ def parse_lang_file(lang_text: str) -> tuple[dict[str, str], dict[str, dict[str,
     return option_labels, value_labels, profile_labels
 
 
+def _parse_lut_descriptor(key: str, raw_val: str) -> dict[str, Any]:
+    """Parse shaders.properties texture.<stage>.<sampler>[.<slot>] = <path> [TEXTURE_3D fmt w h d ...]."""
+    parts = key.split(".")
+    stage = parts[1].strip() if len(parts) >= 3 else "global"
+    slot: int | None = None
+    if len(parts) >= 4 and parts[-1].isdigit():
+        sampler = parts[-2].strip()
+        slot = int(parts[-1])
+    elif len(parts) >= 3:
+        sampler = parts[-1].strip()
+    else:
+        sampler = parts[-1].strip()
+
+    tokens = raw_val.split()
+    tex_path = tokens[0] if tokens else raw_val
+    is_3d = any(t.upper() == "TEXTURE_3D" for t in tokens[1:])
+    internal_fmt: str | None = None
+    dims: list[int] = []
+    pixel_fmt: str | None = None
+    data_type: str | None = None
+
+    if is_3d:
+        try:
+            idx_3d = next(i for i, t in enumerate(tokens) if t.upper() == "TEXTURE_3D")
+            rest = tokens[idx_3d + 1 :]
+            if rest:
+                internal_fmt = rest[0]
+            num_start = 1
+            while num_start < len(rest) and len(dims) < 3 and rest[num_start].isdigit():
+                dims.append(int(rest[num_start]))
+                num_start += 1
+            if num_start < len(rest):
+                pixel_fmt = rest[num_start]
+            if num_start + 1 < len(rest):
+                data_type = rest[num_start + 1]
+        except StopIteration:
+            pass
+
+    entry: dict[str, Any] = {
+        "stage": stage,
+        "sampler": sampler,
+        "path": tex_path,
+        "dimension": "3d" if is_3d else "2d",
+    }
+    if slot is not None:
+        entry["slot"] = slot
+    if internal_fmt:
+        entry["internal_format"] = internal_fmt
+    if len(dims) == 3:
+        entry["width"], entry["height"], entry["depth"] = dims
+    elif len(dims) == 2:
+        entry["width"], entry["height"] = dims
+    if pixel_fmt:
+        entry["pixel_format"] = pixel_fmt
+    if data_type:
+        entry["data_type"] = data_type
+    return entry
+
+
 def parse_properties_file(
     properties_text: str,
-) -> tuple[dict[str, str], dict[str, list[str]], list[str], dict[str, str], dict[str, str], list[str]]:
-    """Parse shaders.properties into kv, profiles, sliders, colortex formats, custom LUT textures, warnings."""
+) -> tuple[dict[str, str], dict[str, list[str]], list[str], dict[str, str], dict[str, str], list[dict[str, Any]], list[str]]:
+    """Parse shaders.properties into kv, profiles, sliders, colortex formats, custom LUTs, LUT metadata, warnings."""
     kv: dict[str, str] = {}
     raw_profiles: dict[str, list[str]] = {}
     sliders: list[str] = []
     colortex_formats: dict[str, str] = {}
     custom_textures: dict[str, str] = {}
+    lut_metadata: list[dict[str, Any]] = []
     warnings: list[str] = []
 
     if not properties_text:
-        return kv, raw_profiles, sliders, colortex_formats, custom_textures, warnings
+        return kv, raw_profiles, sliders, colortex_formats, custom_textures, lut_metadata, warnings
 
     for line in _join_continuations(properties_text):
         s = line.strip()
@@ -265,14 +332,13 @@ def parse_properties_file(
                 colortex_formats[buf_name] = "rgba16f"
                 warnings.append(f"Unknown {buf_name}Format={val}; defaulting to rgba16f")
         elif key.startswith("texture."):
-            # e.g. texture.deferred.colortex6.1 = image/worley_bubbly.dat TEXTURE_3D ...
-            parts = key.split(".")
-            if len(parts) >= 3:
-                sampler_name = parts[-2].strip() if (parts[-1].isdigit() and len(parts) >= 4) else parts[-1].strip()
-                if sampler_name:
-                    custom_textures[sampler_name] = val
+            entry = _parse_lut_descriptor(key, val)
+            sampler_name = entry["sampler"]
+            if sampler_name:
+                custom_textures[sampler_name] = val
+            lut_metadata.append(entry)
 
-    return kv, raw_profiles, sliders, colortex_formats, custom_textures, warnings
+    return kv, raw_profiles, sliders, colortex_formats, custom_textures, lut_metadata, warnings
 
 
 def _humanize_name(name: str) -> str:
@@ -541,6 +607,44 @@ def _slider_priority_key(ro: RawOption, sliders_index: dict[str, int]) -> tuple[
     return (is_numeric_slider, kw_rank, f"{prof_rank}:{sliders_index.get(ro.name, 99999):05d}:{ro.name}")
 
 
+def _scan_optifine_constants(
+    sources: list[str],
+    kv: dict[str, str],
+) -> dict[str, tuple[str, str]]:
+    """Scan all shader sources and shaders.properties for OptiFine/Iris directive constants."""
+    found: dict[str, tuple[str, str]] = {}
+    const_re = re.compile(
+        r"^[ \t]*const[ \t]+(int|float|bool)[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*([^;\r\n]+);"
+    )
+    for src in sources:
+        for line in src.replace("\r\n", "\n").split("\n"):
+            if "const " not in line:
+                continue
+            m = const_re.match(line)
+            if not m:
+                continue
+            ctype, cname, cval = m.group(1), m.group(2), m.group(3).strip()
+            if cname in OPTIFINE_DEFAULT_CONSTANTS and cname not in found:
+                # Normalize GLSL float literal cleanly (strip trailing 'f'/'F').
+                if ctype == "float" and _FLOAT_RE.match(cval):
+                    cval = cval.rstrip("fF")
+                if ctype in ("int", "float", "bool") and (
+                    cval.lower() in ("true", "false") or _INT_RE.match(cval) or _FLOAT_RE.match(cval)
+                ):
+                    found[cname] = (ctype, cval)
+    for k, v in kv.items():
+        if k in OPTIFINE_DEFAULT_CONSTANTS and k not in found:
+            def_t, _ = OPTIFINE_DEFAULT_CONSTANTS[k]
+            vv = v.strip().rstrip("fF")
+            if def_t == "bool" and vv.lower() in ("true", "false"):
+                found[k] = ("bool", vv.lower())
+            elif def_t == "int" and _INT_RE.match(vv):
+                found[k] = ("int", vv)
+            elif def_t == "float" and _FLOAT_RE.match(vv):
+                found[k] = ("float", vv)
+    return found
+
+
 def build_pack_config(
     pack_title: str,
     properties_text: str,
@@ -555,7 +659,7 @@ def build_pack_config(
 ) -> ParsedPackConfig:
     """Combine shaders.properties, en_US.lang, and recursive GLSL options into manifest config."""
     option_labels, value_labels, _profile_labels = parse_lang_file(lang_text)
-    kv, raw_profiles, sliders, prop_formats, custom_textures, warnings = parse_properties_file(
+    kv, raw_profiles, sliders, prop_formats, custom_textures, lut_metadata, warnings = parse_properties_file(
         properties_text
     )
 
@@ -571,6 +675,7 @@ def build_pack_config(
     raw_opts, const_formats, opt_warnings = extract_options_and_formats(
         scan_sources, sliders, referenced_in_profiles
     )
+    optifine_constants = _scan_optifine_constants(scan_sources, kv)
     warnings.extend(opt_warnings)
 
     total_discovered = len(raw_opts)
@@ -774,6 +879,8 @@ def build_pack_config(
         raw_sliders=sliders,
         colortex_formats=colortex_formats,
         custom_textures=custom_textures,
+        lut_metadata=lut_metadata,
+        optifine_constants=optifine_constants,
         lang_labels=option_labels,
         value_labels=value_labels,
         warnings=warnings,

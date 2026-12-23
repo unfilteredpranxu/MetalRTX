@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MetalRTX Studio v0.3.1 CLI — Convert Iris/OptiFine Java shader packs to native .mclpack bundles."""
+"""MetalRTX Studio v0.4.0 CLI — Convert Iris/OptiFine Java shader packs to native .mclpack bundles."""
 
 from __future__ import annotations
 
@@ -32,7 +32,14 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["ipad_a16", "ios_4gb", "apple_m_series"],
         help="Target Apple device tier metadata & buffer scaling (default: ipad_a16)",
     )
+    parser.add_argument(
+        "--runtime-target",
+        default="v0.5",
+        choices=["v0.5", "v0.4"],
+        help="Target MetalRTX runtime contract: v0.5 (native MRT + LUT metadata) or v0.4 (compat)",
+    )
     parser.add_argument("--no-sampler3d-fallback", action="store_true", help="Disable 2D fallback shim for sampler3D LUTs")
+    parser.add_argument("--no-auto-repair", action="store_true", help="Disable deterministic GLSL auto-repair loop")
     parser.add_argument("--no-opt", action="store_true", help="Disable lossless spirv-opt -O pass")
     parser.add_argument("--strict", action="store_true", help="Fail if any validation or pass warnings occur")
     parser.add_argument("--json-summary", action="store_true", help="Print JSON conversion report to stdout")
@@ -52,7 +59,9 @@ def main(argv: list[str] | None = None) -> int:
             enable_spirv_opt=not args.no_opt,
             strict=args.strict,
             device_target=args.device_target,
+            runtime_target=args.runtime_target,
             fallback_sampler3d=not args.no_sampler3d_fallback,
+            enable_auto_repair=not args.no_auto_repair,
         )
     except PreprocessorError as exc:
         if args.json_summary:
@@ -68,10 +77,11 @@ def main(argv: list[str] | None = None) -> int:
         tc = res.report["toolchain"]
         stats = res.report["spirv_stats"]
         status = res.report["status"]
-        print(f"[MetalRTX Studio v0.3.1] {res.pack_name} ({res.pack_id}) -> {status}")
+        print(f"[MetalRTX Studio v0.4.0] {res.pack_name} ({res.pack_id}) -> {status}")
         print(f"  Output:    {res.output_dir}")
         if res.zip_path:
             print(f"  Archive:   {res.zip_path}")
+        print(f"  Runtime:   MetalRTX {res.report.get('runtime_target', 'v0.5')}")
         print(f"  Target:    {res.report['device_target']['label']} ({res.report['device_target']['id']})")
         print(f"  Dialects:  {', '.join(res.report.get('dialects_detected', [])) or 'N/A'}")
         print(f"  Profiles:  {', '.join(res.report['profile_order'])}")
@@ -82,9 +92,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         skipped = summ.get("skipped_by_profile", 0)
         comp_def = summ.get("deferred_v05_compute", 0)
+        repaired = summ.get("auto_repaired", 0)
+        mrt_cnt = summ.get("mrt_passes", 0)
+        def_v06 = summ.get("deferred_v06", 0)
         print(
-            f"  Passes:    {summ['converted']} converted, {skipped} skipped by profile, "
-            f"{comp_def} compute deferred, {summ['deferred']} deferred to v0.5, {summ['failed']} failed"
+            f"  Passes:    {summ['converted']} converted ({repaired} auto-repaired, {mrt_cnt} MRT), "
+            f"{skipped} skipped by profile, {comp_def} compute deferred, {def_v06} deferred v0.6, "
+            f"{summ['deferred']} deferred to v0.5, {summ['failed']} failed"
         )
         print(
             f"  spirv-opt: {'YES' if tc['spirv_opt_ran'] else 'NO'} "

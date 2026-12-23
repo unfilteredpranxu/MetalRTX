@@ -23,6 +23,44 @@ SUPPORTED_PIXEL_FORMATS = ("rgba16f", "bgra8")
 CANONICAL_PROFILE_ORDER = ("Potato", "Very Low", "Low", "Medium", "High", "Ultra", "Extreme")
 MAX_METAL_COLOR_ATTACHMENTS = 8
 DEFAULT_DEVICE_TARGET = "ipad_a16"
+RUNTIME_TARGETS = ("v0.5", "v0.4")
+DEFAULT_RUNTIME_TARGET = "v0.5"
+MRTX_MRT_STRUCT_NAME = "MRTXFragOut"
+
+# Built-in OptiFine / Iris directive constants (name -> (glsl_type, default_literal)).
+OPTIFINE_DEFAULT_CONSTANTS: dict[str, tuple[str, str]] = {
+    "noiseTextureResolution": ("int", "64"),
+    "shadowMapResolution": ("int", "2048"),
+    "shadowDistance": ("float", "120.0"),
+    "shadowDistanceRenderMul": ("float", "1.0"),
+    "shadowIntervalSize": ("float", "2.0"),
+    "shadowHPL": ("float", "1.0"),
+    "sunPathRotation": ("float", "0.0"),
+    "wetnessHalflife": ("float", "600.0"),
+    "drynessHalflife": ("float", "200.0"),
+    "eyeBrightnessHalflife": ("float", "10.0"),
+    "centerDepthHalflife": ("float", "1.0"),
+    "ambientOcclusionLevel": ("float", "1.0"),
+    "voxelDistance": ("float", "64.0"),
+    "entityShadowDistanceMul": ("float", "1.0"),
+    "maxDrawBuffers": ("int", "8"),
+    "shadowHardwareFiltering": ("bool", "false"),
+    "shadowHardwareFiltering0": ("bool", "false"),
+    "shadowHardwareFiltering1": ("bool", "false"),
+    "generateShadowMipmap": ("bool", "false"),
+    "generateShadowColorMipmap": ("bool", "false"),
+    "shadowtex0Mipmap": ("bool", "false"),
+    "shadowtex1Mipmap": ("bool", "false"),
+    "shadowcolor0Mipmap": ("bool", "false"),
+    "shadowcolor1Mipmap": ("bool", "false"),
+    "gcolorClear": ("bool", "true"),
+    "gdepthClear": ("bool", "true"),
+    "gnormalClear": ("bool", "true"),
+    "compositeClear": ("bool", "true"),
+    **{f"gaux{i}Clear": ("bool", "true") for i in range(1, 5)},
+    **{f"colortex{i}Clear": ("bool", "true") for i in range(16)},
+    **{f"colortex{i}MipmapEnabled": ("bool", "false") for i in range(16)},
+}
 
 DEVICE_TARGETS: dict[str, dict[str, object]] = {
     "ipad_a16": {

@@ -8,9 +8,11 @@ import re
 from .contract import (
     ALL_KNOWN_SAMPLERS,
     BUFFER_ALIASES,
+    DEFAULT_RUNTIME_TARGET,
     IRIS_UNIFORM_MAP,
     MAX_METAL_COLOR_ATTACHMENTS,
     MRTX_FRAME_UNIFORMS_GLSL,
+    OPTIFINE_DEFAULT_CONSTANTS,
     RUNTIME_TEXTURES,
 )
 from .properties_parser import ManifestOption
@@ -98,10 +100,13 @@ _CONST_FORMAT_DECL_RE = re.compile(
     r"(?:Format|Clear|MipmapEnabled|Resolution|Distance|Interval).*$"
 )
 _CONST_SPECIAL_IRIS_RE = re.compile(
-    r"^[ \t]*const[ \t]+(?:float|int|bool)[ \t]+(?:sunPathRotation|ambientOcclusionLevel|eyeBrightnessHalflife|"
+    r"^[ \t]*const[ \t]+(float|int|bool)[ \t]+(sunPathRotation|ambientOcclusionLevel|eyeBrightnessHalflife|"
     r"centerDepthHalflife|wetnessHalflife|drynessHalflife|shadowMapResolution|shadowDistance|"
-    r"noiseTextureResolution|voxelDistance|generateShadowMipmap|shadowHardwareFiltering\d*|"
-    r"colortex\d+Clear|gcolorClear|gdepthClear|gnormalClear|compositeClear)[ \t]*=[^;]+;[ \t]*(?://.*)?$"
+    r"shadowDistanceRenderMul|shadowIntervalSize|shadowHPL|entityShadowDistanceMul|maxDrawBuffers|"
+    r"noiseTextureResolution|voxelDistance|generateShadowMipmap|generateShadowColorMipmap|"
+    r"shadowHardwareFiltering\d*|shadowtex\d+Mipmap|shadowcolor\d+Mipmap|"
+    r"colortex\d+(?:Clear|MipmapEnabled)|gcolorClear|gdepthClear|gnormalClear|compositeClear|gaux[1-4]Clear)"
+    r"[ \t]*=[ \t]*([^;\r\n]+);[ \t]*(?://.*)?$"
 )
 
 _DEPTH_SAMPLERS = {"depthtex0", "depthtex1", "depthtex2"}
@@ -124,6 +129,7 @@ class PatchResult:
     used_fallback_uniforms: list[str]
     unsupported_extensions: list[str]
     compatibility_tags: list[str] = field(default_factory=list)
+    sampler3d_names: list[str] = field(default_factory=list)
     is_compute_deferred: bool = False
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
@@ -720,6 +726,8 @@ def patch_fragment_pass(
     prior_buffer_outputs: dict[str, str],
     *,
     fallback_sampler3d: bool = True,
+    pack_constants: dict[str, tuple[str, str]] | None = None,
+    runtime_target: str = DEFAULT_RUNTIME_TARGET,
 ) -> PatchResult:
     """Patch a preprocessed Iris/OptiFine fragment shader into Vulkan GLSL 450."""
     warnings: list[str] = []
@@ -730,14 +738,17 @@ def patch_fragment_pass(
 
     raw_src = expanded_source.replace("\r\n", "\n").replace("\r", "\n")
     drawbuffers = _parse_drawbuffers(raw_src)
-    output_targets = [f"colortex{idx}" for idx in drawbuffers]
+    output_targets = [f"colortex{idx}" for idx in drawbuffers[:MAX_METAL_COLOR_ATTACHMENTS]]
     if len(drawbuffers) > 1:
-        compat_tags.append("mrt_single_attachment")
-        warnings.append(
-            f"Pass '{pass_name}' writes multiple DRAWBUFFERS {drawbuffers}; "
-            "MRTXPackManager v0.4.4 attaches colorAttachments[0] only, so secondary MRT outputs "
-            "are preserved in struct main0_out without [[color(N)]] attributes."
-        )
+        if runtime_target == "v0.5":
+            compat_tags.append("mrt_v05_native")
+        else:
+            compat_tags.append("mrt_single_attachment")
+            warnings.append(
+                f"Pass '{pass_name}' writes multiple DRAWBUFFERS {drawbuffers}; "
+                "MRTXPackManager v0.4.4 attaches colorAttachments[0] only, so secondary MRT outputs "
+                "are preserved in struct main0_out without [[color(N)]] attributes."
+            )
 
     vm = _VERSION_LINE_RE.search(raw_src)
     source_version = f"{vm.group(1)} {vm.group(2) or ''}".strip() if vm else "unspecified"
@@ -771,6 +782,28 @@ def patch_fragment_pass(
     top_level_option_macros: set[str] = set()
     declared_sampler3d: set[str] = set()
     declared_samplercube: set[str] = set()
+    pass_optifine_consts: dict[str, tuple[str, str]] = {}
+
+    # Detect enum options whose allowed identifiers name real GLSL functions (e.g. SEUS TONEMAP_OPERATOR -> SEUSTonemap).
+    # Emitting `#define SEUSTonemap 0` would corrupt `vec3 SEUSTonemap(vec3 color)`.
+    raw_no_comments = _strip_comments_keep_newlines(raw_src)
+    declared_fn_names = set(
+        re.findall(
+            r"\b(?:void|bool|int|uint|float|double|vec[234]|ivec[234]|uvec[234]|bvec[234]|mat[234]|mat[234]x[234])"
+            r"[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*\(",
+            raw_no_comments,
+        )
+    )
+    func_selector_enum_macros: set[str] = set()
+    for opt_name, mo in option_by_glsl.items():
+        if mo.opt_type == "enum" and any(ev in declared_fn_names for ev in mo.enum_values):
+            func_selector_enum_macros.add(opt_name)
+            top_level_option_macros.add(opt_name)
+            compat_tags.append("func_enum_macro_preserved")
+            warnings.append(
+                f"Preserved function-selector enum macro '{opt_name}' as native #define "
+                f"(values match declared GLSL functions)."
+            )
 
     # Check which option symbols appear in top-level #if/#ifdef BEFORE stripping their #define.
     body_lines = raw_src.split("\n")
@@ -817,8 +850,19 @@ def patch_fragment_pass(
             cleaned_lines.append(line)
             continue
 
-        # Drop Iris special const declarations (e.g. colortex0Format, sunPathRotation).
-        if _CONST_FORMAT_DECL_RE.match(line) or _CONST_SPECIAL_IRIS_RE.match(line):
+        # Capture & comment out Iris special const declarations; re-emit referenced ones cleanly below.
+        if _CONST_FORMAT_DECL_RE.match(line):
+            cleaned_lines.append(f"// [MRTX meta] {line.strip()}")
+            continue
+        sm_const = _CONST_SPECIAL_IRIS_RE.match(line)
+        if sm_const:
+            ctype, cname, cval = sm_const.group(1), sm_const.group(2), sm_const.group(3).strip()
+            if ctype == "float":
+                cval = cval.rstrip("fF")
+            if cname not in option_by_glsl:
+                pass_optifine_consts[cname] = (ctype, cval)
+                cleaned_lines.append(f"// [MRTX meta] {line.strip()}")
+                continue
             cleaned_lines.append(f"// [MRTX meta] {line.strip()}")
             continue
 
@@ -972,39 +1016,60 @@ def patch_fragment_pass(
             body, re.compile(r"\bgl_Color\b"), lambda _m: "vec4(1.0)", skip_preprocessor=True
         )
 
+    # Replace legacy GLSL 120 gl_Fog.* built-ins with MRTXFrameUniforms / standard fallbacks.
+    if re.search(r"\bgl_Fog\b", _strip_comments_keep_newlines(body)):
+        compat_tags.append("gl_fog_fallback")
+        warnings.append("Replaced legacy 'gl_Fog.*' with MRTXFrameUniforms.fogColor / standard fog fallbacks.")
+        fog_repls = [
+            (r"\bgl_Fog\.color\b", "vec4(mrtx_u.fogColor.rgb, 1.0)"),
+            (r"\bgl_Fog\.density\b", "0.0"),
+            (r"\bgl_Fog\.start\b", "16.0"),
+            (r"\bgl_Fog\.end\b", "256.0"),
+            (r"\bgl_Fog\.scale\b", "(1.0 / 240.0)"),
+        ]
+        for fpat, frep in fog_repls:
+            body = _sub_outside_comments_and_strings(
+                body, re.compile(fpat), lambda _m, r=frep: r, skip_preprocessor=True
+            )
+
     if re.search(r"\bgl_FragCoord\b", _strip_comments_keep_newlines(body)):
         compat_tags.append("gl_fragcoord_remapped")
 
-    # Map varyings: texcoord -> layout(location = 0) in vec2 <name>; extras -> fallback globals.
+    # Map varyings: texcoord -> layout(location = 0) in vec2 <name>; extras -> deduplicated fallback globals.
     in_decls: list[str] = []
     fallback_globals: list[str] = []
     struct_fallback_varyings: list[tuple[str, str]] = []
+    seen_fallback_names: set[str] = set()
     texcoord_name: str | None = None
     for qual, vtype, vname in kept_varyings:
         if vtype == "vec2" and texcoord_name is None and (
             "texcoord" in vname.lower() or "uv" in vname.lower() or "coord" in vname.lower()
         ):
             texcoord_name = vname
+            seen_fallback_names.add(vname)
             q_prefix = f"{qual} " if qual else ""
             in_decls.append(f"layout(location = 0) {q_prefix}in vec2 {vname};")
+        elif vname in seen_fallback_names:
+            continue
         elif vtype in _BUILTIN_VARYING_TYPES:
+            seen_fallback_names.add(vname)
             default_expr = _default_for_varying(vtype, vname)
             fallback_globals.append(f"const {vtype} {vname} = {default_expr}; // fallback varying")
             warnings.append(
                 f"Varying '{vtype} {vname}' has no fullscreen VS counterpart; initialized to {default_expr}."
             )
         else:
+            seen_fallback_names.add(vname)
             struct_fallback_varyings.append((vtype, vname))
             warnings.append(
                 f"Struct varying '{vtype} {vname}' has no fullscreen VS counterpart; replaced with zero-initialized global."
             )
 
-    # Append fallback globals for unmapped custom Iris uniforms.
-    seen_custom_u: set[str] = set()
+    # Append fallback globals for unmapped custom Iris uniforms (deduplicated across varyings/includes).
     for utype, uname, expr in custom_uniform_fallbacks:
-        if uname in seen_custom_u:
+        if uname in seen_fallback_names:
             continue
-        seen_custom_u.add(uname)
+        seen_fallback_names.add(uname)
         if utype in _BUILTIN_VARYING_TYPES:
             fallback_globals.append(f"const {utype} {uname} = {expr}; // fallback custom Iris uniform")
         else:
@@ -1056,12 +1121,16 @@ def patch_fragment_pass(
     for idx in sorted(out_slots.keys()):
         out_decls.append(f"layout(location = {idx}) out vec4 {out_slots[idx]};")
     if any(idx > 0 for idx in out_slots):
-        if "mrt_single_attachment" not in compat_tags:
-            compat_tags.append("mrt_single_attachment")
-        warnings.append(
-            f"Pass '{pass_name}' writes gl_FragData indices {sorted(out_slots.keys())}; "
-            "only attachment 0 is currently bound by MRTXPackManager v0.4.4."
-        )
+        if runtime_target == "v0.5":
+            if "mrt_v05_native" not in compat_tags:
+                compat_tags.append("mrt_v05_native")
+        else:
+            if "mrt_single_attachment" not in compat_tags:
+                compat_tags.append("mrt_single_attachment")
+            warnings.append(
+                f"Pass '{pass_name}' writes gl_FragData indices {sorted(out_slots.keys())}; "
+                "only attachment 0 is currently bound by MRTXPackManager v0.4.4."
+            )
 
     # Replace option references (uniform -> customParamsVec, constant -> spec const).
     option_expr_map: dict[str, str] = {}
@@ -1290,10 +1359,29 @@ def patch_fragment_pass(
     # Drop `const` from any declaration now referencing dynamic mrtx_u / MRTX_OPT_.
     body = _strip_const_for_dynamic_exprs(body)
 
+    # Inject referenced-but-undeclared OptiFine/Iris directive constants (pack value -> default).
+    merged_optifine_consts: dict[str, tuple[str, str]] = {}
+    merged_optifine_consts.update(OPTIFINE_DEFAULT_CONSTANTS)
+    if pack_constants:
+        merged_optifine_consts.update(pack_constants)
+    merged_optifine_consts.update(pass_optifine_consts)
+
+    optifine_const_decls: list[str] = []
+    scan_for_consts = _strip_comments_keep_newlines(body)
+    already_defined_syms = seen_fallback_names | set(declared_uniform_names) | set(declared_samplers.keys())
+    already_defined_syms |= set(re.findall(r"\bconst[ \t]+(?:int|float|bool)[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*=", scan_for_consts))
+    for cname, (ctype, cval) in merged_optifine_consts.items():
+        if cname in option_by_glsl or cname in already_defined_syms:
+            continue
+        if not re.search(rf"(?<![.\w]){re.escape(cname)}\b", scan_for_consts):
+            continue
+        optifine_const_decls.append(f"const {ctype} {cname} = {cval}; // OptiFine directive constant")
+        seen_fallback_names.add(cname)
+
     # Assemble final Vulkan GLSL 450 source.
     header_parts: list[str] = [
         "#version 450",
-        f"// Patched by MetalRTX Studio v0.3.1 (pass: {pass_name}, source GLSL: {source_version})",
+        f"// Patched by MetalRTX Studio v0.4.0 (pass: {pass_name}, source GLSL: {source_version}, target: {runtime_target})",
         "",
         "// Standard Iris / OptiFine built-in preprocessor macros",
         "#ifndef MC_VERSION",
@@ -1347,6 +1435,9 @@ def patch_fragment_pass(
     if out_decls:
         header_parts.append("")
         header_parts.extend(out_decls)
+    if optifine_const_decls:
+        header_parts.append("")
+        header_parts.extend(optifine_const_decls)
     if fallback_globals:
         header_parts.append("")
         header_parts.extend(fallback_globals)
@@ -1368,6 +1459,7 @@ def patch_fragment_pass(
         used_fallback_uniforms=used_fallback_uniforms,
         unsupported_extensions=unsupported_exts,
         compatibility_tags=list(dict.fromkeys(compat_tags)),
+        sampler3d_names=sorted(declared_sampler3d),
         is_compute_deferred=is_compute_deferred,
         warnings=warnings,
         errors=errors,

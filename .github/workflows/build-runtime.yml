@@ -127,14 +127,22 @@ jobs:
           PYTHONPATH=. python3 studio/tests/build_family_fixtures.py build/ci_metal_gate/fixtures
 
           for zp in build/ci_metal_gate/fixtures/*.zip; do
-            echo "=== Converting fixture: $zp ==="
+            echo "=== Converting fixture (v0.5 MRT): $zp ==="
             python3 studio/mclpack_convert.py \
               --input "$zp" \
-              --output build/ci_metal_gate/out \
-              --device-target ipad_a16
+              --output build/ci_metal_gate/out/v05 \
+              --device-target ipad_a16 \
+              --runtime-target v0.5
           done
 
-          # Compile 100% of every emitted .metal shader across all 5 families with Apple's iOS Metal 2.4 compiler.
+          echo "=== Converting legacy compat fixture (v0.4) ==="
+          python3 studio/mclpack_convert.py \
+            --input build/ci_metal_gate/fixtures/MakeUp_SEUS_Renewed.zip \
+            --output build/ci_metal_gate/out/v04 \
+            --device-target ipad_a16 \
+            --runtime-target v0.4
+
+          # Compile 100% of every emitted .metal shader (v0.5 MRT + v0.4 compat) with Apple's iOS Metal 2.4 compiler.
           COUNT=0
           while IFS= read -r -d '' mfile; do
             COUNT=$((COUNT + 1))
@@ -143,8 +151,8 @@ jobs:
             xcrun -sdk iphoneos metal -std=ios-metal2.4 -Werror -c "$mfile" -o "$airfile"
           done < <(find build/ci_metal_gate/out -name "*.metal" -print0 | sort -z)
 
-          if [ "$COUNT" -lt 10 ]; then
-            echo "ERROR: Expected >= 10 generated .metal files across 5 shader families, found $COUNT!"
+          if [ "$COUNT" -lt 12 ]; then
+            echo "ERROR: Expected >= 12 generated .metal files across 5 shader families (v0.5 + v0.4), found $COUNT!"
             exit 1
           fi
-          echo "PASS: Apple xcrun -sdk iphoneos metal -Werror compiled $COUNT/$COUNT generated .metal shaders across all 5 shader families."
+          echo "PASS: Apple xcrun -sdk iphoneos metal -Werror compiled $COUNT/$COUNT generated .metal shaders across all 5 shader families (v0.5 MRT + v0.4 compat)."

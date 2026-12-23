@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 2 — `MetalRTX Studio v0.3.1` Universal Sampler Binding + 5-Family Apple `xcrun metal -Werror` Gate & `MetalRTX v0.4.4` (ready for CI + review)
-- **Last updated:** 2026-12-23 (Prompt 014 — `MetalRTX Studio v0.3.1`: universal sampler binding, legacy OptiFine aliases, multi-declarator & `sampler2DShadow`/`samplerCube`/custom sampler handling, catch-all zero-unbound guarantee; `12/12` tests OK, Photon `PASSED` `26` converted / `0` failed / `0` validator errors)
+- **Active phase:** Phase 2 — `MetalRTX Studio v0.4.0` Self-Healing Compiler Loop + `v0.5` MRT/LUT Codegen & `MetalRTX v0.4.4` (ready for CI + review)
+- **Last updated:** 2026-12-23 (Prompt 015 — `MetalRTX Studio v0.4.0`: fixed OptiFine directive constants, function-selector enum macros, duplicate varyings, nested-paren `depthtex0` rewrite, and legacy `gl_Fog`; added `auto_repair.py` loop + `v0.5` `MRTXFragOut` MRT + 2D/3D `luts` metadata; `14/14` tests OK; `photon-src` `26/0`, `SEUS Renewed` `8/0`, `MakeUp UltraFast` `5/0`, all `validator.py: PASSED (0e/0w)`)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -212,6 +212,18 @@
   - [x] Added regression coverage in `studio/tests/build_family_fixtures.py` (`MakeUp_SEUS_Renewed/composite1.fsh`) and `studio/tests/test_studio.py` (`test_universal_sampler_binding_and_zero_unbound_samplers`) — **`12/12` tests OK** (`15.848s`)
   - [x] Re-converted Photon Shaders: **`PASSED`** (`26` converted, `1` `skipped_by_profile`, `9` `deferred_v05_compute`, `173` deferred, `0` failed; `spirv-opt -O`: `617,564 B → 420,040 B`, `-197,524 B`; `validator.py`: **`True`, `0` errors, `0` warnings**)
   - [x] Write handoff log `docs/agent_logs/2026-12-23_014_studio_v031_universal_sampler_binding.md`
+- [x] **Prompt 015 — `MetalRTX Studio v0.4.0` (Self-Healing Compiler Loop & `v0.5` MRT/LUT Codegen):**
+  - [x] Real-pack root causes fixed across `photon-src`, `SEUS-Renewed-v1.0.1.zip`, and `MakeUp-UltraFast-9.6.zip`:
+    - [x] `OPTIFINE_DEFAULT_CONSTANTS` + pack-wide `_scan_optifine_constants()` + auto-injection of referenced-but-undeclared constants (fixes SEUS `noiseTextureResolution`)
+    - [x] `func_selector_enum_macros` preserves `#define TONEMAP_OPERATOR SEUSTonemap` instead of emitting `#define SEUSTonemap 0` (fixes SEUS `final.frag:669`)
+    - [x] Deduplicated `in_decls` / `fallback_globals` / `struct_fallback_varyings` (fixes MakeUp `composite.frag:117` `volumetricLightColor` redefinition)
+    - [x] Balanced-paren `_rewrite_depth0_samples()` in `msl_compiler.py` (fixes MakeUp `deferred.metal:82` unbalanced `)` on `level(0.0)`)
+    - [x] Lowered legacy GLSL 120 `gl_Fog.{color,density,start,end,scale}` in `glsl_patcher.py` and blocked `gl_*` declarations in `auto_repair.py` (fixes SEUS `composite2.frag:1828`)
+  - [x] Added deterministic self-healing loop (`studio/converter/auto_repair.py`, up to 4 iterations per pass: `auto_repaired_undeclared`, `auto_repaired_redefinition`, `auto_repaired_binding`, `auto_repaired_type`; isolates unrecoverable passes as `deferred_v06` with passthrough safety fallback if 0 passes convert)
+  - [x] Added `runtime_target` (`"v0.5"` default, `"v0.4"` compat) across CLI, server, web UI, `contract.py`, `glsl_patcher.py`, `msl_compiler.py`, `validator.py`, and `pipeline.py`: emits `struct MRTXFragOut` (`[[color(0..7)]]`) + `output_targets` in `v0.5` mode and structured 2D/3D `luts` metadata from `shaders.properties` `texture.*`
+  - [x] Bumped version to `0.4.0` across all Studio files, UI, README, and Dockerfile; updated `verify-studio-metal` CI gate in `.github/workflows/build-runtime.yml` to compile both `v0.5` MRT and `v0.4` compat fixtures with `xcrun -sdk iphoneos metal -std=ios-metal2.4 -Werror -c` (`>= 12` `.metal` files)
+  - [x] Verified: **`14/14` `studio/tests` OK** (`20.282s`); **`photon-src`**: `PASSED` (`26` conv, `5` MRT, `1` skip, `9` compute, `0` v0.6, `0` failed, `0e/0w`, `7` LUTs, `-197,524 B`); **`SEUS-Renewed-v1.0.1.zip`**: `PASSED` (`8` conv, `4` MRT [`v0.5`] / `0` MRT [`v0.4`], `0` v0.6, `0` failed, `0e/0w`, `3` LUTs, `-91,844 B`); **`MakeUp-UltraFast-9.6.zip`**: `PASSED` (`5` conv, `3` MRT, `0` v0.6, `0` failed, `0e/0w`, `5` LUTs, `-50,864 B`)
+  - [x] Write handoff log `docs/agent_logs/2026-12-23_015_studio_v04_self_healing_and_v05_codegen.md`
 - [ ] `MetalRTX v0.5` follow-ups: native `sampler3D` 3D LUTs (replacing 2D fallback), compute/`imageStore` support (`deferred4`, `composite`, `.csh`), `gbuffers_*` / `shadow` passes, multi-MRT color attachments, live `worldTime`/`rainStrength`/`modelView` uniforms, Nether (`world-1/`) & End (`world1/`) dimension packs
 
 ## Phase 3 — Custom Metal Frame Graph (Vibrant Visuals-free) (PLANNED)
@@ -249,8 +261,8 @@
 
 ## Exact Next Step
 
-**Review & push `main` to run the 5-family Apple `xcrun -sdk iphoneos metal -Werror` CI gate and `MetalRTX v0.4.4` build:**
-1. After review, run `git push origin main` — `.github/workflows/build-runtime.yml` runs `verify-studio-metal` (all 5 shader families compiled with `-Werror`) and `build-runtime` (`MetalRTX.dylib` `v0.4.4`).
+**Review & push `main` to run the `v0.5` MRT + `v0.4` compat Apple `xcrun -sdk iphoneos metal -Werror` CI gate and `MetalRTX v0.4.4` build:**
+1. After review, run `git push origin main` — `.github/workflows/build-runtime.yml` runs `verify-studio-metal` (all 5 shader families in `v0.5` MRT + `MakeUp_SEUS_Renewed` in `v0.4` compat compiled with `-Werror`) and `build-runtime` (`MetalRTX.dylib` `v0.4.4`).
 2. Download `MetalRTX.dylib` and inject locally:
    `~/mc_re/venv/bin/python scripts/inject_dylib.py --ipa <input.ipa> --dylib <MetalRTX.dylib> --version v0.4.4`
-3. Transfer `build/MetalRTX-v0.4.4.ipa` + `build/converted/photon-src.mclpack.zip` via **LocalSend → LiveContainer** (or test the batch web app locally via `python3 -m studio.server`).
+3. Transfer `build/MetalRTX-v0.4.4.ipa` + `v0.4`-target `.mclpack.zip` bundles via **LocalSend → LiveContainer** (or start the converter web UI via `python3 -m studio.server`), then implement `MetalRTX v0.5` runtime support for `MRTXFragOut` multi-MRT and native 2D/3D LUTs.

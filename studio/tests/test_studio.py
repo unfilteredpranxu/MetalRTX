@@ -305,14 +305,110 @@ class EndToEndConversionTests(unittest.TestCase):
 
         comp_msl = (Path(res.output_dir) / "shaders" / "composite.metal").read_text(encoding="utf-8")
         # Duplicate [[position]] must be replaced by local init from in.position.
-        frag_sig = comp_msl.split("fragment float4 mrtx_composite_fs(", 1)[1].split(")", 1)[0]
+        frag_sig = comp_msl.split("fragment MRTXFragOut mrtx_composite_fs(", 1)[1].split(")", 1)[0]
         self.assertNotIn("[[position]]", frag_sig)
         self.assertIn("float4 gl_FragCoord = in.position;", comp_msl)
-        # main0_out struct preserved cleanly without [[color(N)]] attributes and float3 promoted to float4.
+        # main0_out struct preserved cleanly without [[color(N)]] attributes; in v0.5 mode emits MRTXFragOut.
         self.assertIn("struct main0_out", comp_msl)
         self.assertIn("main0_out out = {};", comp_msl)
-        self.assertNotIn("[[color(", comp_msl)
-        self.assertIn("return float4(out.", comp_msl)
+        self.assertIn("struct MRTXFragOut", comp_msl)
+        self.assertIn("fragment MRTXFragOut mrtx_composite_fs(", comp_msl)
+        self.assertIn("float4 color0 [[color(0)]];", comp_msl)
+        self.assertIn("float4 color1 [[color(1)]];", comp_msl)
+        # Verify v0.4 legacy compat mode still returns single-output float4 with zero [[color(N)]].
+        res_v04 = convert_pack(pack_root, self.tmpdir / "out_reg_v04", make_zip=False, runtime_target="v0.4")
+        self.assertTrue(res_v04.success, f"v0.4 errors: {res_v04.validation.errors}")
+        comp_v04 = (Path(res_v04.output_dir) / "shaders" / "composite.metal").read_text(encoding="utf-8")
+        self.assertIn("fragment float4 mrtx_composite_fs(", comp_v04)
+        self.assertNotIn("[[color(", comp_v04)
+        self.assertIn("return float4(out.", comp_v04)
+
+    def test_auto_repair_loop_and_lut_metadata(self) -> None:
+        from studio.converter.auto_repair import repair_glsl_errors
+        from studio.converter.properties_parser import parse_properties_file
+
+        # 1. Direct unit check of self-healing repair rules (undeclared, redefinition, unbound sampler, type).
+        broken = (
+            "#version 450\n"
+            "layout(std140, set = 0, binding = 0) uniform MRTXFrameUniforms { vec2 resolution; } mrtx_u;\n"
+            "uniform sampler2D strayTex;\n"
+            "const float dupVal = 1.0;\n"
+            "const float dupVal = 2.0;\n"
+            "layout(location = 0) in vec2 uv;\n"
+            "layout(location = 0) out vec4 frag;\n"
+            "void main() {\n"
+            "    vec3 c = mysteryColor + vec3(float(noiseTextureResolution) * 0.0);\n"
+            "    float x = clamp(c.r, 0, 1);\n"
+            "    frag = vec4(texture(strayTex, uv).rgb * x + dupVal, 1.0);\n"
+            "}\n"
+        )
+        fake_errs = (
+            "ERROR: t.frag:3: 'binding' : sampler/texture/image requires layout(binding=X)\n"
+            "ERROR: t.frag:5: 'dupVal' : redefinition\n"
+            "ERROR: t.frag:9: 'mysteryColor' : undeclared identifier\n"
+            "ERROR: t.frag:9: 'noiseTextureResolution' : undeclared identifier\n"
+            "ERROR: t.frag:10: 'clamp' : no matching overloaded function found\n"
+        )
+        outcome = repair_glsl_errors(broken, fake_errs, next_binding=0)
+        self.assertTrue(outcome.changed)
+        self.assertIn("auto_repaired_binding", outcome.tags)
+        self.assertIn("auto_repaired_redefinition", outcome.tags)
+        self.assertIn("auto_repaired_undeclared", outcome.tags)
+        self.assertIn("auto_repaired_type", outcome.tags)
+        self.assertIn("layout(set = 0, binding = 0) uniform sampler2D strayTex;", outcome.glsl_source)
+        self.assertIn("const int noiseTextureResolution = 64;", outcome.glsl_source)
+        self.assertIn("vec3 mysteryColor = vec3(0.0);", outcome.glsl_source)
+        self.assertIn("// [auto_repaired_redefinition] const float dupVal = 2.0;", outcome.glsl_source)
+        self.assertIn("clamp(c.r, 0.0, 1.0)", outcome.glsl_source)
+
+        # 2. End-to-end compile with real glslangValidator triggering auto_repair + LUT metadata emission.
+        pack_root = self.tmpdir / "RepairPack"
+        (pack_root / "shaders").mkdir(parents=True)
+        (pack_root / "shaders" / "shaders.properties").write_text(
+            "pack.name = Repair Test\n"
+            "texture.deferred.colortex6.1 = image/worley_bubbly.dat TEXTURE_3D R8 64 64 64 RED UNSIGNED_BYTE\n"
+            "texture.gbuffers.noisetex = textures/noise.png\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "final.fsh").write_text(
+            "#version 330 compatibility\n"
+            "uniform sampler2D colortex0;\n"
+            "in vec2 texcoord;\n"
+            "layout(location = 0) out vec4 out_col;\n"
+            "void main() {\n"
+            "    float g = undeclaredGain;\n"
+            "    out_col = vec4(texture(colortex0, texcoord).rgb * (1.0 + g), 1.0);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        res = convert_pack(pack_root, self.tmpdir / "out_repair", make_zip=False, runtime_target="v0.5")
+        self.assertTrue(res.success, f"RepairPack failed: {res.validation.errors} / {res.report}")
+        self.assertEqual(res.report["summary"]["failed"], 0)
+        self.assertEqual(res.report["summary"]["auto_repaired"], 1)
+        self.assertIn("auto_repaired_undeclared", res.report["passes"][0]["repairs_applied"])
+        self.assertEqual(len(res.manifest["luts"]), 2)
+        lut3d = next(l for l in res.manifest["luts"] if l["dimension"] == "3d")
+        self.assertEqual(lut3d["sampler"], "colortex6")
+        self.assertEqual((lut3d["width"], lut3d["height"], lut3d["depth"]), (64, 64, 64))
+        self.assertEqual(lut3d["internal_format"], "R8")
+
+        # 3. Direct LUT descriptor parser check.
+        _kv, _rp, _sl, _cf, _ct, luts, _w = parse_properties_file(
+            "texture.deferred.depthtex0 = image/scattering.dat TEXTURE_3D RGB16F 32 64 32 RGB HALF_FLOAT\n"
+        )
+        self.assertEqual(luts[0]["dimension"], "3d")
+        self.assertEqual(luts[0]["internal_format"], "RGB16F")
+        self.assertEqual(luts[0]["width"], 32)
+        self.assertEqual(luts[0]["height"], 64)
+        self.assertEqual(luts[0]["depth"], 32)
+
+    def test_depth_helper_nested_parens_in_msl(self) -> None:
+        from studio.converter.msl_compiler import _rewrite_depth0_samples
+
+        src = "float4 d = _mrtx_tex_depthtex0.sample(_mrtx_near_samp, in.uv, level(0.0));\n"
+        out = _rewrite_depth0_samples(src, ["_mrtx_tex_depthtex0"])
+        self.assertEqual(out, "float4 d = mrtx_sample_depth(_mrtx_tex_depthtex0, _mrtx_near_samp, in.uv);\n")
+        self.assertEqual(out.count("("), out.count(")"))
 
     def test_all_five_shader_families_and_device_targets(self) -> None:
         from studio.tests.build_family_fixtures import write_all_family_fixtures
@@ -328,15 +424,25 @@ class EndToEndConversionTests(unittest.TestCase):
             self.assertTrue(res.success, f"{zp.name} failed: {res.validation.errors} / {res.report['passes']}")
             self.assertEqual(res.validation.error_count if hasattr(res.validation, "error_count") else len(res.validation.errors), 0)
             self.assertEqual(res.manifest["device_target"]["id"], target)
-            self.assertEqual(res.report["studio_version"], "0.3.1")
+            self.assertEqual(res.report["studio_version"], "0.4.0")
+            self.assertEqual(res.manifest["runtime_target"], "v0.5")
 
             if "MakeUp" in zp.name:
                 self.assertEqual(res.manifest["passes"][0]["scale"], 0.75)
                 self.assertTrue(res.manifest["passes"][-1]["is_final"])
                 self.assertEqual(res.manifest["passes"][-1]["scale"], 1.0)
                 by_name = {p["name"]: p for p in res.report["passes"]}
+                self.assertEqual(by_name["composite"]["status"], "converted")
+                self.assertTrue(by_name["composite"]["is_mrt"])
+                self.assertEqual(by_name["composite"]["output_targets"], ["colortex0", "colortex1", "colortex2", "colortex3"])
+                comp_msl = (Path(res.output_dir) / "shaders" / "composite.metal").read_text(encoding="utf-8")
+                self.assertIn("struct MRTXFragOut", comp_msl)
+                self.assertIn("[[color(3)]]", comp_msl)
+                self.assertIn("fragment MRTXFragOut mrtx_composite_fs(", comp_msl)
                 self.assertEqual(by_name["composite1"]["status"], "converted")
                 self.assertIn("custom_sampler_autobound", by_name["composite1"]["compatibility_tags"])
+                self.assertEqual(by_name["final"]["status"], "converted")
+                self.assertIn("func_enum_macro_preserved", by_name["final"]["compatibility_tags"])
             elif "Bliss_Photon" in zp.name:
                 by_name = {p["name"]: p for p in res.report["passes"]}
                 self.assertEqual(by_name["composite2"]["status"], "skipped_by_profile")
@@ -509,16 +615,19 @@ class WebServerTests(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             health = json.loads(resp.read().decode("utf-8"))
             self.assertTrue(health["toolchain"]["ready"])
-            self.assertEqual(health["studio_version"], "0.3.1")
+            self.assertEqual(health["studio_version"], "0.4.0")
             self.assertIn("glslang_version", health["toolchain"])
             self.assertEqual(len(health["device_targets"]), 3)
+            self.assertEqual(health["runtime_targets"], ["v0.5", "v0.4"])
 
         # POST two multipart uploads (device_target=ipad_a16) and test /api/download + /api/download-batch.
-        def upload(fname: str, raw: bytes, target: str) -> dict:
+        def upload(fname: str, raw: bytes, target: str, runtime_target: str = "v0.5") -> dict:
             boundary = "----MRTXStudioTestBoundary"
             body = (
                 f"--{boundary}\r\n"
                 f'Content-Disposition: form-data; name="device_target"\r\n\r\n{target}\r\n'
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="runtime_target"\r\n\r\n{runtime_target}\r\n'
                 f"--{boundary}\r\n"
                 f'Content-Disposition: form-data; name="file"; filename="{fname}"\r\n'
                 f"Content-Type: application/zip\r\n\r\n"

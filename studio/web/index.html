@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>MetalRTX Studio v0.3.1 — Universal Java → Metal Converter</title>
+  <title>MetalRTX Studio v0.4.0 — Self-Healing Java → Metal Converter</title>
   <style>
     :root {
       --bg: #070a0f;
@@ -244,8 +244,8 @@
       <div class="brand">
         <div class="logo">MRX</div>
         <div>
-          <h1>MetalRTX Studio <span class="ver-pill">v0.3.1</span></h1>
-          <div class="subtitle">Universal Java &rarr; Apple Silicon Metal 2.4 batch converter &middot; SEUS, Bliss, Complementary, MakeUp, Photon</div>
+          <h1>MetalRTX Studio <span class="ver-pill">v0.4.0</span></h1>
+          <div class="subtitle">Self-healing Java &rarr; Apple Silicon Metal 2.4 batch converter &middot; MRT &amp; LUT-ready for MetalRTX v0.5</div>
         </div>
       </div>
       <div class="toolchain" id="toolchain">
@@ -264,6 +264,13 @@
 
       <div class="controls-grid">
         <div class="control-left">
+          <label class="toggle" style="color:var(--text);font-weight:600">
+            Runtime:
+            <select id="runtimeTarget">
+              <option value="v0.5" selected>MetalRTX v0.5 (MRT + LUTs)</option>
+              <option value="v0.4">MetalRTX v0.4.4 (Compat)</option>
+            </select>
+          </label>
           <label class="toggle" style="color:var(--text);font-weight:600">
             Target:
             <select id="deviceTarget">
@@ -310,6 +317,7 @@
     const browseBtn = document.getElementById("browseBtn");
     const fileInput = document.getElementById("fileInput");
     const deviceTargetSel = document.getElementById("deviceTarget");
+    const runtimeTargetSel = document.getElementById("runtimeTarget");
     const optToggle = document.getElementById("optToggle");
     const strictToggle = document.getElementById("strictToggle");
     const convertBtn = document.getElementById("convertBtn");
@@ -403,9 +411,14 @@
 
         const rows = (rep.passes || []).map(p => {
           let cls = "b-info", lbl = p.status;
-          if (p.status === "converted") { cls = "b-pass"; lbl = p.spirv_opt_used ? "Converted + Opt" : "Converted"; }
+          if (p.status === "converted") {
+            if (p.repairs_applied && p.repairs_applied.length) { cls = "b-info"; lbl = "Auto-Repaired"; }
+            else if (p.is_mrt) { cls = "b-pass"; lbl = "Converted (MRT)"; }
+            else { cls = "b-pass"; lbl = p.spirv_opt_used ? "Converted + Opt" : "Converted"; }
+          }
           else if (p.status === "skipped_by_profile") { cls = "b-muted"; lbl = "Skipped (Profile)"; }
           else if (p.status === "deferred_v05_compute") { cls = "b-warn"; lbl = "Compute v0.5"; }
+          else if (p.status === "deferred_v06") { cls = "b-warn"; lbl = "Deferred v0.6"; }
           else if (p.status === "deferred") { cls = "b-warn"; lbl = "Deferred v0.5"; }
           else if (p.status === "failed") { cls = "b-fail"; lbl = "Failed"; }
           const note = [p.reason, p.error, ...(p.compatibility_tags || [])].filter(Boolean).join(" · ");
@@ -432,9 +445,9 @@
           </div>
           <div class="chips">${dialects}</div>
           <div class="mini-stats">
-            <div class="stat-box"><div class="stat-lbl">Converted</div><div class="stat-val">${summ.converted ?? 0}</div><div class="stat-sub">${summ.failed ?? 0} failed</div></div>
-            <div class="stat-box"><div class="stat-lbl">Skipped / Profile</div><div class="stat-val">${summ.skipped_by_profile ?? 0}</div><div class="stat-sub">disabled by #error</div></div>
-            <div class="stat-box"><div class="stat-lbl">Deferred v0.5</div><div class="stat-val">${(summ.deferred ?? 0) + (summ.deferred_v05_compute ?? 0)}</div><div class="stat-sub">${summ.deferred_v05_compute ?? 0} compute/SSBO</div></div>
+            <div class="stat-box"><div class="stat-lbl">Converted</div><div class="stat-val">${summ.converted ?? 0}</div><div class="stat-sub">${summ.auto_repaired ?? 0} repaired &middot; ${summ.mrt_passes ?? 0} MRT</div></div>
+            <div class="stat-box"><div class="stat-lbl">Skipped / Profile</div><div class="stat-val">${summ.skipped_by_profile ?? 0}</div><div class="stat-sub">${summ.failed ?? 0} failed</div></div>
+            <div class="stat-box"><div class="stat-lbl">Deferred v0.5 / v0.6</div><div class="stat-val">${(summ.deferred ?? 0) + (summ.deferred_v05_compute ?? 0) + (summ.deferred_v06 ?? 0)}</div><div class="stat-sub">${summ.deferred_v05_compute ?? 0} compute &middot; ${summ.deferred_v06 ?? 0} v0.6</div></div>
             <div class="stat-box"><div class="stat-lbl">SPIR-V Savings</div><div class="stat-val">${rep.toolchain?.spirv_opt_ran ? `-${savedPct}%` : "Off"}</div><div class="stat-sub">${fmtBytes(spv.raw_bytes)} &rarr; ${fmtBytes(spv.opt_bytes)}</div></div>
           </div>
           <details>
@@ -463,6 +476,7 @@
           const fd = new FormData();
           fd.append("file", job.file);
           fd.append("device_target", deviceTargetSel.value);
+          fd.append("runtime_target", runtimeTargetSel.value);
           fd.append("no_opt", optToggle.checked ? "0" : "1");
           fd.append("strict", strictToggle.checked ? "1" : "0");
           const res = await fetch("/api/convert", { method: "POST", body: fd });
