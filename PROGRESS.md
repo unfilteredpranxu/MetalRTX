@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 2 — Native `.mclpack` Loader, Dynamic Pack UI, Pre-Water Buffer Split & Pass-3 Uniform Sniffer (`v0.4` ready for CI + LiveContainer test)
-- **Last updated:** 2026-12-23 (Prompt 006 — `MetalRTX v0.4`: universal `.mclpack` loader, `MetalRTX_Cinema.mclpack`, `depthtex1`/`colortex1`, `MRTXFrameUniforms`, Pass-3 uniform sniffer)
+- **Active phase:** Phase 2 — Native `.mclpack` Loader, Live Pass-3 Matrices & Pack Picker Fix (`v0.4.1` ready for CI + LiveContainer test)
+- **Last updated:** 2026-12-23 (Prompt 007 — `MetalRTX v0.4.1`: fix `Built-in ▾` pack picker tap + `Bloom` clipping, log pack scan, wire live Pass-3 matrices into `MRTXFrameUniforms`)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -95,8 +95,23 @@
 - [x] Updated `runtime/Package.swift` and `.github/workflows/build-runtime.yml` to compile `MRTXPackManager.mm`
 - [x] Static verification suite passed (zero `@R"` errors, zero raw blits, zero ARC-banned properties, valid CI YAML, `PostProcessUniforms=48B`, `MRTXFrameUniforms=368B`, valid `MetalRTX_Cinema` `manifest.json`, balanced C++/ObjC++/MSL delimiters, `bad_globals=0`, `0` dynamic global constructors, `32` unique `mrx_` hooks)
 - [x] Write handoff log `docs/agent_logs/2026-12-23_006_gemini-helium-high_mclpack_loader_and_sniffer.md`
-- [ ] Push `main` so `.github/workflows/build-runtime.yml` compiles `MetalRTX v0.4` on `macos-15-intel`
-- [ ] Inject `build/MetalRTX-v0.4.ipa` via `scripts/inject_dylib.py --version v0.4` and test on A16 (`iPad15,7`): verify `Built-in` ↔ `MetalRTX_Cinema`, `Low/Medium/High/Ultra` profiles, water Fresnel/GTAO, `75%`/`65%` CAS, and pull `Documents/metal_frame_dump.json` (`renderChunkUniformSamples`) for `v0.5` shadow maps
+- [x] Push `main` so `.github/workflows/build-runtime.yml` compiles `MetalRTX v0.4` on `macos-15-intel` (including `66562ad` `__typeof__(self)` C++17 fix)
+- [x] Inject `build/MetalRTX-v0.4.ipa` via `scripts/inject_dylib.py --version v0.4` and test on A16 (`iPad15,7`): captured live Pass-3 `RenderChunk` uniform buffer (`842c5fc6.json`: `[0..15]` viewProj, `[20..31]` cam rot rows, `[36..39]` `(invW, invH, 2360, 1640)`, `[43]` `frameTimeCounter`, `[52..63]` inv cam rot rows) and identified `Built-in ▾` pack picker tap + `Bloom` top label clipping fixes for `v0.4.1`
+
+### Prompt 007 — `MetalRTX v0.4.1` (Pack Picker Tap, Clipping & Live Pass-3 Matrices)
+
+- [x] **Pack Picker & `Bloom` Clipping (`MetalRTXMenu.mm`):**
+  - [x] Replaced deprecated `contentEdgeInsets` with `UIButtonConfiguration` (`plainButtonConfiguration` + `NSDirectionalEdgeInsetsMake(4, 10, 4, 10)`), set `showsMenuAsPrimaryAction = YES`, `userInteractionEnabled = YES` across `panel`, `rootStack`, `packRow`, `picker`, `scroll`, and `dynStack`, and added `UIAlertController` action-sheet fallback (`onPackPickerFallbackTapped:`) using scene/window VC lookup
+  - [x] Fixed top clipping of `Bloom` label below picker (`contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever`, `6pt` top/bottom `dynStack` insets inside `scroll`, `rootStack.spacing = 8pt`, `scrollHeightConstraint = 222/235pt`)
+  - [x] Updated panel header to `MetalRTX v0.4.1`
+- [x] **Pack Scan Diagnostic Log (`MRTXPackManager.mm`):** Appends discovered pack count & IDs to `Documents/metalrtx_debug.txt` on scan/reload
+- [x] **Live Pass-3 `RenderChunk` Matrices (`MetalRTX.mm` + `docs/renderdragon_metal_map.md`):**
+  - [x] Added fast atomic gate (`pendingPass3EncoderPtr`) capturing 1 `256 B` `memcpy` on Pass 3 (`worldPassIndex == 2`) draw 0 from `Shared` `vertex` `index: 0` (cleared immediately on first draw / `endEncoding`)
+  - [x] Sanity-checks `buf[38..39]` against `(fullW, fullH)` within `2.0 px` and finiteness of `buf[0..15]`, populates `MRTXFrameUniforms.viewProj`, guarded 4×4 `invViewProj` (identity fallback if `|det| < 1e-8`), and `frameTimeCounter` (`buf[43]`)
+- [x] Static verification passed (0 ARC-banned properties, 0 bare `typeof(`, 0 raw drawable blits, 0 `@R"`, 0 `contentEdgeInsets`, `invertMatrix4x4` unit test passed, balanced delimiters, 0 bad C++ globals)
+- [x] Write handoff log `docs/agent_logs/2026-12-23_007_gemini-hydrogen-high_fix_picker_and_live_matrices.md`
+- [ ] Push `main` so `.github/workflows/build-runtime.yml` compiles `MetalRTX v0.4.1` on `macos-15-intel`
+- [ ] Inject `build/MetalRTX-v0.4.1.ipa` via `scripts/inject_dylib.py --version v0.4.1` and test on A16 (`iPad15,7`): verify `Built-in ▾` opens cleanly on 1 tap, `Bloom` unclipped, `MetalRTX_Cinema` profiles + live `viewProj`/`frameTimeCounter`, and check `Documents/metalrtx_debug.txt`
 
 ## Phase 1 — Runtime Containment & Instrumentation (CORE DONE IN `v0.3`)
 
@@ -150,7 +165,7 @@
 
 ## Exact Next Step
 
-**Build & device-test `MetalRTX v0.4` on A16 (`iPad15,7`):**
-1. Push `main` so `.github/workflows/build-runtime.yml` builds `MetalRTX-arm64-dylib` (`v0.4`) on `macos-15-intel`; download `MetalRTX.dylib`.
-2. Run `python3 scripts/inject_dylib.py --ipa <input.ipa> --dylib <MetalRTX.dylib> --version v0.4` to create `build/MetalRTX-v0.4.ipa`.
-3. Transfer via **LocalSend → LiveContainer**, test switching `Built-in` ↔ `MetalRTX Cinema`, toggle `Low / Medium / High / Ultra` profiles, tap **Dump Frame** while looking at opaque terrain, and pull `Documents/metal_frame_dump.json` (`renderChunkUniformSamples`) for `v0.5` dynamic shadow maps.
+**Build & device-test `MetalRTX v0.4.1` on A16 (`iPad15,7`):**
+1. Push `main` so `.github/workflows/build-runtime.yml` builds `MetalRTX-arm64-dylib` (`v0.4.1`) on `macos-15-intel`; download `MetalRTX.dylib`.
+2. Run `python3 scripts/inject_dylib.py --ipa <input.ipa> --dylib <MetalRTX.dylib> --version v0.4.1` to create `build/MetalRTX-v0.4.1.ipa`.
+3. Transfer via **LocalSend → LiveContainer**, verify `Built-in ▾` pack picker opens on single tap, `Bloom` label has zero top clipping, switch `Built-in` ↔ `MetalRTX Cinema`, check `Documents/metalrtx_debug.txt` pack scan log, and confirm live `viewProj`/`frameTimeCounter` drive `MetalRTX_Cinema` ripples & effects cleanly.

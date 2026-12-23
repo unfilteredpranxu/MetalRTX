@@ -1,4 +1,4 @@
-// MetalRTX.mm — Phase 1+2 Custom Metal Runtime & Universal .mclpack Loader (v0.4)
+// MetalRTX.mm — Phase 1+2 Custom Metal Runtime & Universal .mclpack Loader (v0.4.1)
 //
 // Features:
 //   - Zero Vibrant Visuals dependency.
@@ -41,6 +41,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -236,6 +237,9 @@ struct ActiveWorldFrame {
     bool isScaledDown = false;
     bool isDepthReversed = false;
     bool opaqueDepthCaptured = false;
+    bool pass3MatrixDone = false;
+    bool hasLiveMatrices = false;
+    bool hasLiveFrameTime = false;
     uint32_t worldPassIndex = 0;
     const void *origColorPtr = nullptr;
     const void *origDepthPtr = nullptr;
@@ -246,6 +250,9 @@ struct ActiveWorldFrame {
     double scaleX = 1.0;
     double scaleY = 1.0;
     double startTime = 0.0;
+    float liveFrameTime = 0.0f;
+    float liveViewProj[16] = {};
+    float liveInvViewProj[16] = {};
     MTLPixelFormat colorFormat = MTLPixelFormatBGRA8Unorm;
     MTLPixelFormat depthFormat = MTLPixelFormatDepth32Float_Stencil8;
     MetalRTXSettingsSnapshot settings = {YES, 0.35f, 0.35f, 1.05f, 0.20f, 1.0f, YES, NO};
@@ -317,6 +324,7 @@ std::atomic<bool> &hasScaledEncoders() { static auto *v = new std::atomic<bool>(
 std::atomic<double> &drawableWidth() { static auto *v = new std::atomic<double>(0.0); return *v; }
 std::atomic<double> &drawableHeight() { static auto *v = new std::atomic<double>(0.0); return *v; }
 std::atomic<uintptr_t> &lastDrawableTexPtr() { static auto *v = new std::atomic<uintptr_t>(0); return *v; }
+std::atomic<uintptr_t> &pendingPass3EncoderPtr() { static auto *v = new std::atomic<uintptr_t>(0); return *v; }
 std::atomic<uint32_t> &frameCounter() { static auto *v = new std::atomic<uint32_t>(0); return *v; }
 
 // Trivially initialized globals ONLY.
@@ -1009,6 +1017,98 @@ void setIdentity4x4(float m[16]) {
     for (int i = 0; i < 16; ++i) m[i] = (i % 5 == 0) ? 1.0f : 0.0f;
 }
 
+bool invertMatrix4x4(const float m[16], float out[16]) {
+    float inv[16];
+    inv[0] = m[5]  * m[10] * m[15] - m[5]  * m[11] * m[14] - m[9]  * m[6]  * m[15] +
+             m[9]  * m[7]  * m[14] + m[13] * m[6]  * m[11] - m[13] * m[7]  * m[10];
+    inv[4] = -m[4] * m[10] * m[15] + m[4]  * m[11] * m[14] + m[8]  * m[6]  * m[15] -
+             m[8]  * m[7]  * m[14] - m[12] * m[6]  * m[11] + m[12] * m[7]  * m[10];
+    inv[8] = m[4]  * m[9]  * m[15] - m[4]  * m[11] * m[13] - m[8]  * m[5]  * m[15] +
+             m[8]  * m[7]  * m[13] + m[12] * m[5]  * m[11] - m[12] * m[7]  * m[9];
+    inv[12] = -m[4] * m[9] * m[14] + m[4]  * m[10] * m[13] + m[8]  * m[5]  * m[14] -
+              m[8]  * m[6] * m[13] - m[12] * m[5]  * m[10] + m[12] * m[6]  * m[9];
+
+    inv[1] = -m[1] * m[10] * m[15] + m[1]  * m[11] * m[14] + m[9]  * m[2]  * m[15] -
+             m[9]  * m[3]  * m[14] - m[13] * m[2]  * m[11] + m[13] * m[3]  * m[10];
+    inv[5] = m[0]  * m[10] * m[15] - m[0]  * m[11] * m[14] - m[8]  * m[2]  * m[15] +
+             m[8]  * m[3]  * m[14] + m[12] * m[2]  * m[11] - m[12] * m[3]  * m[10];
+    inv[9] = -m[0] * m[9]  * m[15] + m[0]  * m[11] * m[13] + m[8]  * m[1]  * m[15] -
+             m[8]  * m[3]  * m[13] - m[12] * m[1]  * m[11] + m[12] * m[3]  * m[9];
+    inv[13] = m[0] * m[9]  * m[14] - m[0]  * m[10] * m[13] - m[8]  * m[1]  * m[14] +
+              m[8] * m[2]  * m[13] + m[12] * m[1]  * m[10] - m[12] * m[2]  * m[9];
+
+    inv[2] = m[1]  * m[6] * m[15] - m[1]  * m[7] * m[14] - m[5]  * m[2] * m[15] +
+             m[5]  * m[3] * m[14] + m[13] * m[2] * m[7]  - m[13] * m[3] * m[6];
+    inv[6] = -m[0] * m[6] * m[15] + m[0]  * m[7] * m[14] + m[4]  * m[2] * m[15] -
+             m[4]  * m[3] * m[14] - m[12] * m[2] * m[7]  + m[12] * m[3] * m[6];
+    inv[10] = m[0] * m[5] * m[15] - m[0]  * m[7] * m[13] - m[4]  * m[1] * m[15] +
+              m[4] * m[3] * m[13] + m[12] * m[1] * m[7]  - m[12] * m[3] * m[5];
+    inv[14] = -m[0]* m[5] * m[14] + m[0]  * m[6] * m[13] + m[4]  * m[1] * m[14] -
+              m[4] * m[2] * m[13] - m[12] * m[1] * m[6]  + m[12] * m[2] * m[5];
+
+    inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] -
+             m[5]  * m[3] * m[10] - m[9] * m[2] * m[7]  + m[9] * m[3] * m[6];
+    inv[7] = m[0]  * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] +
+             m[4]  * m[3] * m[10] + m[8] * m[2] * m[7]  - m[8] * m[3] * m[6];
+    inv[11] = -m[0]* m[5] * m[11] + m[0] * m[7] * m[9]  + m[4] * m[1] * m[11] -
+              m[4] * m[3] * m[9]  - m[8] * m[1] * m[7]  + m[8] * m[3] * m[5];
+    inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9]  - m[4] * m[1] * m[10] +
+              m[4] * m[2] * m[9]  + m[8] * m[1] * m[6]  - m[8] * m[2] * m[5];
+
+    float det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+    if (!std::isfinite(det) || std::fabs(det) < 1e-8f) {
+        return false;
+    }
+    float invDet = 1.0f / det;
+    for (int i = 0; i < 16; ++i) {
+        float v = inv[i] * invDet;
+        if (!std::isfinite(v)) return false;
+        out[i] = v;
+    }
+    return true;
+}
+
+void tryCapturePass3LiveMatrices(id encoder, NSUInteger index, id<MTLBuffer> buffer, NSUInteger offset) {
+    if (index != 0 || !buffer || buffer.storageMode == MTLStorageModePrivate) return;
+    if (offset + 256 > buffer.length) return;
+    uintptr_t p3 = pendingPass3EncoderPtr().load(std::memory_order_acquire);
+    if (p3 == 0 || p3 != reinterpret_cast<uintptr_t>((__bridge void *)encoder)) return;
+
+    const void *contents = buffer.contents;
+    if (!contents) return;
+    float tmp[64];
+    std::memcpy(tmp, static_cast<const uint8_t *>(contents) + offset, sizeof(tmp));
+
+    // Validate live MCPE 26.70 Pass-3 layout: [38..39] == (drawableW, drawableH) within 2 px.
+    std::lock_guard<std::mutex> lock(renderMutex());
+    ActiveWorldFrame &wf = worldFrame();
+    if (!wf.inWorld) return;
+    float fw = static_cast<float>(wf.fullW);
+    float fh = static_cast<float>(wf.fullH);
+    if (!std::isfinite(tmp[38]) || !std::isfinite(tmp[39])) return;
+    if (std::fabs(tmp[38] - fw) > 2.0f || std::fabs(tmp[39] - fh) > 2.0f) return;
+
+    for (int i = 0; i < 16; ++i) {
+        if (!std::isfinite(tmp[i])) return;
+    }
+    std::memcpy(wf.liveViewProj, tmp, sizeof(wf.liveViewProj));
+    if (!invertMatrix4x4(wf.liveViewProj, wf.liveInvViewProj)) {
+        setIdentity4x4(wf.liveInvViewProj);
+    }
+    wf.hasLiveMatrices = true;
+    if (std::isfinite(tmp[43])) {
+        wf.liveFrameTime = tmp[43];
+        wf.hasLiveFrameTime = true;
+    }
+}
+
+void clearPendingPass3IfMatch(id encoder) {
+    uintptr_t p3 = pendingPass3EncoderPtr().load(std::memory_order_relaxed);
+    if (p3 != 0 && p3 == reinterpret_cast<uintptr_t>((__bridge void *)encoder)) {
+        pendingPass3EncoderPtr().store(0, std::memory_order_release);
+    }
+}
+
 id<MTLTexture> resolvePackInputTexture(NSString *inputName,
                                        MRTXRenderResources *res,
                                        NSDictionary<NSString *, id<MTLTexture>> *passOutputs) {
@@ -1045,15 +1145,22 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
     fu.invResolution[0] = 1.0f / std::max(fu.resolution[0], 1.0f);
     fu.invResolution[1] = 1.0f / std::max(fu.resolution[1], 1.0f);
     fu.renderScale = frame.settings.renderScale;
-    fu.frameTimeCounter = static_cast<float>(CACurrentMediaTime());
+    fu.frameTimeCounter = frame.hasLiveFrameTime
+        ? frame.liveFrameTime
+        : static_cast<float>(CACurrentMediaTime());
     fu.frameIndex = frameCounter().fetch_add(1, std::memory_order_relaxed);
     fu.nearPlane = 0.05f;
     fu.farPlane = 200.0f;
     fu.isReversedZ = frame.isDepthReversed ? 1.0f : 0.0f;
     fu.skyColor[0] = 0.42f; fu.skyColor[1] = 0.66f; fu.skyColor[2] = 0.96f; fu.skyColor[3] = 1.0f;
     fu.fogColor[0] = 0.56f; fu.fogColor[1] = 0.72f; fu.fogColor[2] = 0.92f; fu.fogColor[3] = 1.0f;
-    setIdentity4x4(fu.viewProj);
-    setIdentity4x4(fu.invViewProj);
+    if (frame.hasLiveMatrices) {
+        std::memcpy(fu.viewProj, frame.liveViewProj, sizeof(fu.viewProj));
+        std::memcpy(fu.invViewProj, frame.liveInvViewProj, sizeof(fu.invViewProj));
+    } else {
+        setIdentity4x4(fu.viewProj);
+        setIdentity4x4(fu.invViewProj);
+    }
     fu.cameraPosition[0] = 0.0f; fu.cameraPosition[1] = 64.0f; fu.cameraPosition[2] = 0.0f; fu.cameraPosition[3] = 1.0f;
     fu.sunDirection[0] = 0.38f; fu.sunDirection[1] = 0.80f; fu.sunDirection[2] = 0.46f; fu.sunDirection[3] = 0.0f;
     [[MRTXPackManager shared] fillCustomUniformParams:fu.customParams];
@@ -1699,12 +1806,19 @@ void trackBufferSlot(id self, bool isVertex, id<MTLBuffer> buffer, NSUInteger of
 }
 
 void mrx_setVertexBuffer(id self, SEL _cmd, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger index) {
+    if (index == 0 && pendingPass3EncoderPtr().load(std::memory_order_acquire) == reinterpret_cast<uintptr_t>((__bridge void *)self)) {
+        tryCapturePass3LiveMatrices(self, index, buffer, offset);
+    }
     trackBufferSlot(self, true, buffer, offset, index, false, 0);
     IMP orig = getOrigImp(self, _cmd);
     if (orig) reinterpret_cast<void (*)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger)>(orig)(self, _cmd, buffer, offset, index);
 }
 
 void mrx_setVertexBuffersRange(id self, SEL _cmd, const id<MTLBuffer> __unsafe_unretained *buffers, const NSUInteger *offsets, NSRange range) {
+    if (buffers && offsets && range.location == 0 && range.length > 0 &&
+        pendingPass3EncoderPtr().load(std::memory_order_acquire) == reinterpret_cast<uintptr_t>((__bridge void *)self)) {
+        tryCapturePass3LiveMatrices(self, 0, buffers[0], offsets[0]);
+    }
     if (isCapturingFrame().load(std::memory_order_acquire) && buffers && offsets) {
         for (NSUInteger i = 0; i < range.length; ++i) trackBufferSlot(self, true, buffers[i], offsets[i], range.location + i, false, 0);
     }
@@ -1798,6 +1912,7 @@ void mrx_setFragmentTexturesRange(id self, SEL _cmd, const id<MTLTexture> __unsa
 }
 
 void mrx_drawPrimitives(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger vs, NSUInteger vc) {
+    clearPendingPass3IfMatch(self);
     if (isCapturingFrame().load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(captureMutex());
         recordDrawLocked(self, false, static_cast<NSUInteger>(t), vc, 0, 1, static_cast<int64_t>(vs), 0);
@@ -1807,6 +1922,7 @@ void mrx_drawPrimitives(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger vs, NS
 }
 
 void mrx_drawPrimitivesInst(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger vs, NSUInteger vc, NSUInteger ic) {
+    clearPendingPass3IfMatch(self);
     if (isCapturingFrame().load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(captureMutex());
         recordDrawLocked(self, false, static_cast<NSUInteger>(t), vc, 0, ic, static_cast<int64_t>(vs), 0);
@@ -1816,6 +1932,7 @@ void mrx_drawPrimitivesInst(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger vs
 }
 
 void mrx_drawPrimitivesInstBase(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger vs, NSUInteger vc, NSUInteger ic, NSUInteger bi) {
+    clearPendingPass3IfMatch(self);
     if (isCapturingFrame().load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(captureMutex());
         recordDrawLocked(self, false, static_cast<NSUInteger>(t), vc, 0, ic, static_cast<int64_t>(vs), bi);
@@ -1825,6 +1942,7 @@ void mrx_drawPrimitivesInstBase(id self, SEL _cmd, MTLPrimitiveType t, NSUIntege
 }
 
 void mrx_drawIndexed(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger count, MTLIndexType it, id<MTLBuffer> ib, NSUInteger off) {
+    clearPendingPass3IfMatch(self);
     if (isCapturingFrame().load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(captureMutex());
         recordDrawLocked(self, true, static_cast<NSUInteger>(t), count, static_cast<NSUInteger>(it), 1, 0, 0);
@@ -1834,6 +1952,7 @@ void mrx_drawIndexed(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger count, MT
 }
 
 void mrx_drawIndexedInst(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger count, MTLIndexType it, id<MTLBuffer> ib, NSUInteger off, NSUInteger ic) {
+    clearPendingPass3IfMatch(self);
     if (isCapturingFrame().load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(captureMutex());
         recordDrawLocked(self, true, static_cast<NSUInteger>(t), count, static_cast<NSUInteger>(it), ic, 0, 0);
@@ -1843,6 +1962,7 @@ void mrx_drawIndexedInst(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger count
 }
 
 void mrx_drawIndexedInstBase(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger count, MTLIndexType it, id<MTLBuffer> ib, NSUInteger off, NSUInteger ic, NSInteger bv, NSUInteger bi) {
+    clearPendingPass3IfMatch(self);
     if (isCapturingFrame().load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(captureMutex());
         recordDrawLocked(self, true, static_cast<NSUInteger>(t), count, static_cast<NSUInteger>(it), ic, static_cast<int64_t>(bv), bi);
@@ -1852,6 +1972,7 @@ void mrx_drawIndexedInstBase(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger c
 }
 
 void mrx_endEncoding(id self, SEL _cmd) {
+    clearPendingPass3IfMatch(self);
     if (hasScaledEncoders().load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(renderMutex());
         auto &map = redirectedEncoders();
@@ -1906,6 +2027,7 @@ void onFrameBoundaryPresent() {
     MetalRTXMenuNotifyFramePresented();
 
     // Reset stuck world state if Pass 11 did not fire this frame (e.g. menu/loading screens).
+    pendingPass3EncoderPtr().store(0, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(renderMutex());
         ActiveWorldFrame &wf = worldFrame();
@@ -1943,6 +2065,7 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
     RedirectedEncoderInfo scaleInfo{};
     BOOL hasPostProcessToRun = NO;
     BOOL capturePreWaterDepthNow = NO;
+    BOOL markPass3EncoderPending = NO;
     ActiveWorldFrame finishedFrame{};
     id<MTLTexture> realDrawableColorForPost = nil;
 
@@ -1970,6 +2093,7 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
 
             if (isWorldEnd) {
                 // Exact Pass 11 boundary: stop redirecting, run custom shaders + MetalFX before Pass 11!
+                pendingPass3EncoderPtr().store(0, std::memory_order_release);
                 finishedFrame = wf;
                 realDrawableColorForPost = colorTex;
                 hasPostProcessToRun = YES;
@@ -1980,6 +2104,7 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
             } else if (isWorldStart) {
                 // Pass 1 boundary: snapshot settings for this entire frame.
                 MetalRTXSettingsSnapshot settings = MetalRTXMenuGetSettings();
+                pendingPass3EncoderPtr().store(0, std::memory_order_release);
                 wf.inWorld = false;
                 wf.isScaledDown = false;
                 wf.origColorPtr = nullptr;
@@ -2007,6 +2132,9 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
                         wf.isScaledDown = wantScale;
                         wf.isDepthReversed = (da.clearDepth < 0.5);
                         wf.opaqueDepthCaptured = false;
+                        wf.pass3MatrixDone = false;
+                        wf.hasLiveMatrices = false;
+                        wf.hasLiveFrameTime = false;
                         wf.worldPassIndex = 0; // Pass 1 (Clear+Clear)
                         wf.origColorPtr = colorPtr;
                         wf.origDepthPtr = (__bridge const void *)depthTex;
@@ -2026,6 +2154,11 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
                 }
             } else if (wf.inWorld && colorPtr == wf.origColorPtr) {
                 wf.worldPassIndex++;
+                // Pass 3 (Opaque Terrain / RenderChunk) has worldPassIndex == 2 (Pass 1=0, Pass 2=1, Pass 3=2).
+                if (wf.worldPassIndex == 2 && !wf.pass3MatrixDone) {
+                    wf.pass3MatrixDone = true;
+                    markPass3EncoderPending = YES;
+                }
                 // Verified 14-pass A16 frame graph: worldPassIndex == 9 is Pass 10 (Water/Transparent).
                 // Snapshot opaque pre-water depth (depthtex1) right before Pass 10 opens when a .mclpack is active.
                 if (wf.worldPassIndex == 9 && !wf.opaqueDepthCaptured &&
@@ -2070,6 +2203,10 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
     if (!encoder) return nil;
 
     registerRenderEncoderClass(encoder);
+
+    if (markPass3EncoderPending) {
+        pendingPass3EncoderPtr().store(reinterpret_cast<uintptr_t>((__bridge void *)encoder), std::memory_order_release);
+    }
 
     if (redirectThisPass && scaleInfo.scaleX < 0.999) {
         std::lock_guard<std::mutex> lock(renderMutex());
@@ -2337,7 +2474,7 @@ static void MetalRTXInit(void) {
                 }
             };
             int rc = rebind_symbols(rebs, 1);
-            NSLog(@"[MetalRTX] v0.4 initialized (fishhook rc=%d)", rc);
+            NSLog(@"[MetalRTX] v0.4.1 initialized (fishhook rc=%d)", rc);
 
             MetalRTXMenuInstallWithRetry(15, MetalRTXRequestFrameDump, getActiveMetalDevice);
         }

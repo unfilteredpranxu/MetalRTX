@@ -1,4 +1,4 @@
-// MetalRTXMenu.mm — Merged "MRTX · FPS" pill below the hunger bar + v0.4
+// MetalRTXMenu.mm — Merged "MRTX · FPS" pill below the hunger bar + v0.4.1
 // floating Shader Pack selector (Built-in + .mclpack), dynamic Profile &
 // Options UI, global scale/MetalFX controls, and Dump Frame button.
 // Zero non-trivial C++ global constructors; zero ARC-banned property names.
@@ -263,6 +263,29 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     return attr;
 }
 
+- (void)updatePickerButtonTitle:(NSString *)title {
+    UIButton *picker = self.packPickerButton;
+    if (!picker) return;
+    NSString *display = [NSString stringWithFormat:@"%@ ▾", title ?: @"Built-in"];
+    if (@available(iOS 15.0, *)) {
+        UIButtonConfiguration *cfg = picker.configuration
+            ? [picker.configuration copy]
+            : [UIButtonConfiguration plainButtonConfiguration];
+        cfg.contentInsets = NSDirectionalEdgeInsetsMake(4.0, 10.0, 4.0, 10.0);
+        cfg.baseForegroundColor = [UIColor whiteColor];
+        NSMutableAttributedString *attr = [[NSMutableAttributedString alloc]
+            initWithString:display
+                attributes:@{
+                    NSFontAttributeName: [UIFont boldSystemFontOfSize:11.0],
+                    NSForegroundColorAttributeName: [UIColor whiteColor]
+                }];
+        cfg.attributedTitle = attr;
+        picker.configuration = cfg;
+    } else {
+        [picker setTitle:display forState:UIControlStateNormal];
+    }
+}
+
 - (void)rebuildPackPickerMenu {
     UIButton *picker = self.packPickerButton;
     if (!picker) return;
@@ -277,7 +300,7 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
             break;
         }
     }
-    [picker setTitle:[NSString stringWithFormat:@"%@ ▾", activeTitle] forState:UIControlStateNormal];
+    [self updatePickerButtonTitle:activeTitle];
 
     __weak __typeof__(self) weakSelf = self;
     NSMutableArray<UIAction *> *actions = [NSMutableArray array];
@@ -308,8 +331,70 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
         [actions addObject:act];
     }
 
+    picker.userInteractionEnabled = YES;
     picker.menu = [UIMenu menuWithTitle:@"Shader Pack" children:actions];
     picker.showsMenuAsPrimaryAction = YES;
+}
+
+- (UIViewController *)topPresentingViewController {
+    UIWindow *win = self.panelView.window;
+    UIViewController *vc = win ? win.rootViewController : nil;
+    if (!vc) {
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                if (w.rootViewController && !w.hidden) { vc = w.rootViewController; break; }
+            }
+            if (vc) break;
+        }
+    }
+    while (vc.presentedViewController) {
+        vc = vc.presentedViewController;
+    }
+    return vc;
+}
+
+- (void)onPackPickerFallbackTapped:(UIButton *)sender {
+    UIViewController *vc = [self topPresentingViewController];
+    if (!vc) return;
+
+    MRTXPackManager *pm = [MRTXPackManager shared];
+    NSString *activeId = [pm activePackId];
+    NSArray<MRTXPackInfo *> *packs = [pm availablePacks];
+    __weak __typeof__(self) weakSelf = self;
+
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Shader Pack"
+                                                                   message:nil
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    NSString *builtinTitle = (activeId.length == 0) ? @"✓ Built-in" : @"Built-in";
+    [sheet addAction:[UIAlertAction actionWithTitle:builtinTitle
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        [[MRTXPackManager shared] selectPackWithId:@"" device:[weakSelf currentDevice]];
+        [weakSelf rebuildPackPickerMenu];
+        [weakSelf rebuildDynamicOptionsUI];
+    }]];
+
+    for (MRTXPackInfo *p in packs) {
+        NSString *pid = p.packId;
+        NSString *prefix = [activeId isEqualToString:pid] ? @"✓ " : @"";
+        NSString *title = [NSString stringWithFormat:@"%@%@ (v%@)", prefix, p.name, p.version];
+        [sheet addAction:[UIAlertAction actionWithTitle:title
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            [[MRTXPackManager shared] selectPackWithId:pid device:[weakSelf currentDevice]];
+            [weakSelf rebuildPackPickerMenu];
+            [weakSelf rebuildDynamicOptionsUI];
+        }]];
+    }
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    UIPopoverPresentationController *pop = sheet.popoverPresentationController;
+    if (pop) {
+        pop.sourceView = sender;
+        pop.sourceRect = sender.bounds;
+    }
+    [vc presentViewController:sheet animated:YES completion:nil];
 }
 
 - (void)applyStatusText:(NSString *)status compiling:(BOOL)compiling hasError:(BOOL)hasErr {
@@ -433,7 +518,7 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     }
 
     if (self.scrollHeightConstraint) {
-        self.scrollHeightConstraint.constant = pack ? 225.0 : 210.0;
+        self.scrollHeightConstraint.constant = pack ? 235.0 : 222.0;
     }
 }
 
@@ -461,6 +546,7 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     UIView *panel = [[UIView alloc] init];
     panel.translatesAutoresizingMaskIntoConstraints = NO;
     panel.hidden = YES;
+    panel.userInteractionEnabled = YES;
     panel.backgroundColor = [UIColor colorWithRed:0.06 green:0.07 blue:0.11 alpha:0.90];
     panel.layer.cornerRadius = 14.0;
     panel.layer.borderWidth = 1.0;
@@ -475,14 +561,15 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
 
     UIStackView *rootStack = [[UIStackView alloc] init];
     rootStack.translatesAutoresizingMaskIntoConstraints = NO;
+    rootStack.userInteractionEnabled = YES;
     rootStack.axis = UILayoutConstraintAxisVertical;
-    rootStack.spacing = 6.0;
+    rootStack.spacing = 8.0;
     [panel addSubview:rootStack];
 
     // Header row.
     UIView *header = [[UIView alloc] init];
     header.translatesAutoresizingMaskIntoConstraints = NO;
-    UILabel *title = [self makeLabel:@"MetalRTX v0.4" fontSize:13.0 bold:YES color:[UIColor whiteColor]];
+    UILabel *title = [self makeLabel:@"MetalRTX v0.4.1" fontSize:13.0 bold:YES color:[UIColor whiteColor]];
     UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     closeBtn.translatesAutoresizingMaskIntoConstraints = NO;
     [closeBtn setTitle:@"✕" forState:UIControlStateNormal];
@@ -512,16 +599,24 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     // Shader Pack picker row + Reload button.
     UIView *packRow = [[UIView alloc] init];
     packRow.translatesAutoresizingMaskIntoConstraints = NO;
+    packRow.userInteractionEnabled = YES;
+
     UIButton *picker = [UIButton buttonWithType:UIButtonTypeSystem];
     picker.translatesAutoresizingMaskIntoConstraints = NO;
-    [picker setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    picker.titleLabel.font = [UIFont boldSystemFontOfSize:11.0];
+    picker.userInteractionEnabled = YES;
+    if (@available(iOS 15.0, *)) {
+        UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
+        cfg.contentInsets = NSDirectionalEdgeInsetsMake(4.0, 10.0, 4.0, 10.0);
+        cfg.baseForegroundColor = [UIColor whiteColor];
+        picker.configuration = cfg;
+    }
     picker.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
-    picker.contentEdgeInsets = UIEdgeInsetsMake(0, 10, 0, 10);
     picker.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.12];
     picker.layer.cornerRadius = 7.0;
     picker.layer.borderWidth = 0.75;
     picker.layer.borderColor = [UIColor colorWithRed:0.35 green:0.78 blue:1.0 alpha:0.35].CGColor;
+    picker.showsMenuAsPrimaryAction = YES;
+    [picker addTarget:self action:@selector(onPackPickerFallbackTapped:) forControlEvents:UIControlEventTouchUpInside];
     self.packPickerButton = picker;
 
     UIButton *reloadBtn = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -544,7 +639,7 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
         [reloadBtn.bottomAnchor constraintEqualToAnchor:packRow.bottomAnchor],
         [reloadBtn.trailingAnchor constraintEqualToAnchor:packRow.trailingAnchor],
         [reloadBtn.widthAnchor constraintEqualToConstant:30.0],
-        [packRow.heightAnchor constraintEqualToConstant:28.0]
+        [packRow.heightAnchor constraintEqualToConstant:30.0]
     ]];
     [rootStack addArrangedSubview:packRow];
 
@@ -559,22 +654,26 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     // Scrollable dynamic section (Built-in controls OR active .mclpack profile & options).
     UIScrollView *scroll = [[UIScrollView alloc] init];
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    scroll.userInteractionEnabled = YES;
+    scroll.clipsToBounds = YES;
+    scroll.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
     scroll.showsVerticalScrollIndicator = YES;
     scroll.alwaysBounceVertical = NO;
     UIStackView *dynStack = [[UIStackView alloc] init];
     dynStack.translatesAutoresizingMaskIntoConstraints = NO;
+    dynStack.userInteractionEnabled = YES;
     dynStack.axis = UILayoutConstraintAxisVertical;
-    dynStack.spacing = 6.0;
+    dynStack.spacing = 7.0;
     [scroll addSubview:dynStack];
     self.dynamicStack = dynStack;
 
-    NSLayoutConstraint *scrollH = [scroll.heightAnchor constraintEqualToConstant:210.0];
+    NSLayoutConstraint *scrollH = [scroll.heightAnchor constraintEqualToConstant:216.0];
     scrollH.active = YES;
     self.scrollHeightConstraint = scrollH;
 
     [NSLayoutConstraint activateConstraints:@[
-        [dynStack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],
-        [dynStack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor],
+        [dynStack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:6.0],
+        [dynStack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-6.0],
         [dynStack.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor],
         [dynStack.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor],
         [dynStack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor]
@@ -652,7 +751,7 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     MRTXPackManager *pm = [MRTXPackManager shared];
     [self applyStatusText:[pm statusText] compiling:[pm isCompiling] hasError:[pm hasError]];
 
-    NSLog(@"[MetalRTX] v0.4 installed MRTX · FPS pill & universal .mclpack UI");
+    NSLog(@"[MetalRTX] v0.4.1 installed MRTX · FPS pill & universal .mclpack UI");
 }
 
 - (void)onTogglePanel:(UIButton *)sender {

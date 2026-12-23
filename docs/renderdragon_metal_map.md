@@ -126,7 +126,12 @@ Key hardware constraints discovered in the live dump:
 
 ### 3.1 Engine/global Metal buffer layout
 
-- TODO: map `_Global` struct fields (from restored `.metal` shaders) to a single `MTLBuffer` + `setVertexBuffer`/`setFragmentBuffer` binding plan.
+- Verified live on A16 (`842c5fc6.json`, Pass 3 `RenderChunk`, `stage: "vertex"`, `index: 0`, `storageMode: Shared`):
+  - `[0..15]` (`float4x4`): projection / view-proj matrix block
+  - `[20..31]` (`3×float4`): orthonormal camera rotation matrix rows (`vec4` aligned)
+  - `[36..39]` (`float4`): `(invWidth, invHeight, width, height)` (e.g. `0.0004237, 0.0006098, 2360, 1640`)
+  - `[43]` (`float`): `frameTimeCounter` (e.g. `301.60`)
+  - `[52..63]` (`3×float4`): transpose / inverse camera rotation rows
 - Observed global field names in `RenderChunk` shaders include: `u_view`, `u_viewProj`, `u_prevViewProj`, `u_invProj`, `u_proj`, `u_invViewProj`, `u_invView`, `u_viewTexel`, `u_modelViewProj`, `u_modelView`, `u_model[4]`, `u_viewRect`, `u_alphaRef4`, `u_prevWorldPosOffset`, plus material globals such as `FogColor`, `FogAndDistanceControl`, `LightWorldSpaceDirection`, `LightDiffuseColorAndIlluminance`, `GlobalRoughness`, `SubPixelOffset`, `ViewPositionAndTime`.
 
 ### 3.2 Per-material uniform lists

@@ -494,6 +494,20 @@ static NSString *errorLogPath(void) {
     return [docs.firstObject stringByAppendingPathComponent:@"metalrtx_error.txt"];
 }
 
+static NSString *debugLogPath(void) {
+    NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    if (!docs.firstObject) return nil;
+    return [docs.firstObject stringByAppendingPathComponent:@"metalrtx_debug.txt"];
+}
+
+static void appendDebugLogLine(NSString *line) {
+    NSString *path = debugLogPath();
+    if (!path || !line.length) return;
+    NSString *existing = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] ?: @"";
+    NSString *entry = [NSString stringWithFormat:@"[%@] %@\n", [NSDate date], line];
+    [[existing stringByAppendingString:entry] writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
 static NSURL *packArchiveURL(uint64_t hashKey) {
     NSArray<NSString *> *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
     if (!caches.firstObject) return nil;
@@ -738,7 +752,14 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
     self.packList = found;
     os_unfair_lock_unlock(&_lock);
 
-    NSLog(@"[MetalRTXPack] Discovered %lu .mclpack pack(s)", (unsigned long)found.count);
+    NSMutableArray<NSString *> *ids = [NSMutableArray arrayWithCapacity:found.count];
+    for (MRTXPackInfo *p in found) {
+        if (p.packId.length) [ids addObject:p.packId];
+    }
+    NSString *idSummary = ids.count ? [ids componentsJoinedByString:@", "] : @"(none)";
+    NSLog(@"[MetalRTXPack] Discovered %lu .mclpack pack(s): %@", (unsigned long)found.count, idSummary);
+    appendDebugLogLine([NSString stringWithFormat:@"pack_scan count=%lu packs=[%@]",
+                        (unsigned long)found.count, idSummary]);
 }
 
 - (MRTXPackInfo *)findPackInfoLocked:(NSString *)packId {
