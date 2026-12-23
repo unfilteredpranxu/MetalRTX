@@ -1,0 +1,56 @@
+# Local environment
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Game assets / RE dumps (never commit)
+*.ipa
+*.ipsw
+unpacked_materials/
+unpacked/
+mc_re/
+mcpe/
+*.material.bin
+*.material.zip
+*.dylib
+*.so
+*.a
+*.o
+*.metallib
+*.bin.tmp
+
+# Build outputs
+build/
+.build/
+DerivedData/
+.swiftpm/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+*.ipa.tmp
+dist/
+*.app/
+*.tipa
+
+# Temporary dumps / logs
+tmp/
+temp/
+*.tmp
+*.temp
+*.log
+*.trace
+*.dump
+*.profraw
+*.gcda
+*.gcno
+core
+
+# Editor / OS noise
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.idea/
+.vscode/
