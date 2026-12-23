@@ -1,4 +1,4 @@
-// MetalRTX.mm — Phase 1+2 Custom Metal Runtime (v0.3)
+// MetalRTX.mm — Phase 1+2 Custom Metal Runtime (v0.3.1)
 //
 // Features:
 //   - Zero Vibrant Visuals dependency.
@@ -63,6 +63,7 @@
 @property (nonatomic, strong) id<MTLRenderPipelineState> kawaseDownPSO;
 @property (nonatomic, strong) id<MTLRenderPipelineState> kawaseUpPSO;
 @property (nonatomic, strong) id<MTLRenderPipelineState> compositePSO;
+@property (nonatomic, strong) id<MTLRenderPipelineState> copyPSO;
 @property (nonatomic, assign) MTLPixelFormat psoColorFormat;
 @property (nonatomic, assign) BOOL pipelinesReady;
 @property (nonatomic, assign) BOOL compileFailed;
@@ -226,7 +227,7 @@ struct ActiveWorldFrame {
     double startTime = 0.0;
     MTLPixelFormat colorFormat = MTLPixelFormatBGRA8Unorm;
     MTLPixelFormat depthFormat = MTLPixelFormatDepth32Float_Stencil8;
-    MetalRTXSettingsSnapshot settings = {YES, 0.55f, 0.50f, 1.05f, 0.35f, 1.0f, YES};
+    MetalRTXSettingsSnapshot settings = {YES, 0.35f, 0.35f, 1.05f, 0.20f, 1.0f, YES, NO};
 };
 
 struct RedirectedEncoderInfo {
@@ -463,6 +464,52 @@ void writeErrorLogAsync(NSString *message) {
             NSString *path = [docs.firstObject stringByAppendingPathComponent:@"metalrtx_error.txt"];
             NSString *payload = [NSString stringWithFormat:@"[%@] %@\n", [NSDate date], copy];
             [payload writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        }
+    });
+}
+
+// One-time diagnostic logger for non-100% scale configurations (writes Documents/metalrtx_debug.txt).
+std::unordered_set<uint64_t> &loggedScaleConfigs() {
+    static auto *v = new std::unordered_set<uint64_t>();
+    return *v;
+}
+
+void logScaleConfigOnce(NSUInteger drawableW,
+                        NSUInteger drawableH,
+                        NSUInteger scaledW,
+                        NSUInteger scaledH,
+                        MTLPixelFormat pixelFormat,
+                        BOOL metalFXRequested,
+                        BOOL metalFXActive) {
+    uint64_t key = (static_cast<uint64_t>(drawableW) << 40) ^
+                   (static_cast<uint64_t>(drawableH) << 24) ^
+                   (static_cast<uint64_t>(scaledW) << 12) ^
+                   static_cast<uint64_t>(scaledH) ^
+                   (static_cast<uint64_t>(pixelFormat) << 2) ^
+                   (metalFXRequested ? 2ULL : 0ULL) ^
+                   (metalFXActive ? 1ULL : 0ULL);
+    {
+        std::lock_guard<std::mutex> lock(renderMutex());
+        if (!loggedScaleConfigs().insert(key).second) return;
+    }
+    NSString *line = [NSString stringWithFormat:
+        @"[%@] drawable=%lux%lu scaled=%lux%lu pixelFormat=%@ metalFXRequested=%d metalFXActive=%d\n",
+        [NSDate date],
+        (unsigned long)drawableW, (unsigned long)drawableH,
+        (unsigned long)scaledW, (unsigned long)scaledH,
+        pixelFormatName(pixelFormat),
+        metalFXRequested ? 1 : 0,
+        metalFXActive ? 1 : 0];
+    NSLog(@"[MetalRTX] DEBUG: %@", line);
+    if (!g_ioQueue) return;
+    dispatch_async(g_ioQueue, ^{
+        @autoreleasepool {
+            NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+            if (!docs.firstObject) return;
+            NSString *path = [docs.firstObject stringByAppendingPathComponent:@"metalrtx_debug.txt"];
+            NSString *existing = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] ?: @"";
+            NSString *combined = [existing stringByAppendingString:line];
+            [combined writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
         }
     });
 }
@@ -722,12 +769,13 @@ BOOL ensurePostProcessPipelines(id<MTLDevice> device, MTLPixelFormat outputColor
         if (res.kawaseDownPSO && !res.kawaseUpPSO) {
             res.kawaseUpPSO = buildFullscreenPSO(res, vs, @"mrtx_kawase_up_fs", MTLPixelFormatRGBA16Float, @"MRTX_KawaseUp", &addedToArchive, &psoErr);
         }
-        if (res.kawaseUpPSO && (!res.compositePSO || res.psoColorFormat != outputColorFormat)) {
+        if (res.kawaseUpPSO && (!res.compositePSO || !res.copyPSO || res.psoColorFormat != outputColorFormat)) {
             res.compositePSO = buildFullscreenPSO(res, vs, @"mrtx_composite_fs", outputColorFormat, @"MRTX_Composite", &addedToArchive, &psoErr);
+            res.copyPSO = buildFullscreenPSO(res, vs, @"mrtx_copy_fs", outputColorFormat, @"MRTX_Copy", &addedToArchive, &psoErr);
             res.psoColorFormat = outputColorFormat;
         }
 
-        if (!res.bloomExtractPSO || !res.kawaseDownPSO || !res.kawaseUpPSO || !res.compositePSO) {
+        if (!res.bloomExtractPSO || !res.kawaseDownPSO || !res.kawaseUpPSO || !res.compositePSO || !res.copyPSO) {
             res.compileFailed = YES;
             writeErrorLogAsync([NSString stringWithFormat:@"Pipeline creation failed: %@", psoErr.localizedDescription ?: @"unknown"]);
             return NO;
@@ -913,8 +961,17 @@ void executePostProcessOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
     if (!cmdBuf || !realDrawableColor || !res || !res.pipelinesReady || res.compileFailed) return;
 
     const MetalRTXSettingsSnapshot &s = frame.settings;
-    const BOOL useMetalFX = (frame.isScaledDown && res.spatialScaler != nil && res.postOut != nil);
+    const BOOL useMetalFX = (frame.isScaledDown && s.useMetalFXSpatial && res.spatialScaler != nil && res.postOut != nil);
+    // Default upscaler (when MetalFX Spatial toggle is OFF): composite directly to
+    // realDrawableColor via fullscreen triangle bilinear + CAS (never raw blit!).
     id<MTLTexture> compositeTarget = useMetalFX ? res.postOut : realDrawableColor;
+
+    if (frame.isScaledDown) {
+        logScaleConfigOnce(realDrawableColor.width, realDrawableColor.height,
+                           res.worldColor.width, res.worldColor.height,
+                           realDrawableColor.pixelFormat,
+                           s.useMetalFXSpatial, useMetalFX);
+    }
 
     metalrtx::PostProcessUniforms u{};
     u.bloomIntensity = s.bloomIntensity;
@@ -963,48 +1020,40 @@ void executePostProcessOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                          res.worldColor, res.worldDepth, res.bloomA, res.linearSampler, res.nearestSampler, u, @"MRTX_Composite");
 
     // Optional MetalFX Spatial Upscaling to native full drawable resolution.
+    // ALWAYS copies upscaleOut -> realDrawableColor via a fullscreen render pass
+    // (NEVER raw MTLBlitCommandEncoder copyFromTexture, which rotated/corrupted
+    // CAMetalDrawable on iPadOS 27.4 Beta).
 #if MRTX_HAS_METALFX_HEADERS
     if (useMetalFX) {
         if (@available(iOS 16.0, *)) {
             id<MTLFXSpatialScaler> scaler = res.spatialScaler;
-            if (scaler) {
-                BOOL drawableSupportsOutput = ((realDrawableColor.usage & scaler.outputTextureUsage) == scaler.outputTextureUsage);
-                id<MTLTexture> upscaleDest = realDrawableColor;
-                if (!drawableSupportsOutput) {
-                    if (!res.upscaleOut || res.upscaleOut.width != realDrawableColor.width ||
-                        res.upscaleOut.height != realDrawableColor.height ||
-                        res.upscaleOut.pixelFormat != realDrawableColor.pixelFormat) {
-                        MTLTextureUsage upUsage = scaler.outputTextureUsage | MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-                        res.upscaleOut = makePrivateTexture(res.device, realDrawableColor.width,
-                                                            realDrawableColor.height,
-                                                            realDrawableColor.pixelFormat,
-                                                            upUsage, @"MRTX_UpscaleOut");
-                    }
-                    upscaleDest = res.upscaleOut;
+            if (scaler && res.copyPSO) {
+                if (!res.upscaleOut || res.upscaleOut.width != realDrawableColor.width ||
+                    res.upscaleOut.height != realDrawableColor.height ||
+                    res.upscaleOut.pixelFormat != realDrawableColor.pixelFormat) {
+                    MTLTextureUsage upUsage = scaler.outputTextureUsage |
+                                              MTLTextureUsageShaderWrite |
+                                              MTLTextureUsageShaderRead |
+                                              MTLTextureUsageRenderTarget;
+                    res.upscaleOut = makePrivateTexture(res.device,
+                                                        realDrawableColor.width,
+                                                        realDrawableColor.height,
+                                                        realDrawableColor.pixelFormat,
+                                                        upUsage,
+                                                        @"MRTX_UpscaleOut");
                 }
-                if (upscaleDest) {
+                if (res.upscaleOut) {
                     scaler.colorTexture = res.postOut;
-                    scaler.outputTexture = upscaleDest;
+                    scaler.outputTexture = res.upscaleOut;
                     scaler.inputContentWidth = res.renderW;
                     scaler.inputContentHeight = res.renderH;
                     [scaler encodeToCommandBuffer:cmdBuf];
 
-                    if (upscaleDest != realDrawableColor) {
-                        id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
-                        if (blit) {
-                            blit.label = @"MRTX_UpscaleBlit";
-                            [blit copyFromTexture:upscaleDest
-                                      sourceSlice:0
-                                      sourceLevel:0
-                                     sourceOrigin:MTLOriginMake(0, 0, 0)
-                                       sourceSize:MTLSizeMake(realDrawableColor.width, realDrawableColor.height, 1)
-                                        toTexture:realDrawableColor
-                                 destinationSlice:0
-                                 destinationLevel:0
-                                destinationOrigin:MTLOriginMake(0, 0, 0)];
-                            [blit endEncoding];
-                        }
-                    }
+                    // Upright fullscreen triangle copy pass -> realDrawableColor.
+                    metalrtx::PostProcessUniforms copyU{};
+                    encodeFullscreenPass(cmdBuf, realDrawableColor, res.copyPSO,
+                                         res.upscaleOut, nil, nil,
+                                         res.linearSampler, nil, copyU, @"MRTX_UpscaleCopy");
                 }
             }
         }
@@ -1657,11 +1706,12 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
                     NSUInteger rh = std::max<NSUInteger>(64, (static_cast<NSUInteger>(std::llround(fh * scale)) & ~static_cast<NSUInteger>(1)));
                     if (scale >= 0.99f) { rw = fw; rh = fh; }
 
-                    BOOL wantFX = (rw < fw || rh < fh);
+                    BOOL wantScale = (rw < fw || rh < fh);
+                    BOOL wantFX = (wantScale && settings.useMetalFXSpatial);
                     if (ensureOffscreenTextures(cmdBuf.device, rw, rh, fw, fh,
                                                 colorTex.pixelFormat, depthTex.pixelFormat, wantFX)) {
                         wf.inWorld = true;
-                        wf.isScaledDown = wantFX;
+                        wf.isScaledDown = wantScale;
                         wf.isDepthReversed = (da.clearDepth < 0.5);
                         wf.origColorPtr = colorPtr;
                         wf.origDepthPtr = (__bridge const void *)depthTex;
@@ -1702,6 +1752,8 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
             if (descriptor.stencilAttachment && descriptor.stencilAttachment.texture) {
                 copy.stencilAttachment.texture = g_res.worldDepth;
             }
+            if (copy.renderTargetWidth > 0) copy.renderTargetWidth = g_res.renderW;
+            if (copy.renderTargetHeight > 0) copy.renderTargetHeight = g_res.renderH;
             useDescriptor = copy;
         }
     }
@@ -1964,7 +2016,7 @@ static void MetalRTXInit(void) {
                 }
             };
             int rc = rebind_symbols(rebs, 1);
-            NSLog(@"[MetalRTX] v0.3 initialized (fishhook rc=%d)", rc);
+            NSLog(@"[MetalRTX] v0.3.1 initialized (fishhook rc=%d)", rc);
 
             MetalRTXMenuInstallWithRetry(15, MetalRTXRequestFrameDump);
         }

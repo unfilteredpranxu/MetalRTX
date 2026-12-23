@@ -11,10 +11,11 @@ typedef struct MetalRTXSettingsSnapshot {
     BOOL shadersEnabled;
     float bloomIntensity;     // 0.0 - 1.5
     float fogIntensity;       // 0.0 - 1.5
-    float exposure;           // 0.6 - 1.8
+    float exposure;           // 0.5 - 1.8
     float vibrance;           // 0.0 - 1.0
     float renderScale;        // 1.0, 0.75, 0.65
     BOOL vignetteSharpen;
+    BOOL useMetalFXSpatial;   // Optional beta toggle (default OFF)
 } MetalRTXSettingsSnapshot;
 
 typedef void (*MetalRTXDumpCallback)(void);
@@ -25,10 +26,10 @@ void MetalRTXMenuLoadSettings(void);
 /// Snapshot current settings (lock-protected, safe from render thread).
 MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void);
 
-/// Install the top-right MRTX button, live FPS pill, and floating settings panel.
+/// Install the merged top-right "MRTX · FPS" pill and floating settings panel.
 void MetalRTXMenuInstallWithRetry(int remainingAttempts, MetalRTXDumpCallback dumpCallback);
 
-/// Update the live FPS pill (safe to call from any thread; throttled internally to ~2 Hz).
+/// Update the live FPS readout inside the pill (safe from any thread; throttled to ~2 Hz).
 void MetalRTXMenuNotifyFramePresented(void);
 
 /// Update the Dump Frame button status text inside the panel.

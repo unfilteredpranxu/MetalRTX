@@ -1,10 +1,10 @@
 #ifndef METALRTX_SHADERS_H
 #define METALRTX_SHADERS_H
 
-// Embedded Metal Shading Language (MSL) post-processing pipeline for MetalRTX v0.3.
+// Embedded Metal Shading Language (MSL) post-processing pipeline for MetalRTX v0.3.1.
 // Compiled once on-device via newLibraryWithSource: and cached in MTLBinaryArchive.
 // Strictly TBDR-friendly: full-screen triangle, zero ShaderWrite compute barriers,
-// all working textures are Private (RenderTarget | ShaderRead only).
+// zero raw blit-to-drawable, all working textures are Private (RenderTarget | ShaderRead).
 
 namespace metalrtx {
 
@@ -61,6 +61,7 @@ vertex FullscreenOut mrtx_fullscreen_vs(uint vid [[vertex_id]]) {
     return out;
 }
 
+// Accurate piecewise sRGB <-> Linear conversions (applied ONCE at input and ONCE at output).
 static inline float3 srgbToLinear(float3 c) {
     c = max(c, 0.0);
     float3 lo = c / 12.92;
@@ -88,21 +89,34 @@ static inline float linearizeDepth(float normDepth, float nearP, float farP) {
     return (nearP * farP) / denom;
 }
 
-static inline float3 acesFilmic(float3 x) {
-    const float a = 2.51;
-    const float b = 0.03;
-    const float c = 2.43;
-    const float d = 0.59;
-    const float e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+// Soft shadow-preserving filmic tonemapper (AgX-like highlight roll-off, neutral toe).
+// Preserves shadow detail in dark dirt/tree foliage without crushing blacks or clipping reds.
+static inline float3 softFilmicTonemap(float3 x) {
+    x = max(x, 0.0);
+    const float knee = 0.72;
+    const float headroom = 1.0 - knee;
+    float3 excess = max(x - knee, 0.0);
+    // Exact C1 identity for [0..knee], smooth asymptotic highlight roll-off above knee.
+    float3 rolled = knee + headroom * (excess / (excess + headroom));
+    float3 mapped = select(rolled, x, x <= knee);
+
+    // Subtle AgX-inspired highlight desaturation prevents neon grass and red clipping.
+    float peak = max(mapped.r, max(mapped.g, mapped.b));
+    float desat = smoothstep(0.68, 1.02, peak) * 0.16;
+    float luma = luminance(mapped);
+    mapped = mix(mapped, float3(luma), desat);
+    return clamp(mapped, 0.0, 1.0);
 }
 
-static inline float3 applyVibrance(float3 color, float amount) {
-    float luma = luminance(color);
+// Gentle luma-preserving vibrance in linear space (protects already-saturated browns/reds/greens).
+static inline float3 applyVibranceLinear(float3 color, float amount) {
+    float luma = max(luminance(color), 1e-5);
     float maxC = max(color.r, max(color.g, color.b));
     float minC = min(color.r, min(color.g, color.b));
-    float sat = maxC - minC;
-    float boost = amount * (1.0 - sat);
+    float sat = clamp((maxC - minC) / max(maxC, 1e-4), 0.0, 1.0);
+    // Attenuate boost in very dark shadows so dirt/bark never shifts toward blood-red.
+    float shadowGuard = smoothstep(0.02, 0.18, luma);
+    float boost = amount * (1.0 - sat * sat) * shadowGuard;
     return max(mix(float3(luma), color, 1.0 + boost), 0.0);
 }
 
@@ -112,6 +126,43 @@ static inline float3 softThreshold(float3 c, float threshold, float knee) {
     soft = (soft * soft) / max(4.0 * knee, 1e-5);
     float contrib = max(soft, br - threshold) / max(br, 1e-5);
     return c * contrib;
+}
+
+// Lightweight AMD-CAS-style 5-tap adaptive sharpening & upscale reconstruction in linear space.
+static inline float3 sampleColorCAS(
+    texture2d<float> colorTex,
+    sampler samp,
+    float2 uv,
+    float2 texelSize,
+    float strength
+) {
+    float3 c = srgbToLinear(colorTex.sample(samp, uv).rgb);
+    if (strength <= 0.001) {
+        return c;
+    }
+    float3 n = srgbToLinear(colorTex.sample(samp, uv + float2( 0.0, -texelSize.y)).rgb);
+    float3 s = srgbToLinear(colorTex.sample(samp, uv + float2( 0.0,  texelSize.y)).rgb);
+    float3 e = srgbToLinear(colorTex.sample(samp, uv + float2( texelSize.x,  0.0)).rgb);
+    float3 w = srgbToLinear(colorTex.sample(samp, uv + float2(-texelSize.x,  0.0)).rgb);
+
+    float3 minRGB = min(c, min(min(n, s), min(e, w)));
+    float3 maxRGB = max(c, max(max(n, s), max(e, w)));
+    float3 amp = clamp(min(minRGB, 1.0 - maxRGB) / max(maxRGB, 1e-4), 0.0, 1.0);
+    amp = sqrt(amp);
+    float3 wRGB = amp * (-0.125 * strength);
+    float3 out = (c + (n + s + e + w) * wRGB) / max(1.0 + 4.0 * wRGB, float3(1e-4));
+    return clamp(out, minRGB, maxRGB);
+}
+
+// Simple upright fullscreen copy pass (used after optional MTLFXSpatialScaler -> drawable).
+// Replaces raw MTLBlitCommandEncoder copyFromTexture which triggered 90-degree rotation
+// and tile corruption on iPadOS 27.4 Beta CAMetalDrawable.
+fragment float4 mrtx_copy_fs(
+    FullscreenOut in [[stage_in]],
+    texture2d<float> srcTex [[texture(0)]],
+    sampler samp [[sampler(0)]]
+) {
+    return float4(srcTex.sample(samp, in.uv).rgb, 1.0);
 }
 
 // Pass 1: Extract bright HDR highlights (emissives, lava, torches, sun, clouds)
@@ -134,16 +185,14 @@ fragment float4 mrtx_bloom_extract_fs(
     float d = normalizeDepth(depthTex.sample(depthSamp, in.uv), u.isDepthReversed);
     bool isSky = (d >= 0.999995);
 
-    // Keep sky glow delicate except very bright sun/cloud highlights.
-    float threshold = isSky ? 0.80 : 0.62;
-    float knee = isSky ? 0.18 : 0.30;
+    float threshold = isSky ? 0.84 : 0.68;
+    float knee = isSky ? 0.16 : 0.26;
     float3 bright = softThreshold(c, threshold, knee);
     if (isSky) {
-        bright *= 0.65;
+        bright *= 0.55;
     }
 
-    // Clamp extreme fireflies for temporal stability.
-    bright = min(bright, float3(4.0));
+    bright = min(bright, float3(3.0));
     return float4(bright, 1.0);
 }
 
@@ -183,8 +232,9 @@ fragment float4 mrtx_kawase_up_fs(
     return float4(sum * (1.0 / 12.0), 1.0);
 }
 
-// Final composite: Atmospheric fog + bloom + ACES filmic + exposure + vibrance +
-// subtle depth-aware sharpening & vignette.
+// Final composite: bilinear + CAS upscale/sharpen (linear) + atmospheric fog +
+// soft bloom + exposure + shadow-preserving filmic tonemap + gentle vibrance +
+// subtle vignette + single linear->sRGB encode.
 fragment float4 mrtx_composite_fs(
     FullscreenOut in [[stage_in]],
     texture2d<float> colorTex [[texture(0)]],
@@ -194,74 +244,59 @@ fragment float4 mrtx_composite_fs(
     sampler depthSamp [[sampler(1)]],
     constant PostProcessUniforms &u [[buffer(0)]]
 ) {
-    float3 src = srgbToLinear(colorTex.sample(samp, in.uv).rgb);
     float rawDepth = depthTex.sample(depthSamp, in.uv);
     float normDepth = normalizeDepth(rawDepth, u.isDepthReversed);
     bool isSky = (normDepth >= 0.999995);
 
-    // Subtle edge-safe CAS-lite sharpening on geometry only.
-    if (u.vignetteSharpen > 0.5 && !isSky) {
-        float2 t = u.texelSize;
-        float3 n = srgbToLinear(colorTex.sample(samp, in.uv + float2( 0.0, -t.y)).rgb);
-        float3 s = srgbToLinear(colorTex.sample(samp, in.uv + float2( 0.0,  t.y)).rgb);
-        float3 e = srgbToLinear(colorTex.sample(samp, in.uv + float2( t.x,  0.0)).rgb);
-        float3 w = srgbToLinear(colorTex.sample(samp, in.uv + float2(-t.x,  0.0)).rgb);
-        float3 avg = (n + s + e + w) * 0.25;
-        float3 minN = min(src, min(min(n, s), min(e, w)));
-        float3 maxN = max(src, max(max(n, s), max(e, w)));
-        float3 sharp = src + (src - avg) * 0.28;
-        src = clamp(sharp, minN, maxN);
-    }
+    // 1. Sample worldColor once in Linear space (with optional CAS adaptive sharpening).
+    float casStrength = (u.vignetteSharpen > 0.5 && !isSky) ? 0.65 : 0.0;
+    float3 src = sampleColorCAS(colorTex, samp, in.uv, u.texelSize, casStrength);
 
-    // Atmospheric distance fog with warm-horizon / cool-sky tint derived from frame sky tone.
+    // 2. Atmospheric distance fog blended toward natural upper-center sky tone in linear space.
     if (u.fogIntensity > 0.001) {
         float viewDist = linearizeDepth(normDepth, u.nearPlane, u.farPlane);
-        float horizonSampleY = clamp(in.uv.y, 0.05, 0.55);
-        float3 skyTop = float3(0.32, 0.56, 0.92);
-        float3 skyHorizon = float3(0.76, 0.85, 0.98);
-        // Adapt fog brightness gently to current scene luma so caves/night stay dark & moody.
-        float3 horizonProbe = srgbToLinear(colorTex.sample(samp, float2(0.5, horizonSampleY * 0.35)).rgb);
-        float sceneLight = clamp(luminance(horizonProbe) * 1.45, 0.04, 1.15);
-        float heightFade = smoothstep(0.0, 0.85, in.uv.y);
-        float3 fogColor = mix(skyTop, skyHorizon, 0.55 + 0.45 * heightFade) * sceneLight;
+        float3 skyProbeTop = srgbToLinear(colorTex.sample(samp, float2(0.5, 0.14)).rgb);
+        float3 skyProbeMid = srgbToLinear(colorTex.sample(samp, float2(0.5, 0.24)).rgb);
+        float3 sampledSky = mix(skyProbeTop, skyProbeMid, 0.5);
+        float sceneLuma = clamp(luminance(sampledSky), 0.03, 0.95);
+        float3 softSkyTint = float3(0.58, 0.74, 0.95) * (sceneLuma * 1.15);
+        float3 fogColor = mix(softSkyTint, sampledSky, 0.55);
 
         if (!isSky) {
+            // Keep nearby terrain (< ~12 blocks) crisp.
             float dNorm = max(viewDist - 12.0, 0.0);
-            float fogFactor = 1.0 - exp(-pow(dNorm * 0.0078, 1.28) * u.fogIntensity);
-            fogFactor = clamp(fogFactor, 0.0, 0.82);
+            float fogFactor = 1.0 - exp(-pow(dNorm * 0.0072, 1.25) * u.fogIntensity);
+            fogFactor = clamp(fogFactor, 0.0, 0.72);
             src = mix(src, fogColor, fogFactor);
         } else {
-            // Very subtle luminous horizon band in sky without hiding stars/moon.
             float band = exp(-pow(abs(in.uv.y - 0.52) * 5.0, 2.0));
-            src += fogColor * (band * 0.045 * u.fogIntensity);
+            src += fogColor * (band * 0.03 * u.fogIntensity);
         }
     }
 
-    // Soft bloom glow.
+    // 3. Soft bloom addition (already linear RGBA16Float).
     if (u.bloomIntensity > 0.001) {
         float3 bloom = bloomTex.sample(samp, in.uv).rgb;
-        src += bloom * (u.bloomIntensity * 0.55);
+        src += bloom * (u.bloomIntensity * 0.45);
     }
 
-    // Exposure + ACES filmic tonemap (matched slightly bright so default ~1.05 looks natural).
-    float3 mapped = acesFilmic(src * (u.exposure * 1.18));
+    // 4. Exposure + soft shadow-preserving filmic tonemap (NO linear black-crush contrast subtraction).
+    float3 mapped = softFilmicTonemap(src * u.exposure);
 
-    // Gentle midtone contrast curve.
-    mapped = clamp((mapped - 0.5) * 1.05 + 0.5, 0.0, 1.0);
-
-    // Vibrance boost (lifts muted foliage/water/stone without clipping neon pixels).
+    // 5. Gentle luma-preserving vibrance in linear space (keeps browns natural, avoids neon green).
     if (u.vibrance > 0.001) {
-        mapped = clamp(applyVibrance(mapped, u.vibrance), 0.0, 1.0);
+        mapped = clamp(applyVibranceLinear(mapped, u.vibrance), 0.0, 1.0);
     }
 
-    // Subtle cinematic vignette.
+    // 6. Very soft cinematic vignette.
     if (u.vignetteSharpen > 0.5) {
         float2 centered = in.uv * 2.0 - 1.0;
         float distSq = dot(centered, centered);
-        float vig = 1.0 - smoothstep(0.55, 1.95, distSq) * 0.16;
+        float vig = 1.0 - smoothstep(0.65, 2.10, distSq) * 0.11;
         mapped *= vig;
     }
 
+    // 7. Single Linear -> sRGB encode at output.
     float3 outColor = (u.encodeSRGB > 0.5) ? linearToSrgb(mapped) : mapped;
     return float4(outColor, 1.0);
 }

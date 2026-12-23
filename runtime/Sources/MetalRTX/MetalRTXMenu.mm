@@ -1,5 +1,5 @@
-// MetalRTXMenu.mm — Semi-transparent top-right MRTX button, live FPS pill,
-// and compact touch-friendly floating settings panel.
+// MetalRTXMenu.mm — Compact merged "MRTX · FPS" pill positioned below the
+// top-right hunger icons, plus touch-friendly floating settings panel (v0.3.1).
 // Zero non-trivial C++ global constructors (uses os_unfair_lock + plain struct).
 
 #import "MetalRTXMenu.h"
@@ -11,12 +11,13 @@
 static os_unfair_lock g_settingsLock = OS_UNFAIR_LOCK_INIT;
 static MetalRTXSettingsSnapshot g_settings = {
     YES,   // shadersEnabled
-    0.55f, // bloomIntensity
-    0.50f, // fogIntensity
+    0.35f, // bloomIntensity (recalibrated for v0.3.1 linear pipeline)
+    0.35f, // fogIntensity
     1.05f, // exposure
-    0.35f, // vibrance
-    1.00f, // renderScale (100% default for v0.3)
-    YES    // vignetteSharpen
+    0.20f, // vibrance (gentle, prevents neon green / red dirt)
+    1.00f, // renderScale (100% default)
+    YES,   // vignetteSharpen
+    NO     // useMetalFXSpatial (default OFF on iPadOS 27.4 Beta)
 };
 static BOOL g_settingsLoaded = NO;
 static MetalRTXDumpCallback g_dumpCallback = nullptr;
@@ -26,13 +27,16 @@ static os_unfair_lock g_fpsLock = OS_UNFAIR_LOCK_INIT;
 static double g_fpsWindowStart = 0.0;
 static int g_fpsFrameCount = 0;
 
-static NSString *const kKeyShadersEnabled  = @"com.metalrtx.shadersEnabled";
-static NSString *const kKeyBloom           = @"com.metalrtx.bloomIntensity";
-static NSString *const kKeyFog             = @"com.metalrtx.fogIntensity";
-static NSString *const kKeyExposure        = @"com.metalrtx.exposure";
-static NSString *const kKeyVibrance        = @"com.metalrtx.vibrance";
-static NSString *const kKeyRenderScale     = @"com.metalrtx.renderScale";
-static NSString *const kKeyVignetteSharpen = @"com.metalrtx.vignetteSharpen";
+static NSString *const kKeyDefaultsVersion   = @"com.metalrtx.defaultsVersion";
+static const NSInteger kCurrentDefaultsVer   = 2; // v0.3.1 calibrated defaults
+static NSString *const kKeyShadersEnabled    = @"com.metalrtx.shadersEnabled";
+static NSString *const kKeyBloom             = @"com.metalrtx.bloomIntensity";
+static NSString *const kKeyFog               = @"com.metalrtx.fogIntensity";
+static NSString *const kKeyExposure          = @"com.metalrtx.exposure";
+static NSString *const kKeyVibrance          = @"com.metalrtx.vibrance";
+static NSString *const kKeyRenderScale       = @"com.metalrtx.renderScale";
+static NSString *const kKeyVignetteSharpen   = @"com.metalrtx.vignetteSharpen";
+static NSString *const kKeyUseMetalFXSpatial = @"com.metalrtx.useMetalFXSpatial";
 
 static float clampf(float v, float lo, float hi) {
     if (v < lo) return lo;
@@ -43,6 +47,7 @@ static float clampf(float v, float lo, float hi) {
 static void saveSettingsLocked(const MetalRTXSettingsSnapshot *s) {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     if (!ud) return;
+    [ud setInteger:kCurrentDefaultsVer forKey:kKeyDefaultsVersion];
     [ud setBool:s->shadersEnabled forKey:kKeyShadersEnabled];
     [ud setFloat:s->bloomIntensity forKey:kKeyBloom];
     [ud setFloat:s->fogIntensity forKey:kKeyFog];
@@ -50,6 +55,7 @@ static void saveSettingsLocked(const MetalRTXSettingsSnapshot *s) {
     [ud setFloat:s->vibrance forKey:kKeyVibrance];
     [ud setFloat:s->renderScale forKey:kKeyRenderScale];
     [ud setBool:s->vignetteSharpen forKey:kKeyVignetteSharpen];
+    [ud setBool:s->useMetalFXSpatial forKey:kKeyUseMetalFXSpatial];
 }
 
 extern "C" void MetalRTXMenuLoadSettings(void) {
@@ -58,18 +64,25 @@ extern "C" void MetalRTXMenuLoadSettings(void) {
         g_settingsLoaded = YES;
         NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
         if (ud) {
-            if ([ud objectForKey:kKeyShadersEnabled]) g_settings.shadersEnabled = [ud boolForKey:kKeyShadersEnabled];
-            if ([ud objectForKey:kKeyBloom])          g_settings.bloomIntensity = clampf([ud floatForKey:kKeyBloom], 0.0f, 1.5f);
-            if ([ud objectForKey:kKeyFog])            g_settings.fogIntensity = clampf([ud floatForKey:kKeyFog], 0.0f, 1.5f);
-            if ([ud objectForKey:kKeyExposure])       g_settings.exposure = clampf([ud floatForKey:kKeyExposure], 0.6f, 1.8f);
-            if ([ud objectForKey:kKeyVibrance])       g_settings.vibrance = clampf([ud floatForKey:kKeyVibrance], 0.0f, 1.0f);
-            if ([ud objectForKey:kKeyRenderScale]) {
-                float sc = [ud floatForKey:kKeyRenderScale];
-                if (sc < 0.70f) g_settings.renderScale = 0.65f;
-                else if (sc < 0.88f) g_settings.renderScale = 0.75f;
-                else g_settings.renderScale = 1.00f;
+            NSInteger ver = [ud integerForKey:kKeyDefaultsVersion];
+            if (ver < kCurrentDefaultsVer) {
+                // One-time migration from v0.3 -> v0.3.1 calibrated defaults.
+                saveSettingsLocked(&g_settings);
+            } else {
+                if ([ud objectForKey:kKeyShadersEnabled])    g_settings.shadersEnabled = [ud boolForKey:kKeyShadersEnabled];
+                if ([ud objectForKey:kKeyBloom])             g_settings.bloomIntensity = clampf([ud floatForKey:kKeyBloom], 0.0f, 1.5f);
+                if ([ud objectForKey:kKeyFog])               g_settings.fogIntensity = clampf([ud floatForKey:kKeyFog], 0.0f, 1.5f);
+                if ([ud objectForKey:kKeyExposure])          g_settings.exposure = clampf([ud floatForKey:kKeyExposure], 0.5f, 1.8f);
+                if ([ud objectForKey:kKeyVibrance])          g_settings.vibrance = clampf([ud floatForKey:kKeyVibrance], 0.0f, 1.0f);
+                if ([ud objectForKey:kKeyRenderScale]) {
+                    float sc = [ud floatForKey:kKeyRenderScale];
+                    if (sc < 0.70f) g_settings.renderScale = 0.65f;
+                    else if (sc < 0.88f) g_settings.renderScale = 0.75f;
+                    else g_settings.renderScale = 1.00f;
+                }
+                if ([ud objectForKey:kKeyVignetteSharpen])   g_settings.vignetteSharpen = [ud boolForKey:kKeyVignetteSharpen];
+                if ([ud objectForKey:kKeyUseMetalFXSpatial]) g_settings.useMetalFXSpatial = [ud boolForKey:kKeyUseMetalFXSpatial];
             }
-            if ([ud objectForKey:kKeyVignetteSharpen]) g_settings.vignetteSharpen = [ud boolForKey:kKeyVignetteSharpen];
         }
     }
     os_unfair_lock_unlock(&g_settingsLock);
@@ -83,8 +96,7 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
 }
 
 @interface MetalRTXMenuController : NSObject
-@property (nonatomic, weak) UIButton *toggleButton;
-@property (nonatomic, weak) UILabel *fpsLabel;
+@property (nonatomic, weak) UIButton *pillButton;
 @property (nonatomic, weak) UIView *panelView;
 @property (nonatomic, weak) UIButton *dumpButton;
 @property (nonatomic, weak) UILabel *bloomValueLabel;
@@ -116,6 +128,31 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     lbl.font = bold ? [UIFont boldSystemFontOfSize:size] : [UIFont monospacedDigitSystemFontOfSize:size weight:UIFontWeightMedium];
     lbl.textColor = color;
     return lbl;
+}
+
+- (UIView *)makeSwitchRowWithTitle:(NSString *)title
+                                isOn:(BOOL)isOn
+                               scale:(CGFloat)scale
+                              action:(SEL)action {
+    UIView *row = [[UIView alloc] init];
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *lbl = [self makeLabel:title fontSize:11.0 bold:YES color:[UIColor colorWithWhite:0.92 alpha:1.0]];
+    UISwitch *sw = [[UISwitch alloc] init];
+    sw.translatesAutoresizingMaskIntoConstraints = NO;
+    sw.on = isOn;
+    sw.onTintColor = [UIColor colorWithRed:0.20 green:0.74 blue:1.0 alpha:1.0];
+    sw.transform = CGAffineTransformMakeScale(scale, scale);
+    [sw addTarget:self action:action forControlEvents:UIControlEventValueChanged];
+    [row addSubview:lbl];
+    [row addSubview:sw];
+    [NSLayoutConstraint activateConstraints:@[
+        [lbl.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+        [lbl.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+        [sw.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+        [sw.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+        [row.heightAnchor constraintEqualToConstant:26.0]
+    ]];
+    return row;
 }
 
 - (UIView *)makeSliderRowWithTitle:(NSString *)title
@@ -162,49 +199,59 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     return row;
 }
 
+- (NSAttributedString *)attributedPillTitleForFPS:(int)roundedFps {
+    UIColor *fpsColor;
+    if (roundedFps < 0) {
+        fpsColor = [UIColor colorWithWhite:0.78 alpha:1.0];
+    } else if (roundedFps >= 50) {
+        fpsColor = [UIColor colorWithRed:0.46 green:0.96 blue:0.64 alpha:1.0];
+    } else if (roundedFps >= 35) {
+        fpsColor = [UIColor colorWithRed:1.0 green:0.84 blue:0.35 alpha:1.0];
+    } else {
+        fpsColor = [UIColor colorWithRed:1.0 green:0.45 blue:0.42 alpha:1.0];
+    }
+
+    NSString *fpsStr = (roundedFps < 0) ? @"--" : [NSString stringWithFormat:@"%d", roundedFps];
+    NSMutableAttributedString *attr = [[NSMutableAttributedString alloc]
+        initWithString:@"MRTX · "
+            attributes:@{
+                NSFontAttributeName: [UIFont boldSystemFontOfSize:11.0],
+                NSForegroundColorAttributeName: [UIColor whiteColor]
+            }];
+    [attr appendAttributedString:[[NSAttributedString alloc]
+        initWithString:fpsStr
+            attributes:@{
+                NSFontAttributeName: [UIFont monospacedDigitSystemFontOfSize:11.0 weight:UIFontWeightBold],
+                NSForegroundColorAttributeName: fpsColor
+            }]];
+    return attr;
+}
+
 - (void)installIntoWindow:(UIWindow *)window {
-    if (!window || self.toggleButton != nil) return;
+    if (!window || self.pillButton != nil) return;
     MetalRTXMenuLoadSettings();
     MetalRTXSettingsSnapshot s = MetalRTXMenuGetSettings();
 
     UILayoutGuide *safe = window.safeAreaLayoutGuide;
 
-    // Compact live FPS pill.
-    UILabel *fps = [[UILabel alloc] init];
-    fps.translatesAutoresizingMaskIntoConstraints = NO;
-    fps.text = @"-- FPS";
-    fps.textAlignment = NSTextAlignmentCenter;
-    fps.font = [UIFont monospacedDigitSystemFontOfSize:10.0 weight:UIFontWeightSemibold];
-    fps.textColor = [UIColor colorWithRed:0.48 green:0.96 blue:0.65 alpha:1.0];
-    fps.backgroundColor = [UIColor colorWithRed:0.05 green:0.06 blue:0.09 alpha:0.68];
-    fps.layer.cornerRadius = 6.0;
-    fps.layer.masksToBounds = YES;
-    fps.layer.borderWidth = 0.75;
-    fps.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.20].CGColor;
-    fps.layer.zPosition = 9998.0;
-    [window addSubview:fps];
-    self.fpsLabel = fps;
-
-    // Top-right MRTX pill button.
-    UIButton *mrtxBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    mrtxBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    [mrtxBtn setTitle:@"MRTX" forState:UIControlStateNormal];
-    [mrtxBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    mrtxBtn.titleLabel.font = [UIFont boldSystemFontOfSize:11.0];
-    mrtxBtn.backgroundColor = [UIColor colorWithRed:0.06 green:0.10 blue:0.16 alpha:0.74];
-    mrtxBtn.layer.cornerRadius = 7.0;
-    mrtxBtn.layer.borderWidth = 0.9;
-    mrtxBtn.layer.borderColor = [UIColor colorWithRed:0.32 green:0.78 blue:1.0 alpha:0.60].CGColor;
-    mrtxBtn.layer.zPosition = 9999.0;
-    [mrtxBtn addTarget:self action:@selector(onTogglePanel:) forControlEvents:UIControlEventTouchUpInside];
-    [window addSubview:mrtxBtn];
-    self.toggleButton = mrtxBtn;
+    // Single sleek merged "MRTX · 60" pill placed cleanly below the top-right hunger bar.
+    UIButton *pillBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    pillBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [pillBtn setAttributedTitle:[self attributedPillTitleForFPS:-1] forState:UIControlStateNormal];
+    pillBtn.backgroundColor = [UIColor colorWithRed:0.06 green:0.09 blue:0.14 alpha:0.74];
+    pillBtn.layer.cornerRadius = 13.0;
+    pillBtn.layer.borderWidth = 0.9;
+    pillBtn.layer.borderColor = [UIColor colorWithRed:0.32 green:0.78 blue:1.0 alpha:0.55].CGColor;
+    pillBtn.layer.zPosition = 9999.0;
+    [pillBtn addTarget:self action:@selector(onTogglePanel:) forControlEvents:UIControlEventTouchUpInside];
+    [window addSubview:pillBtn];
+    self.pillButton = pillBtn;
 
     // Floating compact settings panel (hidden initially).
     UIView *panel = [[UIView alloc] init];
     panel.translatesAutoresizingMaskIntoConstraints = NO;
     panel.hidden = YES;
-    panel.backgroundColor = [UIColor colorWithRed:0.06 green:0.07 blue:0.11 alpha:0.86];
+    panel.backgroundColor = [UIColor colorWithRed:0.06 green:0.07 blue:0.11 alpha:0.88];
     panel.layer.cornerRadius = 14.0;
     panel.layer.borderWidth = 1.0;
     panel.layer.borderColor = [UIColor colorWithRed:0.35 green:0.78 blue:1.0 alpha:0.35].CGColor;
@@ -219,13 +266,13 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     UIStackView *stack = [[UIStackView alloc] init];
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 8.0;
+    stack.spacing = 7.0;
     [panel addSubview:stack];
 
     // Header row.
     UIView *header = [[UIView alloc] init];
     header.translatesAutoresizingMaskIntoConstraints = NO;
-    UILabel *title = [self makeLabel:@"MetalRTX v0.3" fontSize:13.0 bold:YES color:[UIColor whiteColor]];
+    UILabel *title = [self makeLabel:@"MetalRTX v0.3.1" fontSize:13.0 bold:YES color:[UIColor whiteColor]];
     UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     closeBtn.translatesAutoresizingMaskIntoConstraints = NO;
     [closeBtn setTitle:@"✕" forState:UIControlStateNormal];
@@ -240,44 +287,29 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
         [closeBtn.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
         [closeBtn.trailingAnchor constraintEqualToAnchor:header.trailingAnchor],
         [closeBtn.widthAnchor constraintEqualToConstant:28.0],
-        [header.heightAnchor constraintEqualToConstant:24.0]
+        [header.heightAnchor constraintEqualToConstant:22.0]
     ]];
     [stack addArrangedSubview:header];
 
     // Master Shaders ON/OFF switch.
-    UIView *shaderRow = [[UIView alloc] init];
-    shaderRow.translatesAutoresizingMaskIntoConstraints = NO;
-    UILabel *shLbl = [self makeLabel:@"Shaders" fontSize:12.0 bold:YES color:[UIColor whiteColor]];
-    UISwitch *shSwitch = [[UISwitch alloc] init];
-    shSwitch.translatesAutoresizingMaskIntoConstraints = NO;
-    shSwitch.on = s.shadersEnabled;
-    shSwitch.onTintColor = [UIColor colorWithRed:0.20 green:0.74 blue:1.0 alpha:1.0];
-    shSwitch.transform = CGAffineTransformMakeScale(0.78, 0.78);
-    [shSwitch addTarget:self action:@selector(onShadersChanged:) forControlEvents:UIControlEventValueChanged];
-    [shaderRow addSubview:shLbl];
-    [shaderRow addSubview:shSwitch];
-    [NSLayoutConstraint activateConstraints:@[
-        [shLbl.centerYAnchor constraintEqualToAnchor:shaderRow.centerYAnchor],
-        [shLbl.leadingAnchor constraintEqualToAnchor:shaderRow.leadingAnchor],
-        [shSwitch.centerYAnchor constraintEqualToAnchor:shaderRow.centerYAnchor],
-        [shSwitch.trailingAnchor constraintEqualToAnchor:shaderRow.trailingAnchor],
-        [shaderRow.heightAnchor constraintEqualToConstant:28.0]
-    ]];
-    [stack addArrangedSubview:shaderRow];
+    [stack addArrangedSubview:[self makeSwitchRowWithTitle:@"Shaders"
+                                                      isOn:s.shadersEnabled
+                                                     scale:0.78
+                                                    action:@selector(onShadersChanged:)]];
 
-    // Sliders.
+    // Sliders (calibrated v0.3.1 defaults & ranges).
     UILabel *bloomVal = nil, *fogVal = nil, *expVal = nil, *vibVal = nil;
     [stack addArrangedSubview:[self makeSliderRowWithTitle:@"Bloom" min:0.0f max:1.5f value:s.bloomIntensity action:@selector(onBloomChanged:) outValueLb:&bloomVal]];
     [stack addArrangedSubview:[self makeSliderRowWithTitle:@"Atmospheric Fog" min:0.0f max:1.5f value:s.fogIntensity action:@selector(onFogChanged:) outValueLb:&fogVal]];
-    [stack addArrangedSubview:[self makeSliderRowWithTitle:@"Exposure" min:0.6f max:1.8f value:s.exposure action:@selector(onExposureChanged:) outValueLb:&expVal]];
+    [stack addArrangedSubview:[self makeSliderRowWithTitle:@"Exposure" min:0.5f max:1.8f value:s.exposure action:@selector(onExposureChanged:) outValueLb:&expVal]];
     [stack addArrangedSubview:[self makeSliderRowWithTitle:@"Vibrance" min:0.0f max:1.0f value:s.vibrance action:@selector(onVibranceChanged:) outValueLb:&vibVal]];
     self.bloomValueLabel = bloomVal;
     self.fogValueLabel = fogVal;
     self.exposureValueLabel = expVal;
     self.vibranceValueLabel = vibVal;
 
-    // MetalFX Spatial scale segmented control.
-    UILabel *scaleLbl = [self makeLabel:@"MetalFX Scale" fontSize:11.0 bold:YES color:[UIColor colorWithWhite:0.92 alpha:1.0]];
+    // Render Scale segmented control (CAS default, optional MetalFX Spatial toggle below).
+    UILabel *scaleLbl = [self makeLabel:@"Render Scale" fontSize:11.0 bold:YES color:[UIColor colorWithWhite:0.92 alpha:1.0]];
     [stack addArrangedSubview:scaleLbl];
 
     UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:@[@"100%", @"75%", @"65%"]];
@@ -293,26 +325,17 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     [stack addArrangedSubview:seg];
     [seg.heightAnchor constraintEqualToConstant:26.0].active = YES;
 
+    // Optional MetalFX Spatial (Beta) switch — default OFF on iPadOS 27.4 Beta.
+    [stack addArrangedSubview:[self makeSwitchRowWithTitle:@"MetalFX Spatial (Beta)"
+                                                      isOn:s.useMetalFXSpatial
+                                                     scale:0.72
+                                                    action:@selector(onMetalFXChanged:)]];
+
     // Vignette & Sharpen switch.
-    UIView *vigRow = [[UIView alloc] init];
-    vigRow.translatesAutoresizingMaskIntoConstraints = NO;
-    UILabel *vigLbl = [self makeLabel:@"Sharpen & Vignette" fontSize:11.0 bold:YES color:[UIColor colorWithWhite:0.92 alpha:1.0]];
-    UISwitch *vigSwitch = [[UISwitch alloc] init];
-    vigSwitch.translatesAutoresizingMaskIntoConstraints = NO;
-    vigSwitch.on = s.vignetteSharpen;
-    vigSwitch.onTintColor = [UIColor colorWithRed:0.20 green:0.74 blue:1.0 alpha:1.0];
-    vigSwitch.transform = CGAffineTransformMakeScale(0.72, 0.72);
-    [vigSwitch addTarget:self action:@selector(onVignetteSharpenChanged:) forControlEvents:UIControlEventValueChanged];
-    [vigRow addSubview:vigLbl];
-    [vigRow addSubview:vigSwitch];
-    [NSLayoutConstraint activateConstraints:@[
-        [vigLbl.centerYAnchor constraintEqualToAnchor:vigRow.centerYAnchor],
-        [vigLbl.leadingAnchor constraintEqualToAnchor:vigRow.leadingAnchor],
-        [vigSwitch.centerYAnchor constraintEqualToAnchor:vigRow.centerYAnchor],
-        [vigSwitch.trailingAnchor constraintEqualToAnchor:vigRow.trailingAnchor],
-        [vigRow.heightAnchor constraintEqualToConstant:26.0]
-    ]];
-    [stack addArrangedSubview:vigRow];
+    [stack addArrangedSubview:[self makeSwitchRowWithTitle:@"Sharpen & Vignette"
+                                                      isOn:s.vignetteSharpen
+                                                     scale:0.72
+                                                    action:@selector(onVignetteSharpenChanged:)]];
 
     // Phase 0 logger Dump Frame button.
     UIButton *dumpBtn = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -329,20 +352,16 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     [dumpBtn.heightAnchor constraintEqualToConstant:28.0].active = YES;
     self.dumpButton = dumpBtn;
 
+    // Positioned cleanly below Minecraft's top-right hunger drumsticks (48pt down, 12pt inset).
     [NSLayoutConstraint activateConstraints:@[
-        [mrtxBtn.topAnchor constraintEqualToAnchor:safe.topAnchor constant:6.0],
-        [mrtxBtn.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-10.0],
-        [mrtxBtn.widthAnchor constraintEqualToConstant:58.0],
-        [mrtxBtn.heightAnchor constraintEqualToConstant:26.0],
+        [pillBtn.topAnchor constraintEqualToAnchor:safe.topAnchor constant:48.0],
+        [pillBtn.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12.0],
+        [pillBtn.widthAnchor constraintEqualToConstant:88.0],
+        [pillBtn.heightAnchor constraintEqualToConstant:26.0],
 
-        [fps.centerYAnchor constraintEqualToAnchor:mrtxBtn.centerYAnchor],
-        [fps.trailingAnchor constraintEqualToAnchor:mrtxBtn.leadingAnchor constant:-6.0],
-        [fps.widthAnchor constraintEqualToConstant:52.0],
-        [fps.heightAnchor constraintEqualToConstant:22.0],
-
-        [panel.topAnchor constraintEqualToAnchor:mrtxBtn.bottomAnchor constant:8.0],
-        [panel.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-10.0],
-        [panel.widthAnchor constraintEqualToConstant:252.0],
+        [panel.topAnchor constraintEqualToAnchor:pillBtn.bottomAnchor constant:8.0],
+        [panel.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12.0],
+        [panel.widthAnchor constraintEqualToConstant:254.0],
 
         [stack.topAnchor constraintEqualToAnchor:panel.topAnchor constant:12.0],
         [stack.bottomAnchor constraintEqualToAnchor:panel.bottomAnchor constant:-12.0],
@@ -350,7 +369,7 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
         [stack.trailingAnchor constraintEqualToAnchor:panel.trailingAnchor constant:-14.0]
     ]];
 
-    NSLog(@"[MetalRTX] Installed MRTX menu & FPS pill");
+    NSLog(@"[MetalRTX] v0.3.1 installed merged MRTX · FPS pill below hunger bar");
 }
 
 - (void)onTogglePanel:(UIButton *)sender {
@@ -385,7 +404,7 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
 }
 
 - (void)onExposureChanged:(UISlider *)sender {
-    float v = clampf(sender.value, 0.6f, 1.8f);
+    float v = clampf(sender.value, 0.5f, 1.8f);
     os_unfair_lock_lock(&g_settingsLock);
     g_settings.exposure = v;
     saveSettingsLocked(&g_settings);
@@ -412,6 +431,13 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     os_unfair_lock_unlock(&g_settingsLock);
 }
 
+- (void)onMetalFXChanged:(UISwitch *)sender {
+    os_unfair_lock_lock(&g_settingsLock);
+    g_settings.useMetalFXSpatial = sender.on;
+    saveSettingsLocked(&g_settings);
+    os_unfair_lock_unlock(&g_settingsLock);
+}
+
 - (void)onVignetteSharpenChanged:(UISwitch *)sender {
     os_unfair_lock_lock(&g_settingsLock);
     g_settings.vignetteSharpen = sender.on;
@@ -420,30 +446,22 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
 }
 
 - (void)onDumpTapped:(UIButton *)sender {
-    if (g_dumpCallback) {
-        g_dumpCallback();
-    }
+    if (g_dumpCallback) g_dumpCallback();
 }
 
 - (void)updateFPS:(double)fps {
-    UILabel *lbl = self.fpsLabel;
-    if (!lbl) return;
+    UIButton *btn = self.pillButton;
+    if (!btn) return;
     int rounded = (int)(fps + 0.5);
-    lbl.text = [NSString stringWithFormat:@"%d FPS", rounded];
-    if (rounded >= 50) {
-        lbl.textColor = [UIColor colorWithRed:0.46 green:0.96 blue:0.64 alpha:1.0];
-    } else if (rounded >= 30) {
-        lbl.textColor = [UIColor colorWithRed:1.0 green:0.84 blue:0.35 alpha:1.0];
-    } else {
-        lbl.textColor = [UIColor colorWithRed:1.0 green:0.45 blue:0.42 alpha:1.0];
-    }
+    [UIView performWithoutAnimation:^{
+        [btn setAttributedTitle:[self attributedPillTitleForFPS:rounded] forState:UIControlStateNormal];
+        [btn layoutIfNeeded];
+    }];
 }
 
 - (void)setDumpStatus:(NSString *)status {
     UIButton *btn = self.dumpButton;
-    if (btn && status) {
-        [btn setTitle:status forState:UIControlStateNormal];
-    }
+    if (btn && status) [btn setTitle:status forState:UIControlStateNormal];
 }
 
 @end
@@ -474,7 +492,7 @@ extern "C" void MetalRTXMenuInstallWithRetry(int remainingAttempts, MetalRTXDump
     if (dumpCallback) g_dumpCallback = dumpCallback;
     if (remainingAttempts <= 0) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        if ([MetalRTXMenuController shared].toggleButton != nil) return;
+        if ([MetalRTXMenuController shared].pillButton != nil) return;
         UIWindow *window = findActiveKeyWindow();
         if (!window) {
             MetalRTXMenuInstallWithRetry(remainingAttempts - 1, nullptr);

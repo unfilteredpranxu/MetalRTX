@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 1+2 — Custom Metal Frame Interception, Native Post-Process Shaders, MetalFX Spatial, & In-Game Menu (`v0.3` ready for LiveContainer test)
-- **Last updated:** 2026-12-23 (Prompt 004 — `MetalRTX v0.3` runtime, bloom/fog/ACES/vibrance MSL pipeline, `MTLFXSpatialScaler`, and `MRTX` menu)
+- **Active phase:** Phase 1+2 — Custom Metal Frame Interception, Native Post-Process Shaders, CAS/MetalFX Upscaling, & Menu (`v0.3.1` ready for CI + LiveContainer test)
+- **Last updated:** 2026-12-23 (Prompt 005 — `MetalRTX v0.3.1`: fix `75%`/`65%` rotation/corruption, linear sRGB shadow-preserving tonemapper, merged `MRTX · FPS` pill)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -62,9 +62,22 @@
 - [x] Update `runtime/Package.swift` (adds `MetalRTX` dynamic library product), `scripts/inject_dylib.py` (auto-names `build/<dylib-stem>-<version>.ipa`), and replace `build-logger.yml` with `.github/workflows/build-runtime.yml` on `macos-15-intel` building `MetalRTX.dylib`
 - [x] Static checks passed (Python `py_compile`/`--help`, YAML CI check, C/C++ header syntax, `PostProcessUniforms` 48-byte `static_assert`, brace/paren/bracket balances, 0 bad C++ globals, 0 forbidden tokens, 32 unique `mrx_` hooks)
 - [x] Write handoff log `docs/agent_logs/2026-12-23_004_gemini-helium-high_metal_postprocess_metalfx.md`
-- [ ] Push `main` so `.github/workflows/build-runtime.yml` compiles `MetalRTX.dylib` on `macos-15-intel`
-- [ ] Download `MetalRTX-arm64-dylib`, run `python3 scripts/inject_dylib.py --ipa <input.ipa> --dylib MetalRTX.dylib --version v0.3`
-- [ ] Transfer `build/MetalRTX-v0.3.ipa` via LocalSend → LiveContainer and test on A16 (`iPad15,7`): verify visual pass, Pass 11 HUD crispness, `MRTX` menu sliders, `75%`/`65%` MetalFX Spatial FPS, and zero `metalrtx_error.txt`
+- [x] Push `main` so `.github/workflows/build-runtime.yml` compiles `MetalRTX.dylib` on `macos-15-intel`
+- [x] Download `MetalRTX-arm64-dylib`, run `python3 scripts/inject_dylib.py --ipa <input.ipa> --dylib MetalRTX.dylib --version v0.3`
+- [x] Transfer `build/MetalRTX-v0.3.ipa` via LocalSend → LiveContainer and test on A16 (`iPad15,7`, iPadOS 27.4 Beta, `2360×1640`, LiveContainer 3.8.0): **100% scale succeeded at 52–56 FPS, zero crashes, working bloom/fog/sliders, crisp native HUD/hand**. Found 3 bugs fixed in `v0.3.1`:
+  1. `75%`/`65%` MetalFX Spatial + raw blit caused 90° rotated bottom + magenta/green corruption on left ~70% (`1640/2360`).
+  2. Crushed black shadows / dark blood-red dirt & neon green grass from ACES toe + linear `(mapped - 0.5) * 1.05 + 0.5` subtraction.
+  3. Separate top-right FPS pill overlapped Minecraft's hunger icons.
+
+### Prompt 005 — `MetalRTX v0.3.1` (Upscaler, Color Space, HUD Pill Fixes)
+
+- [x] **Bug 1 (Upscaler & Zero Raw Blit):** Removed all `MTLBlitCommandEncoder` `copyFromTexture:` calls; added `mrtx_copy_fs` fullscreen triangle copy pass; made bilinear + AMD-CAS render-pass upscaling the default for `75%`/`65%` scale; gated `MTLFXSpatialScaler` behind optional menu toggle (`MetalFX Spatial (Beta)`, default OFF) with `Private` `ShaderWrite | ShaderRead | RenderTarget` `upscaleOut` copied via fullscreen pass; clamped `renderTargetWidth`/`Height` when redirected; added deduplicated `Documents/metalrtx_debug.txt` diagnostic logging for non-100% scales
+- [x] **Bug 2 (Linear sRGB & Shadow-Preserving Tonemapper):** Single piecewise `srgbToLinear` on input / `linearToSrgb` on output; replaced harsh `acesFilmic` + linear contrast subtraction with C1 `softFilmicTonemap` (neutral toe, AgX-like highlight desaturation); gentle shadow-guarded `applyVibranceLinear`; recalibrated defaults (`bloom=0.35`, `fog=0.35`, `exposure=1.05`, `vibrance=0.20`, `exposure` range `0.5..1.8`) with one-time `NSUserDefaults` migration (`defaultsVersion = 2`)
+- [x] **Bug 3 (HUD Overlap & Menu Polish):** Merged `MRTX` button + live FPS readout into a single compact `MRTX · 60` pill (`88×26 pt`, green ≥ 50, yellow 35–49, red < 35) positioned below the hunger bar (`safe.topAnchor + 48pt`, `trailingAnchor - 12pt`); added `MetalFX Spatial (Beta)` switch; updated panel header to `MetalRTX v0.3.1`
+- [x] Static verification suite passed (zero raw blits, C/C++ header syntax, `PostProcessUniforms` 48-byte layout, balanced delimiters + embedded MSL, 0 bad C++ globals, 0 dynamic global constructors, 32 unique `mrx_` hooks, tonemap math curve check)
+- [x] Write handoff log `docs/agent_logs/2026-12-23_005_gemini-helium-high_fix_metalfx_colorspace_hud.md`
+- [ ] Push `main` so `.github/workflows/build-runtime.yml` compiles `MetalRTX v0.3.1` on `macos-15-intel`
+- [ ] Inject `build/MetalRTX-v0.3.1.ipa` via `scripts/inject_dylib.py --version v0.3.1` and test on A16 (`iPad15,7`): verify `75%`/`65%` upright CAS upscaling, natural dirt/grass/shadow tones, clear hunger icons, and optional `MetalFX Spatial (Beta)` toggle + `Documents/metalrtx_debug.txt`
 
 ## Phase 1 — Runtime Containment & Instrumentation (CORE DONE IN `v0.3`)
 
@@ -118,7 +131,7 @@
 
 ## Exact Next Step
 
-**Build & device-test `MetalRTX v0.3` on A16 (`iPad15,7`):**
-1. Push `main` so `.github/workflows/build-runtime.yml` builds `MetalRTX-arm64-dylib` on `macos-15-intel`; download `MetalRTX.dylib`.
-2. Run `python3 scripts/inject_dylib.py --ipa <input.ipa> --dylib <MetalRTX.dylib> --version v0.3` to create `build/MetalRTX-v0.3.ipa`.
-3. Transfer via **LocalSend → LiveContainer**, test **Shaders ON/OFF**, **Bloom / Fog / Exposure / Vibrance**, **MetalFX Scale (`100% / 75% / 65%`)**, verify crisp un-scaled HUD, and check `Documents/metalrtx_error.txt` if anything falls back.
+**Build & device-test `MetalRTX v0.3.1` on A16 (`iPad15,7`):**
+1. Push `main` so `.github/workflows/build-runtime.yml` builds `MetalRTX-arm64-dylib` (`v0.3.1`) on `macos-15-intel`; download `MetalRTX.dylib`.
+2. Run `python3 scripts/inject_dylib.py --ipa <input.ipa> --dylib <MetalRTX.dylib> --version v0.3.1` to create `build/MetalRTX-v0.3.1.ipa`.
+3. Transfer via **LocalSend → LiveContainer**, verify `75%`/`65%` CAS upscaling (upright, zero corruption), shadow/dirt/grass tones, `MRTX · FPS` pill clearance below hunger bar, and optionally toggle **MetalFX Spatial (Beta)** while inspecting `Documents/metalrtx_debug.txt`.
