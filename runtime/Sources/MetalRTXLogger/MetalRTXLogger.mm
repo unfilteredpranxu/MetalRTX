@@ -160,10 +160,15 @@ enum class CaptureState : int {
 };
 
 // ---------------------------------------------------------------------------
-// Global State
+// Global State — ZERO dynamic C++ global constructors
 // ---------------------------------------------------------------------------
+//
+// Every C++ container, string/vector, mutex, atomic, or non-trivial struct is
+// held in a function-local heap-allocated singleton. That guarantees this
+// dylib has no dynamic global initializers at all, so __attribute__((constructor))
+// (MetalRTXLoggerInit) is safe regardless of dyld initializer ordering.
+//
 
-std::mutex g_swizzleMutex;
 struct ClassSelKey {
     uintptr_t cls;
     uintptr_t sel;
@@ -181,27 +186,80 @@ struct ClassSelHash {
     }
 };
 
-std::unordered_map<ClassSelKey, IMP, ClassSelHash> g_origImps;
-std::unordered_set<uintptr_t> g_swizzledDeviceClasses;
-std::unordered_set<uintptr_t> g_swizzledQueueClasses;
-std::unordered_set<uintptr_t> g_swizzledCmdBufClasses;
-std::unordered_set<uintptr_t> g_swizzledEncoderClasses;
+std::mutex &swizzleMutex() {
+    static auto *v = new std::mutex();
+    return *v;
+}
+std::unordered_map<ClassSelKey, IMP, ClassSelHash> &origImps() {
+    static auto *v = new std::unordered_map<ClassSelKey, IMP, ClassSelHash>();
+    return *v;
+}
+std::unordered_set<uintptr_t> &swizzledDeviceClasses() {
+    static auto *v = new std::unordered_set<uintptr_t>();
+    return *v;
+}
+std::unordered_set<uintptr_t> &swizzledQueueClasses() {
+    static auto *v = new std::unordered_set<uintptr_t>();
+    return *v;
+}
+std::unordered_set<uintptr_t> &swizzledCmdBufClasses() {
+    static auto *v = new std::unordered_set<uintptr_t>();
+    return *v;
+}
+std::unordered_set<uintptr_t> &swizzledEncoderClasses() {
+    static auto *v = new std::unordered_set<uintptr_t>();
+    return *v;
+}
+
+// Trivial C++ globals only (constant-initialized, no constructors).
 bool g_cametalLayerSwizzled = false;
-
-std::atomic<bool> g_isCapturingFrame{false};
-std::atomic<int> g_captureState{static_cast<int>(CaptureState::Idle)};
-std::atomic<bool> g_autoCaptureDone{false};
-std::atomic<bool> g_manualCaptureRequested{false};
-std::atomic<uint64_t> g_lifetimePassCount{0};
-
-std::atomic<double> g_drawableWidth{0.0};
-std::atomic<double> g_drawableHeight{0.0};
-
-std::mutex g_captureMutex;
-DeviceMetadata g_deviceMeta;
-FrameDump g_currentFrame;
-std::unordered_map<uintptr_t, ActiveEncoderState> g_activeEncoders;
 bool g_finalizeOnNextEmptyEncoders = false;
+
+std::atomic<bool> &isCapturingFrame() {
+    static auto *v = new std::atomic<bool>(false);
+    return *v;
+}
+std::atomic<int> &captureState() {
+    static auto *v = new std::atomic<int>(static_cast<int>(CaptureState::Idle));
+    return *v;
+}
+std::atomic<bool> &autoCaptureDone() {
+    static auto *v = new std::atomic<bool>(false);
+    return *v;
+}
+std::atomic<bool> &manualCaptureRequested() {
+    static auto *v = new std::atomic<bool>(false);
+    return *v;
+}
+std::atomic<uint64_t> &lifetimePassCount() {
+    static auto *v = new std::atomic<uint64_t>(0);
+    return *v;
+}
+std::atomic<double> &drawableWidth() {
+    static auto *v = new std::atomic<double>(0.0);
+    return *v;
+}
+std::atomic<double> &drawableHeight() {
+    static auto *v = new std::atomic<double>(0.0);
+    return *v;
+}
+
+std::mutex &captureMutex() {
+    static auto *v = new std::mutex();
+    return *v;
+}
+DeviceMetadata &deviceMeta() {
+    static auto *v = new DeviceMetadata();
+    return *v;
+}
+FrameDump &currentFrame() {
+    static auto *v = new FrameDump();
+    return *v;
+}
+std::unordered_map<uintptr_t, ActiveEncoderState> &activeEncoders() {
+    static auto *v = new std::unordered_map<uintptr_t, ActiveEncoderState>();
+    return *v;
+}
 
 dispatch_queue_t g_ioQueue = nullptr;
 __weak UIButton *g_dumpButton = nil;
@@ -370,67 +428,116 @@ NSString *pixelFormatName(NSUInteger fmt) {
 // Safe Objective-C Swizzle Helpers (method_exchangeImplementations only)
 // ---------------------------------------------------------------------------
 
-IMP getOrigImp(id selfObj, SEL sel) {
-    Class cls = object_getClass(selfObj);
-    uintptr_t selPtr = reinterpret_cast<uintptr_t>(sel);
-    std::lock_guard<std::mutex> lock(g_swizzleMutex);
-    while (cls) {
-        auto it = g_origImps.find(ClassSelKey{reinterpret_cast<uintptr_t>(cls), selPtr});
-        if (it != g_origImps.end()) {
-            return it->second;
+static IMP getOrigImpImpl(id selfObj, SEL sel) {
+    @try {
+        try {
+            Class cls = object_getClass(selfObj);
+            uintptr_t selPtr = reinterpret_cast<uintptr_t>(sel);
+            std::lock_guard<std::mutex> lock(swizzleMutex());
+            auto &map = origImps();
+            while (cls) {
+                auto it = map.find(ClassSelKey{reinterpret_cast<uintptr_t>(cls), selPtr});
+                if (it != map.end()) {
+                    return it->second;
+                }
+                cls = class_getSuperclass(cls);
+            }
+        } catch (...) {
+            NSLog(@"[MetalRTXLogger] getOrigImp caught C++ exception");
         }
-        cls = class_getSuperclass(cls);
+    } @catch (NSException *ex) {
+        NSLog(@"[MetalRTXLogger] getOrigImp caught NSException: %@", ex);
     }
     return nullptr;
 }
 
-bool swizzleInstanceMethod(Class cls, SEL origSel, IMP newImp) {
+IMP getOrigImp(id selfObj, SEL sel) noexcept {
+    try {
+        return getOrigImpImpl(selfObj, sel);
+    } catch (...) {
+        NSLog(@"[MetalRTXLogger] getOrigImp outer C++ exception");
+        return nullptr;
+    }
+}
+
+static bool swizzleInstanceMethodImpl(Class cls, SEL origSel, IMP newImp) {
     if (!cls || !origSel || !newImp) return false;
-    uintptr_t clsPtr = reinterpret_cast<uintptr_t>(cls);
-    uintptr_t selPtr = reinterpret_cast<uintptr_t>(origSel);
+    @try {
+        try {
+            uintptr_t clsPtr = reinterpret_cast<uintptr_t>(cls);
+            uintptr_t selPtr = reinterpret_cast<uintptr_t>(origSel);
 
-    std::lock_guard<std::mutex> lock(g_swizzleMutex);
-    ClassSelKey key{clsPtr, selPtr};
-    if (g_origImps.find(key) != g_origImps.end()) {
-        return false; // Already swizzled on this exact class.
-    }
+            std::lock_guard<std::mutex> lock(swizzleMutex());
+            auto &map = origImps();
+            ClassSelKey key{clsPtr, selPtr};
+            if (map.find(key) != map.end()) {
+                return false; // Already swizzled on this exact class.
+            }
 
-    Method origMethod = class_getInstanceMethod(cls, origSel);
-    if (!origMethod) {
+            Method origMethod = class_getInstanceMethod(cls, origSel);
+            if (!origMethod) {
+                return false;
+            }
+
+            const char *types = method_getTypeEncoding(origMethod);
+            IMP origImp = method_getImplementation(origMethod);
+            if (!types || !origImp) {
+                return false;
+            }
+
+            // If inherited from a superclass, materialize on `cls` so we do not mutate sibling subclasses.
+            Class superCls = class_getSuperclass(cls);
+            Method superMethod = superCls ? class_getInstanceMethod(superCls, origSel) : nullptr;
+            if (origMethod == superMethod) {
+                class_addMethod(cls, origSel, origImp, types);
+                origMethod = class_getInstanceMethod(cls, origSel);
+                if (!origMethod) {
+                    return false;
+                }
+            }
+
+            // Build a unique clean selector on `cls` and exchange via method_exchangeImplementations.
+            NSString *cleanSel = [[NSString stringWithUTF8String:sel_getName(origSel)]
+                                  stringByReplacingOccurrencesOfString:@":" withString:@"_"];
+            NSString *swzName = [NSString stringWithFormat:@"__mrx_swz_%@_%lx",
+                                 cleanSel, static_cast<unsigned long>(clsPtr)];
+            SEL swzSel = sel_registerName([swzName UTF8String]);
+            if (!class_addMethod(cls, swzSel, newImp, types)) {
+                return false;
+            }
+            Method swzMethod = class_getInstanceMethod(cls, swzSel);
+            if (!swzMethod) {
+                return false;
+            }
+
+            // Record origImp before swapping; catch allocation failures so no
+            // C++ exception ever crosses an Objective-C boundary.
+            try {
+                map[key] = origImp;
+            } catch (...) {
+                NSLog(@"[MetalRTXLogger] swizzleInstanceMethod: failed to record origImp for %s",
+                      sel_getName(origSel));
+                return false;
+            }
+            method_exchangeImplementations(origMethod, swzMethod);
+            return true;
+        } catch (...) {
+            NSLog(@"[MetalRTXLogger] swizzleInstanceMethod caught C++ exception");
+            return false;
+        }
+    } @catch (NSException *ex) {
+        NSLog(@"[MetalRTXLogger] swizzleInstanceMethod caught NSException: %@", ex);
         return false;
     }
+}
 
-    const char *types = method_getTypeEncoding(origMethod);
-    IMP origImp = method_getImplementation(origMethod);
-    if (!types || !origImp) {
+bool swizzleInstanceMethod(Class cls, SEL origSel, IMP newImp) noexcept {
+    try {
+        return swizzleInstanceMethodImpl(cls, origSel, newImp);
+    } catch (...) {
+        NSLog(@"[MetalRTXLogger] swizzleInstanceMethod outer C++ exception");
         return false;
     }
-
-    // If inherited from a superclass, materialize on `cls` so we do not mutate sibling subclasses.
-    Class superCls = class_getSuperclass(cls);
-    Method superMethod = superCls ? class_getInstanceMethod(superCls, origSel) : nullptr;
-    if (origMethod == superMethod) {
-        class_addMethod(cls, origSel, origImp, types);
-        origMethod = class_getInstanceMethod(cls, origSel);
-    }
-
-    // Build a unique clean selector on `cls` and exchange via method_exchangeImplementations.
-    NSString *cleanSel = [[NSString stringWithUTF8String:sel_getName(origSel)]
-                          stringByReplacingOccurrencesOfString:@":" withString:@"_"];
-    NSString *swzName = [NSString stringWithFormat:@"__mrx_swz_%@_%lx",
-                         cleanSel, static_cast<unsigned long>(clsPtr)];
-    SEL swzSel = sel_registerName([swzName UTF8String]);
-    if (!class_addMethod(cls, swzSel, newImp, types)) {
-        return false;
-    }
-    Method swzMethod = class_getInstanceMethod(cls, swzSel);
-    if (!swzMethod) {
-        return false;
-    }
-
-    g_origImps[key] = origImp;
-    method_exchangeImplementations(origMethod, swzMethod);
-    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -637,50 +744,50 @@ void writeFrameDumpAsync(FrameDump &&dumpToWrite) {
     });
 }
 
-// Called with g_captureMutex held.
+// Called with captureMutex() held.
 void finalizeCaptureLocked(bool complete) {
-    if (g_captureState.load(std::memory_order_relaxed) != static_cast<int>(CaptureState::Capturing)) {
+    if (captureState().load(std::memory_order_relaxed) != static_cast<int>(CaptureState::Capturing)) {
         return;
     }
-    g_isCapturingFrame.store(false, std::memory_order_release);
-    g_captureState.store(static_cast<int>(CaptureState::Idle), std::memory_order_release);
+    isCapturingFrame().store(false, std::memory_order_release);
+    captureState().store(static_cast<int>(CaptureState::Idle), std::memory_order_release);
     g_finalizeOnNextEmptyEncoders = false;
-    g_activeEncoders.clear();
+    activeEncoders().clear();
 
-    g_currentFrame.complete = complete;
-    if (g_currentFrame.device.name.empty() && g_deviceMeta.initialized) {
-        g_currentFrame.device = g_deviceMeta;
+    currentFrame().complete = complete;
+    if (currentFrame().device.name.empty() && deviceMeta().initialized) {
+        currentFrame().device = deviceMeta();
     }
-    if (g_currentFrame.drawableWidth <= 0.0 || g_currentFrame.drawableHeight <= 0.0) {
-        g_currentFrame.drawableWidth = g_drawableWidth.load(std::memory_order_relaxed);
-        g_currentFrame.drawableHeight = g_drawableHeight.load(std::memory_order_relaxed);
+    if (currentFrame().drawableWidth <= 0.0 || currentFrame().drawableHeight <= 0.0) {
+        currentFrame().drawableWidth = drawableWidth().load(std::memory_order_relaxed);
+        currentFrame().drawableHeight = drawableHeight().load(std::memory_order_relaxed);
     }
 
-    FrameDump finished = std::move(g_currentFrame);
-    g_currentFrame = FrameDump{};
+    FrameDump finished = std::move(currentFrame());
+    currentFrame() = FrameDump{};
     writeFrameDumpAsync(std::move(finished));
 }
 
-// Called with g_captureMutex held.
+// Called with captureMutex() held.
 void startCaptureLocked(const char *reason) {
-    g_currentFrame = FrameDump{};
-    g_currentFrame.triggerReason = reason ? reason : "auto";
-    g_currentFrame.timestampEpoch = [[NSDate date] timeIntervalSince1970];
-    g_currentFrame.drawableWidth = g_drawableWidth.load(std::memory_order_relaxed);
-    g_currentFrame.drawableHeight = g_drawableHeight.load(std::memory_order_relaxed);
-    g_currentFrame.device = g_deviceMeta;
-    g_activeEncoders.clear();
+    currentFrame() = FrameDump{};
+    currentFrame().triggerReason = reason ? reason : "auto";
+    currentFrame().timestampEpoch = [[NSDate date] timeIntervalSince1970];
+    currentFrame().drawableWidth = drawableWidth().load(std::memory_order_relaxed);
+    currentFrame().drawableHeight = drawableHeight().load(std::memory_order_relaxed);
+    currentFrame().device = deviceMeta();
+    activeEncoders().clear();
     g_finalizeOnNextEmptyEncoders = false;
-    g_captureState.store(static_cast<int>(CaptureState::Capturing), std::memory_order_release);
-    g_isCapturingFrame.store(true, std::memory_order_release);
+    captureState().store(static_cast<int>(CaptureState::Capturing), std::memory_order_release);
+    isCapturingFrame().store(true, std::memory_order_release);
     updateDumpButtonTitle(@"Capturing...");
 }
 
 void onFrameBoundaryPresent() {
-    std::lock_guard<std::mutex> lock(g_captureMutex);
-    CaptureState state = static_cast<CaptureState>(g_captureState.load(std::memory_order_relaxed));
+    std::lock_guard<std::mutex> lock(captureMutex());
+    CaptureState state = static_cast<CaptureState>(captureState().load(std::memory_order_relaxed));
     if (state == CaptureState::Capturing) {
-        if (g_activeEncoders.empty()) {
+        if (activeEncoders().empty()) {
             finalizeCaptureLocked(true);
         } else {
             g_finalizeOnNextEmptyEncoders = true;
@@ -688,15 +795,15 @@ void onFrameBoundaryPresent() {
         return;
     }
 
-    if (g_manualCaptureRequested.exchange(false, std::memory_order_acq_rel)) {
-        g_captureState.store(static_cast<int>(CaptureState::Armed), std::memory_order_release);
+    if (manualCaptureRequested().exchange(false, std::memory_order_acq_rel)) {
+        captureState().store(static_cast<int>(CaptureState::Armed), std::memory_order_release);
         startCaptureLocked("manual");
         return;
     }
 
-    if (!g_autoCaptureDone.load(std::memory_order_relaxed) &&
-        g_lifetimePassCount.load(std::memory_order_relaxed) > kAutoTriggerPassThreshold) {
-        g_autoCaptureDone.store(true, std::memory_order_release);
+    if (!autoCaptureDone().load(std::memory_order_relaxed) &&
+        lifetimePassCount().load(std::memory_order_relaxed) > kAutoTriggerPassThreshold) {
+        autoCaptureDone().store(true, std::memory_order_release);
         startCaptureLocked("auto");
     }
 }
@@ -709,15 +816,15 @@ void recordDrawLocked(id encoder,
                       uint64_t instanceCount,
                       int64_t vertexStartOrBaseVertex,
                       uint64_t baseInstance) {
-    auto it = g_activeEncoders.find(reinterpret_cast<uintptr_t>((__bridge void *)encoder));
-    if (it == g_activeEncoders.end()) return;
+    auto it = activeEncoders().find(reinterpret_cast<uintptr_t>((__bridge void *)encoder));
+    if (it == activeEncoders().end()) return;
 
     ActiveEncoderState &enc = it->second;
-    if (enc.passVectorIndex >= g_currentFrame.passes.size()) return;
+    if (enc.passVectorIndex >= currentFrame().passes.size()) return;
 
-    PassSnapshot &pass = g_currentFrame.passes[enc.passVectorIndex];
+    PassSnapshot &pass = currentFrame().passes[enc.passVectorIndex];
     pass.totalDrawCalls++;
-    g_currentFrame.totalDrawCalls++;
+    currentFrame().totalDrawCalls++;
 
     if (pass.draws.size() >= kMaxRecordedDrawsPerPass) {
         return;
@@ -758,28 +865,28 @@ bool checkMetalFXScalerSupported(NSString *descriptorClassName, id<MTLDevice> de
 
 void captureDeviceMetadata(id<MTLDevice> device) {
     if (!device) return;
-    std::lock_guard<std::mutex> lock(g_captureMutex);
-    if (g_deviceMeta.initialized) return;
+    std::lock_guard<std::mutex> lock(captureMutex());
+    if (deviceMeta().initialized) return;
 
-    g_deviceMeta.initialized = true;
-    g_deviceMeta.name = fromNSString(device.name);
+    deviceMeta().initialized = true;
+    deviceMeta().name = fromNSString(device.name);
     if ([device respondsToSelector:@selector(supportsFamily:)]) {
-        g_deviceMeta.apple7 = [device supportsFamily:static_cast<MTLGPUFamily>(kGPUFamilyApple7)];
-        g_deviceMeta.apple8 = [device supportsFamily:static_cast<MTLGPUFamily>(kGPUFamilyApple8)];
-        g_deviceMeta.apple9 = [device supportsFamily:static_cast<MTLGPUFamily>(kGPUFamilyApple9)];
-        g_deviceMeta.common3 = [device supportsFamily:static_cast<MTLGPUFamily>(kGPUFamilyCommon3)];
-        g_deviceMeta.mac2 = [device supportsFamily:static_cast<MTLGPUFamily>(kGPUFamilyMac2)];
+        deviceMeta().apple7 = [device supportsFamily:static_cast<MTLGPUFamily>(kGPUFamilyApple7)];
+        deviceMeta().apple8 = [device supportsFamily:static_cast<MTLGPUFamily>(kGPUFamilyApple8)];
+        deviceMeta().apple9 = [device supportsFamily:static_cast<MTLGPUFamily>(kGPUFamilyApple9)];
+        deviceMeta().common3 = [device supportsFamily:static_cast<MTLGPUFamily>(kGPUFamilyCommon3)];
+        deviceMeta().mac2 = [device supportsFamily:static_cast<MTLGPUFamily>(kGPUFamilyMac2)];
     }
-    g_deviceMeta.metalFXSpatial = checkMetalFXScalerSupported(@"MTLFXSpatialScalerDescriptor", device);
-    g_deviceMeta.metalFXTemporal = checkMetalFXScalerSupported(@"MTLFXTemporalScalerDescriptor", device);
+    deviceMeta().metalFXSpatial = checkMetalFXScalerSupported(@"MTLFXSpatialScalerDescriptor", device);
+    deviceMeta().metalFXTemporal = checkMetalFXScalerSupported(@"MTLFXTemporalScalerDescriptor", device);
 
     NSLog(@"[MetalRTXLogger] Device: %s | Apple7=%d Apple8=%d Apple9=%d | MetalFX(Spatial=%d, Temporal=%d)",
-          g_deviceMeta.name.c_str(),
-          g_deviceMeta.apple7,
-          g_deviceMeta.apple8,
-          g_deviceMeta.apple9,
-          g_deviceMeta.metalFXSpatial,
-          g_deviceMeta.metalFXTemporal);
+          deviceMeta().name.c_str(),
+          deviceMeta().apple7,
+          deviceMeta().apple8,
+          deviceMeta().apple9,
+          deviceMeta().metalFXSpatial,
+          deviceMeta().metalFXTemporal);
 }
 
 // ---------------------------------------------------------------------------
@@ -796,12 +903,12 @@ void registerRenderEncoderClass(id<MTLRenderCommandEncoder> encoder);
 // ---------------------------------------------------------------------------
 
 void mrx_setRenderPipelineState(id self, SEL _cmd, id<MTLRenderPipelineState> state) {
-    if (g_isCapturingFrame.load(std::memory_order_acquire)) {
+    if (isCapturingFrame().load(std::memory_order_acquire)) {
         std::string label = state ? fromNSString(state.label) : std::string{};
         uint64_t hash = state ? hashPipelineState((__bridge const void *)state, label) : 0;
-        std::lock_guard<std::mutex> lock(g_captureMutex);
-        auto it = g_activeEncoders.find(reinterpret_cast<uintptr_t>((__bridge void *)self));
-        if (it != g_activeEncoders.end()) {
+        std::lock_guard<std::mutex> lock(captureMutex());
+        auto it = activeEncoders().find(reinterpret_cast<uintptr_t>((__bridge void *)self));
+        if (it != activeEncoders().end()) {
             it->second.pipelineLabel = std::move(label);
             it->second.pipelineHash = hash;
         }
@@ -811,13 +918,13 @@ void mrx_setRenderPipelineState(id self, SEL _cmd, id<MTLRenderPipelineState> st
 }
 
 void trackBufferSlot(id self, bool isVertex, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger index, bool isBytes, NSUInteger bytesLen) {
-    if (!g_isCapturingFrame.load(std::memory_order_acquire) || index >= kMaxTrackedSlots) return;
+    if (!isCapturingFrame().load(std::memory_order_acquire) || index >= kMaxTrackedSlots) return;
     uint64_t len = isBytes ? static_cast<uint64_t>(bytesLen) : (buffer ? static_cast<uint64_t>(buffer.length) : 0);
     bool bound = isBytes ? (bytesLen > 0) : (buffer != nil);
 
-    std::lock_guard<std::mutex> lock(g_captureMutex);
-    auto it = g_activeEncoders.find(reinterpret_cast<uintptr_t>((__bridge void *)self));
-    if (it == g_activeEncoders.end()) return;
+    std::lock_guard<std::mutex> lock(captureMutex());
+    auto it = activeEncoders().find(reinterpret_cast<uintptr_t>((__bridge void *)self));
+    if (it == activeEncoders().end()) return;
     BufferBinding &slot = isVertex ? it->second.vertexBuffers[index] : it->second.fragmentBuffers[index];
     slot.index = static_cast<uint32_t>(index);
     slot.length = len;
@@ -833,7 +940,7 @@ void mrx_setVertexBuffer(id self, SEL _cmd, id<MTLBuffer> buffer, NSUInteger off
 }
 
 void mrx_setVertexBuffersRange(id self, SEL _cmd, const id<MTLBuffer> __unsafe_unretained *buffers, const NSUInteger *offsets, NSRange range) {
-    if (g_isCapturingFrame.load(std::memory_order_acquire) && buffers && offsets) {
+    if (isCapturingFrame().load(std::memory_order_acquire) && buffers && offsets) {
         for (NSUInteger i = 0; i < range.length; ++i) {
             trackBufferSlot(self, true, buffers[i], offsets[i], range.location + i, false, 0);
         }
@@ -843,10 +950,10 @@ void mrx_setVertexBuffersRange(id self, SEL _cmd, const id<MTLBuffer> __unsafe_u
 }
 
 void mrx_setVertexBufferOffset(id self, SEL _cmd, NSUInteger offset, NSUInteger index) {
-    if (g_isCapturingFrame.load(std::memory_order_acquire) && index < kMaxTrackedSlots) {
-        std::lock_guard<std::mutex> lock(g_captureMutex);
-        auto it = g_activeEncoders.find(reinterpret_cast<uintptr_t>((__bridge void *)self));
-        if (it != g_activeEncoders.end() && it->second.vertexBuffers[index].bound) {
+    if (isCapturingFrame().load(std::memory_order_acquire) && index < kMaxTrackedSlots) {
+        std::lock_guard<std::mutex> lock(captureMutex());
+        auto it = activeEncoders().find(reinterpret_cast<uintptr_t>((__bridge void *)self));
+        if (it != activeEncoders().end() && it->second.vertexBuffers[index].bound) {
             it->second.vertexBuffers[index].offset = static_cast<uint64_t>(offset);
         }
     }
@@ -867,7 +974,7 @@ void mrx_setFragmentBuffer(id self, SEL _cmd, id<MTLBuffer> buffer, NSUInteger o
 }
 
 void mrx_setFragmentBuffersRange(id self, SEL _cmd, const id<MTLBuffer> __unsafe_unretained *buffers, const NSUInteger *offsets, NSRange range) {
-    if (g_isCapturingFrame.load(std::memory_order_acquire) && buffers && offsets) {
+    if (isCapturingFrame().load(std::memory_order_acquire) && buffers && offsets) {
         for (NSUInteger i = 0; i < range.length; ++i) {
             trackBufferSlot(self, false, buffers[i], offsets[i], range.location + i, false, 0);
         }
@@ -877,10 +984,10 @@ void mrx_setFragmentBuffersRange(id self, SEL _cmd, const id<MTLBuffer> __unsafe
 }
 
 void mrx_setFragmentBufferOffset(id self, SEL _cmd, NSUInteger offset, NSUInteger index) {
-    if (g_isCapturingFrame.load(std::memory_order_acquire) && index < kMaxTrackedSlots) {
-        std::lock_guard<std::mutex> lock(g_captureMutex);
-        auto it = g_activeEncoders.find(reinterpret_cast<uintptr_t>((__bridge void *)self));
-        if (it != g_activeEncoders.end() && it->second.fragmentBuffers[index].bound) {
+    if (isCapturingFrame().load(std::memory_order_acquire) && index < kMaxTrackedSlots) {
+        std::lock_guard<std::mutex> lock(captureMutex());
+        auto it = activeEncoders().find(reinterpret_cast<uintptr_t>((__bridge void *)self));
+        if (it != activeEncoders().end() && it->second.fragmentBuffers[index].bound) {
             it->second.fragmentBuffers[index].offset = static_cast<uint64_t>(offset);
         }
     }
@@ -895,7 +1002,7 @@ void mrx_setFragmentBytes(id self, SEL _cmd, const void *bytes, NSUInteger lengt
 }
 
 void trackFragmentTexture(id self, id<MTLTexture> tex, NSUInteger index) {
-    if (!g_isCapturingFrame.load(std::memory_order_acquire) || index >= kMaxTrackedSlots) return;
+    if (!isCapturingFrame().load(std::memory_order_acquire) || index >= kMaxTrackedSlots) return;
 
     TextureBinding snap;
     snap.index = static_cast<uint32_t>(index);
@@ -914,9 +1021,9 @@ void trackFragmentTexture(id self, id<MTLTexture> tex, NSUInteger index) {
         snap.bound = false;
     }
 
-    std::lock_guard<std::mutex> lock(g_captureMutex);
-    auto it = g_activeEncoders.find(reinterpret_cast<uintptr_t>((__bridge void *)self));
-    if (it == g_activeEncoders.end()) return;
+    std::lock_guard<std::mutex> lock(captureMutex());
+    auto it = activeEncoders().find(reinterpret_cast<uintptr_t>((__bridge void *)self));
+    if (it == activeEncoders().end()) return;
     it->second.fragmentTextures[index] = std::move(snap);
 }
 
@@ -927,7 +1034,7 @@ void mrx_setFragmentTexture(id self, SEL _cmd, id<MTLTexture> texture, NSUIntege
 }
 
 void mrx_setFragmentTexturesRange(id self, SEL _cmd, const id<MTLTexture> __unsafe_unretained *textures, NSRange range) {
-    if (g_isCapturingFrame.load(std::memory_order_acquire) && textures) {
+    if (isCapturingFrame().load(std::memory_order_acquire) && textures) {
         for (NSUInteger i = 0; i < range.length; ++i) {
             trackFragmentTexture(self, textures[i], range.location + i);
         }
@@ -937,8 +1044,8 @@ void mrx_setFragmentTexturesRange(id self, SEL _cmd, const id<MTLTexture> __unsa
 }
 
 void mrx_drawPrimitives(id self, SEL _cmd, MTLPrimitiveType primitiveType, NSUInteger vertexStart, NSUInteger vertexCount) {
-    if (g_isCapturingFrame.load(std::memory_order_acquire)) {
-        std::lock_guard<std::mutex> lock(g_captureMutex);
+    if (isCapturingFrame().load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(captureMutex());
         recordDrawLocked(self, false, static_cast<NSUInteger>(primitiveType), vertexCount, 0, 1, static_cast<int64_t>(vertexStart), 0);
     }
     IMP orig = getOrigImp(self, _cmd);
@@ -946,8 +1053,8 @@ void mrx_drawPrimitives(id self, SEL _cmd, MTLPrimitiveType primitiveType, NSUIn
 }
 
 void mrx_drawPrimitivesInst(id self, SEL _cmd, MTLPrimitiveType primitiveType, NSUInteger vertexStart, NSUInteger vertexCount, NSUInteger instanceCount) {
-    if (g_isCapturingFrame.load(std::memory_order_acquire)) {
-        std::lock_guard<std::mutex> lock(g_captureMutex);
+    if (isCapturingFrame().load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(captureMutex());
         recordDrawLocked(self, false, static_cast<NSUInteger>(primitiveType), vertexCount, 0, instanceCount, static_cast<int64_t>(vertexStart), 0);
     }
     IMP orig = getOrigImp(self, _cmd);
@@ -955,8 +1062,8 @@ void mrx_drawPrimitivesInst(id self, SEL _cmd, MTLPrimitiveType primitiveType, N
 }
 
 void mrx_drawPrimitivesInstBase(id self, SEL _cmd, MTLPrimitiveType primitiveType, NSUInteger vertexStart, NSUInteger vertexCount, NSUInteger instanceCount, NSUInteger baseInstance) {
-    if (g_isCapturingFrame.load(std::memory_order_acquire)) {
-        std::lock_guard<std::mutex> lock(g_captureMutex);
+    if (isCapturingFrame().load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(captureMutex());
         recordDrawLocked(self, false, static_cast<NSUInteger>(primitiveType), vertexCount, 0, instanceCount, static_cast<int64_t>(vertexStart), baseInstance);
     }
     IMP orig = getOrigImp(self, _cmd);
@@ -964,8 +1071,8 @@ void mrx_drawPrimitivesInstBase(id self, SEL _cmd, MTLPrimitiveType primitiveTyp
 }
 
 void mrx_drawIndexed(id self, SEL _cmd, MTLPrimitiveType primitiveType, NSUInteger indexCount, MTLIndexType indexType, id<MTLBuffer> indexBuffer, NSUInteger indexBufferOffset) {
-    if (g_isCapturingFrame.load(std::memory_order_acquire)) {
-        std::lock_guard<std::mutex> lock(g_captureMutex);
+    if (isCapturingFrame().load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(captureMutex());
         recordDrawLocked(self, true, static_cast<NSUInteger>(primitiveType), indexCount, static_cast<NSUInteger>(indexType), 1, 0, 0);
     }
     IMP orig = getOrigImp(self, _cmd);
@@ -973,8 +1080,8 @@ void mrx_drawIndexed(id self, SEL _cmd, MTLPrimitiveType primitiveType, NSUInteg
 }
 
 void mrx_drawIndexedInst(id self, SEL _cmd, MTLPrimitiveType primitiveType, NSUInteger indexCount, MTLIndexType indexType, id<MTLBuffer> indexBuffer, NSUInteger indexBufferOffset, NSUInteger instanceCount) {
-    if (g_isCapturingFrame.load(std::memory_order_acquire)) {
-        std::lock_guard<std::mutex> lock(g_captureMutex);
+    if (isCapturingFrame().load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(captureMutex());
         recordDrawLocked(self, true, static_cast<NSUInteger>(primitiveType), indexCount, static_cast<NSUInteger>(indexType), instanceCount, 0, 0);
     }
     IMP orig = getOrigImp(self, _cmd);
@@ -982,8 +1089,8 @@ void mrx_drawIndexedInst(id self, SEL _cmd, MTLPrimitiveType primitiveType, NSUI
 }
 
 void mrx_drawIndexedInstBase(id self, SEL _cmd, MTLPrimitiveType primitiveType, NSUInteger indexCount, MTLIndexType indexType, id<MTLBuffer> indexBuffer, NSUInteger indexBufferOffset, NSUInteger instanceCount, NSInteger baseVertex, NSUInteger baseInstance) {
-    if (g_isCapturingFrame.load(std::memory_order_acquire)) {
-        std::lock_guard<std::mutex> lock(g_captureMutex);
+    if (isCapturingFrame().load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(captureMutex());
         recordDrawLocked(self, true, static_cast<NSUInteger>(primitiveType), indexCount, static_cast<NSUInteger>(indexType), instanceCount, static_cast<int64_t>(baseVertex), baseInstance);
     }
     IMP orig = getOrigImp(self, _cmd);
@@ -991,19 +1098,19 @@ void mrx_drawIndexedInstBase(id self, SEL _cmd, MTLPrimitiveType primitiveType, 
 }
 
 void mrx_endEncoding(id self, SEL _cmd) {
-    if (g_isCapturingFrame.load(std::memory_order_acquire)) {
-        std::lock_guard<std::mutex> lock(g_captureMutex);
-        auto it = g_activeEncoders.find(reinterpret_cast<uintptr_t>((__bridge void *)self));
-        if (it != g_activeEncoders.end()) {
+    if (isCapturingFrame().load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(captureMutex());
+        auto it = activeEncoders().find(reinterpret_cast<uintptr_t>((__bridge void *)self));
+        if (it != activeEncoders().end()) {
             size_t idx = it->second.passVectorIndex;
-            if (idx < g_currentFrame.passes.size() && g_currentFrame.passes[idx].encoderLabel.empty()) {
+            if (idx < currentFrame().passes.size() && currentFrame().passes[idx].encoderLabel.empty()) {
                 NSString *lbl = [static_cast<id<MTLRenderCommandEncoder>>(self) label];
-                if (lbl) g_currentFrame.passes[idx].encoderLabel = fromNSString(lbl);
+                if (lbl) currentFrame().passes[idx].encoderLabel = fromNSString(lbl);
             }
-            g_activeEncoders.erase(it);
+            activeEncoders().erase(it);
         }
-        if ((g_finalizeOnNextEmptyEncoders && g_activeEncoders.empty()) ||
-            (g_currentFrame.passes.size() >= kMaxPassesPerFrame && g_activeEncoders.empty())) {
+        if ((g_finalizeOnNextEmptyEncoders && activeEncoders().empty()) ||
+            (currentFrame().passes.size() >= kMaxPassesPerFrame && activeEncoders().empty())) {
             finalizeCaptureLocked(g_finalizeOnNextEmptyEncoders);
         }
     }
@@ -1040,26 +1147,26 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
 
     registerRenderEncoderClass(encoder);
 
-    uint64_t passCount = g_lifetimePassCount.fetch_add(1, std::memory_order_relaxed) + 1;
+    uint64_t passCount = lifetimePassCount().fetch_add(1, std::memory_order_relaxed) + 1;
 
     // Fallback auto-trigger if presentDrawable: has not been observed after many passes.
-    if (!g_autoCaptureDone.load(std::memory_order_relaxed) &&
+    if (!autoCaptureDone().load(std::memory_order_relaxed) &&
         passCount > kAutoTriggerFallbackPassThreshold &&
-        g_captureState.load(std::memory_order_relaxed) == static_cast<int>(CaptureState::Idle)) {
-        std::lock_guard<std::mutex> lock(g_captureMutex);
-        if (!g_autoCaptureDone.load(std::memory_order_relaxed) &&
-            g_captureState.load(std::memory_order_relaxed) == static_cast<int>(CaptureState::Idle)) {
-            g_autoCaptureDone.store(true, std::memory_order_release);
+        captureState().load(std::memory_order_relaxed) == static_cast<int>(CaptureState::Idle)) {
+        std::lock_guard<std::mutex> lock(captureMutex());
+        if (!autoCaptureDone().load(std::memory_order_relaxed) &&
+            captureState().load(std::memory_order_relaxed) == static_cast<int>(CaptureState::Idle)) {
+            autoCaptureDone().store(true, std::memory_order_release);
             startCaptureLocked("auto_fallback");
         }
     }
 
-    if (g_isCapturingFrame.load(std::memory_order_acquire) && descriptor) {
-        std::lock_guard<std::mutex> lock(g_captureMutex);
-        if (g_captureState.load(std::memory_order_relaxed) == static_cast<int>(CaptureState::Capturing) &&
-            g_currentFrame.passes.size() < kMaxPassesPerFrame) {
+    if (isCapturingFrame().load(std::memory_order_acquire) && descriptor) {
+        std::lock_guard<std::mutex> lock(captureMutex());
+        if (captureState().load(std::memory_order_relaxed) == static_cast<int>(CaptureState::Capturing) &&
+            currentFrame().passes.size() < kMaxPassesPerFrame) {
             PassSnapshot pass;
-            pass.passIndex = static_cast<uint32_t>(g_currentFrame.passes.size());
+            pass.passIndex = static_cast<uint32_t>(currentFrame().passes.size());
             pass.commandBufferLabel = fromNSString([static_cast<id<MTLCommandBuffer>>(self) label]);
             pass.encoderLabel = fromNSString(encoder.label);
 
@@ -1080,12 +1187,12 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
                 captureAttachment(pass.stencilAttachment, descriptor.stencilAttachment, -1);
             }
 
-            size_t vecIdx = g_currentFrame.passes.size();
-            g_currentFrame.passes.push_back(std::move(pass));
+            size_t vecIdx = currentFrame().passes.size();
+            currentFrame().passes.push_back(std::move(pass));
 
             ActiveEncoderState state;
             state.passVectorIndex = vecIdx;
-            g_activeEncoders[reinterpret_cast<uintptr_t>((__bridge void *)encoder)] = std::move(state);
+            activeEncoders()[reinterpret_cast<uintptr_t>((__bridge void *)encoder)] = std::move(state);
         }
     }
 
@@ -1159,13 +1266,13 @@ id<CAMetalDrawable> mrx_nextDrawable(id self, SEL _cmd) {
     if (!orig) return nil;
     id<CAMetalDrawable> drawable = reinterpret_cast<id<CAMetalDrawable> (*)(id, SEL)>(orig)(self, _cmd);
     if (drawable && drawable.texture) {
-        g_drawableWidth.store(static_cast<double>(drawable.texture.width), std::memory_order_relaxed);
-        g_drawableHeight.store(static_cast<double>(drawable.texture.height), std::memory_order_relaxed);
+        drawableWidth().store(static_cast<double>(drawable.texture.width), std::memory_order_relaxed);
+        drawableHeight().store(static_cast<double>(drawable.texture.height), std::memory_order_relaxed);
     } else if (layer) {
         CGSize sz = layer.drawableSize;
         if (sz.width > 0.0 && sz.height > 0.0) {
-            g_drawableWidth.store(sz.width, std::memory_order_relaxed);
-            g_drawableHeight.store(sz.height, std::memory_order_relaxed);
+            drawableWidth().store(sz.width, std::memory_order_relaxed);
+            drawableHeight().store(sz.height, std::memory_order_relaxed);
         }
     }
     return drawable;
@@ -1177,7 +1284,7 @@ id<CAMetalDrawable> mrx_nextDrawable(id self, SEL _cmd) {
 
 void registerCAMetalLayer() {
     {
-        std::lock_guard<std::mutex> lock(g_swizzleMutex);
+        std::lock_guard<std::mutex> lock(swizzleMutex());
         if (g_cametalLayerSwizzled) return;
         g_cametalLayerSwizzled = true;
     }
@@ -1194,8 +1301,8 @@ void registerDeviceClass(id<MTLDevice> device) {
     if (!cls) return;
     uintptr_t ptr = reinterpret_cast<uintptr_t>(cls);
     {
-        std::lock_guard<std::mutex> lock(g_swizzleMutex);
-        if (!g_swizzledDeviceClasses.insert(ptr).second) return;
+        std::lock_guard<std::mutex> lock(swizzleMutex());
+        if (!swizzledDeviceClasses().insert(ptr).second) return;
     }
     swizzleInstanceMethod(cls, @selector(newCommandQueue), reinterpret_cast<IMP>(mrx_newCommandQueue));
     swizzleInstanceMethod(cls, @selector(newCommandQueueWithMaxCommandBufferCount:), reinterpret_cast<IMP>(mrx_newCommandQueueMax));
@@ -1208,8 +1315,8 @@ void registerCommandQueueClass(id<MTLCommandQueue> queue) {
     if (!cls) return;
     uintptr_t ptr = reinterpret_cast<uintptr_t>(cls);
     {
-        std::lock_guard<std::mutex> lock(g_swizzleMutex);
-        if (!g_swizzledQueueClasses.insert(ptr).second) return;
+        std::lock_guard<std::mutex> lock(swizzleMutex());
+        if (!swizzledQueueClasses().insert(ptr).second) return;
     }
     swizzleInstanceMethod(cls, @selector(commandBuffer), reinterpret_cast<IMP>(mrx_commandBuffer));
     swizzleInstanceMethod(cls, @selector(commandBufferWithUnretainedReferences), reinterpret_cast<IMP>(mrx_commandBufferUnretained));
@@ -1222,8 +1329,8 @@ void registerCommandBufferClass(id<MTLCommandBuffer> cmdBuf) {
     if (!cls) return;
     uintptr_t ptr = reinterpret_cast<uintptr_t>(cls);
     {
-        std::lock_guard<std::mutex> lock(g_swizzleMutex);
-        if (!g_swizzledCmdBufClasses.insert(ptr).second) return;
+        std::lock_guard<std::mutex> lock(swizzleMutex());
+        if (!swizzledCmdBufClasses().insert(ptr).second) return;
     }
     swizzleInstanceMethod(cls, @selector(renderCommandEncoderWithDescriptor:), reinterpret_cast<IMP>(mrx_renderCommandEncoderWithDescriptor));
     swizzleInstanceMethod(cls, @selector(presentDrawable:), reinterpret_cast<IMP>(mrx_presentDrawable));
@@ -1238,8 +1345,8 @@ void registerRenderEncoderClass(id<MTLRenderCommandEncoder> encoder) {
     if (!cls) return;
     uintptr_t ptr = reinterpret_cast<uintptr_t>(cls);
     {
-        std::lock_guard<std::mutex> lock(g_swizzleMutex);
-        if (!g_swizzledEncoderClasses.insert(ptr).second) return;
+        std::lock_guard<std::mutex> lock(swizzleMutex());
+        if (!swizzledEncoderClasses().insert(ptr).second) return;
     }
     swizzleInstanceMethod(cls, @selector(setRenderPipelineState:), reinterpret_cast<IMP>(mrx_setRenderPipelineState));
     swizzleInstanceMethod(cls, @selector(setVertexBuffer:offset:atIndex:), reinterpret_cast<IMP>(mrx_setVertexBuffer));
@@ -1373,7 +1480,7 @@ static void installDumpButtonWithRetry(int remainingAttempts) {
 // ---------------------------------------------------------------------------
 
 extern "C" void MetalRTXLoggerRequestCapture(void) {
-    g_manualCaptureRequested.store(true, std::memory_order_release);
+    manualCaptureRequested().store(true, std::memory_order_release);
     updateDumpButtonTitle(@"Armed...");
     NSLog(@"[MetalRTXLogger] Manual frame capture armed");
 }

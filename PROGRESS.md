@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
 - **Active phase:** Phase 0 — RE & Mapping
-- **Last updated:** 2026-12-23 (Prompt 002 — `xtool` Check + 1-Frame Metal Logger `.dylib` + Local IPA Injector)
+- **Last updated:** 2026-12-23 (Prompt 003 — Phase 0 Hotfix: `v0.2` C++ static-init order crash fix in `MetalRTXLogger.mm`)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -28,9 +28,21 @@
 - [x] Create `scripts/inject_dylib.py` (versioned `build/MetalRTXLogger-<version>.ipa`, warns on third-party dylibs like Hynis/CydiaSubstrate without modifying them, never USB-installs); verified `py_compile`, `--help`, and clean missing-`lief` exit
 - [x] Add `.github/workflows/build-logger.yml` (`macos-latest`, artifact upload only — no USB install) because `xtool` / `iPhoneOS.sdk` are not installed yet on Pond OS
 - [x] Write handoff log `docs/agent_logs/2026-12-23_002_gemini-helium-high_metal_logger.md`
-- [ ] Compile `MetalRTXLogger.dylib` (`arm64-apple-ios`) via GitHub Actions artifact download OR after installing `xtool` + `iPhoneOS.sdk` on Pond OS
-- [ ] Install `lief` on Pond OS and run `scripts/inject_dylib.py --ipa <clean.ipa> --dylib MetalRTXLogger.dylib --version v0.1`
-- [ ] Transfer `build/MetalRTXLogger-v0.1.ipa` via LocalSend → LiveContainer, capture `Documents/metal_frame_dump.json`, and finalize manual Phase 0 mapping notes in `docs/renderdragon_metal_map.md` (pass ordering, uniform buffer layout/bindings, vertex formats, world-vs-HUD boundaries, `mc_Entity` tagging plan)
+- [x] Compile `MetalRTXLogger.dylib` (`arm64-apple-ios`) via GitHub Actions artifact download (`MetalRTXLogger-arm64-dylib`, built in 21s on `macos-latest`)
+- [x] Install `lief` on Pond OS and run `scripts/inject_dylib.py --ipa <clean.ipa> --dylib MetalRTXLogger.dylib --version v0.1`
+- [x] Transfer `build/MetalRTXLogger-v0.1.ipa` via LocalSend → LiveContainer — dylib loaded cleanly (image index 10) and `MetalRTXLoggerInit()` ran, but aborted inside `swizzleInstanceMethod` (`std::__1::__throw_overflow_error` → `std::__1::__next_prime` while inserting `mrx_nextDrawable` into uninitialized global `g_origImps`; fixed in Prompt 003 / `v0.2`)
+- [ ] Transfer `build/MetalRTXLogger-v0.2.ipa` via LocalSend → LiveContainer, capture `Documents/metal_frame_dump.json`, and finalize manual Phase 0 mapping notes in `docs/renderdragon_metal_map.md` (pass ordering, uniform buffer layout/bindings, vertex formats, world-vs-HUD boundaries, `mc_Entity` tagging plan)
+
+### Prompt 003 — Phase 0 Hotfix: `v0.2` static-init-order crash fix
+
+- [x] Audit all file-scope / namespace-scope globals in `runtime/Sources/MetalRTXLogger/MetalRTXLogger.mm` (`g_origImps`, swizzled-class sets, mutexes, capture atomics, `DeviceMetadata`, `FrameDump`, `g_activeEncoders`)
+- [x] Replace every non-trivial C++ global (`std::mutex`, `std::unordered_map`, `std::unordered_set`, `std::atomic`, `std::string`/`std::vector`-bearing structs) with function-local heap-allocated singleton accessors — zero dynamic C++ global constructors remain; only trivially initialized `bool`/pointer/`__weak` globals stay at file scope
+- [x] Harden `getOrigImp` and `swizzleInstanceMethod` with `noexcept`, C++ `try/catch (...)` + Objective-C `@try/@catch`, thread-safe lookup/insert under `swizzleMutex()`, and safe failure if recording `origImp` throws
+- [x] Local static verification: delimiters balanced (`{}` 232/232, `()` 1081/1081, `[]` 119/119), no remaining old global identifiers or file-scope `std::` variable declarations, host `clang++` singleton assembly emitted `0` `global_var_init`/`cxx_global` symbols, `__weak` global emitted plain BSS `.quad 0`; `scripts/inject_dylib.py` and `.github/workflows/build-logger.yml` untouched
+- [x] Write handoff log `docs/agent_logs/2026-12-23_003_deepseek-v4.1-flash-free_fix_static_init.md`
+- [ ] Push `main` so `.github/workflows/build-logger.yml` rebuilds `MetalRTXLogger-arm64-dylib` from the `v0.2` source
+- [ ] Inject `build/MetalRTXLogger-v0.2.ipa` via `scripts/inject_dylib.py --version v0.2`
+- [ ] Transfer `build/MetalRTXLogger-v0.2.ipa` via LocalSend → LiveContainer, confirm `MetalRTXLoggerInit()` passes `registerCAMetalLayer()`, and capture `Documents/metal_frame_dump.json`
 
 ## Phase 1 — Runtime Containment & Instrumentation (PLANNED)
 
@@ -79,11 +91,12 @@
 - **Host syntax check limit:** `fishhook.c` fails on Linux host clang as expected (`fatal error: 'mach/mach.h' file not found`) because Darwin/iOS SDK headers are not installed. Both C headers passed `clang -fsyntax-only`, `scripts/inject_dylib.py` passed `py_compile`, `.github/workflows/build-logger.yml` passed `yaml.safe_load`, and `MetalRTXLogger.mm` passed delimiter/forbidden-token checks. Full `arm64-apple-ios` compilation awaits CI or `xtool` + `iPhoneOS.sdk`.
 - `Terrain*` pattern matches **0** materials in MCPE 26.70 — terrain chunk materials are named `RenderChunk*` (selected). `UI*`: 6, `Water*`: 3, `Sky*`: 2, `Clouds*`: 2, `Actor*`: 22, `RenderChunk*`: 5; 40 selected of 158 total `.material.bin` files.
 - `pip` is not installed on Pond OS Python 3.14 and `ensurepip` is blocked by PEP 668; `lazurite` was installed into `~/.local` via a temporary venv pip. `~/.local/bin` is not on default PATH; the script resolves `lazurite` automatically.
-- Device-side validation requires transferring the versioned `.ipa` from `build/` via LocalSend to LiveContainer on the target iPad/iPhone.
+- **Device-side validation requires transferring the versioned `.ipa` from `build/` via LocalSend to LiveContainer on the target iPad/iPhone.**
+- **Resolved `v0.1` LiveContainer crash (Prompt 003):** `MetalRTXLoggerInit()` accessed global `std::unordered_map g_origImps` before its C++ constructor on iPad15,7 / A16 / iPadOS 27.4 Beta / LiveContainer 3.8.0; `v0.2` removes all non-trivial C++ file-scope globals via lazy heap singletons and wraps swizzle lookup/insert in exception-safe `noexcept` helpers. Rebuild + device retest pending.
 
 ## Exact Next Step
 
-**Prompt 003 — Compile `MetalRTXLogger.dylib`, inject `v0.1` IPA, and analyze first `metal_frame_dump.json`:**
-1. Push `main` and run `.github/workflows/build-logger.yml` (or install `xtool` + `iPhoneOS.sdk` on Pond OS) to obtain `MetalRTXLogger.dylib` (`arm64`).
-2. Install `lief` on Pond OS and run `python3 scripts/inject_dylib.py --ipa <input.ipa> --dylib <MetalRTXLogger.dylib> --version v0.1` to produce `build/MetalRTXLogger-v0.1.ipa`.
-3. Transfer via **LocalSend → LiveContainer**, retrieve `Documents/metal_frame_dump.json`, and complete `docs/renderdragon_metal_map.md` Sections 2–6. Do **not** add speculative RenderDragon/Vibrant Visuals hooks.
+**Prompt 004 — Rebuild and device-test `MetalRTXLogger` `v0.2`:**
+1. Push `main` and let `.github/workflows/build-logger.yml` produce `MetalRTXLogger-arm64-dylib` from the `v0.2` commit; download `MetalRTXLogger.dylib`.
+2. Run `python3 scripts/inject_dylib.py --ipa <input.ipa> --dylib <MetalRTXLogger.dylib> --version v0.2` to produce `build/MetalRTXLogger-v0.2.ipa`.
+3. Transfer via **LocalSend → LiveContainer**, confirm init completes past `registerCAMetalLayer()`, pull `Documents/metal_frame_dump.json`, and complete `docs/renderdragon_metal_map.md` Sections 2–6. Do **not** add speculative RenderDragon/Vibrant Visuals hooks.
