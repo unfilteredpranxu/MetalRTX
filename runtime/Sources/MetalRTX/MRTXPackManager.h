@@ -21,7 +21,7 @@ void MRTXSessionLogAppend(NSString *text);
 }
 #endif
 
-// Universal Native Metal `.mclpack` Loader, MRT Ping-Pong Pool, LUT Loader & Async Compiler (v0.5.3).
+// Universal Native Metal `.mclpack` Loader, MRT Ping-Pong Pool, LUT Loader & Async Compiler (v0.5.4).
 // ARC-safety rule: NO @property names starting with copy/new/alloc/mutableCopy + [A-Z].
 
 @interface MRTXLUTInfo : NSObject

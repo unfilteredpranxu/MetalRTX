@@ -322,7 +322,7 @@ def load_pack_contents(input_path: str | Path) -> PackContents:
                 DeferredPass(
                     name=f"{dim}/{stem}",
                     rel_path=rel,
-                    reason=f"Deferred dimension pack ({dim} / {dim_label}) — Overworld world0 only in Studio v0.4.2",
+                    reason=f"Deferred dimension pack ({dim} / {dim_label}) — Overworld world0 only in Studio v0.4.3",
                 )
             )
 

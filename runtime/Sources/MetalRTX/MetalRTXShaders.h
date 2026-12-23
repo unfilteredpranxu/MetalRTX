@@ -3,7 +3,7 @@
 
 #include <cstdint>
 
-// Embedded Metal Shading Language (MSL) pipelines for MetalRTX v0.5.3.
+// Embedded Metal Shading Language (MSL) pipelines for MetalRTX v0.5.4.
 // Compiled once on-device via newLibraryWithSource: and cached in MTLBinaryArchive.
 // Strictly TBDR-friendly: full-screen triangle, zero ShaderWrite compute barriers,
 // zero raw blit-to-drawable, all working textures are Private (RenderTarget | ShaderRead).
@@ -48,7 +48,7 @@ struct MRTXFrameUniforms {
 static_assert(sizeof(MRTXFrameUniforms) == 368, "MRTXFrameUniforms must stay 368 bytes");
 
 // Extended live lighting, weather, and camera matrix block bound at [[buffer(1)]]
-// for MetalRTX v0.5.3 shaders (leaves [[buffer(0)]] 368-byte ABI untouched).
+// for MetalRTX v0.5.4 shaders (leaves [[buffer(0)]] 368-byte ABI untouched).
 struct MRTXExtendedUniforms {
     float gbufferProjection[16];
     float gbufferProjectionInverse[16];
@@ -244,10 +244,15 @@ fragment float4 mrtx_copy_fs(
         isfinite(c.b) ? max(c.b, 0.0) : 0.0
     );
     if (u.fogIntensity > 0.5) {
-        c *= max(u.exposure, 0.01);
+        c *= max(u.exposure, 0.005);
         if (u.vignetteSharpen > 0.5) {
             float peak = max(c.r, max(c.g, c.b));
-            if (peak > 1.0) {
+            if (peak > 20.0) {
+                // Extreme HDR (e.g. SEUS-v11 10,802x): compress via smooth log/ACES rolloff
+                // so bright daylight retains color & contrast instead of clipping flat white.
+                c = log2(1.0 + c) / max(log2(1.0 + peak), 1.0);
+                c = pow(clamp(c, 0.0, 1.0), float3(1.0 / 1.4));
+            } else if (peak > 1.0) {
                 // Smooth ACES-style HDR shoulder compression (leaves LDR [0..1] untouched).
                 c = clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0);
             }

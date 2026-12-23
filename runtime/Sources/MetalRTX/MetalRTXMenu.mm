@@ -1,4 +1,4 @@
-// MetalRTXMenu.mm — Lightweight v0.5.3 iOS/iPadOS UI for MetalRTX.
+// MetalRTXMenu.mm — Lightweight v0.5.4 iOS/iPadOS UI for MetalRTX.
 // Plain UIKit controls only (zero blur views, zero system popup menus),
 // draggable "MRTX · FPS" capsule pill, inline collapsible pack switcher,
 // horizontally scrollable profile bar, live v0.5 telemetry footer,
@@ -12,8 +12,8 @@
 #import <UIKit/UIKit.h>
 #import <os/lock.h>
 
-static NSString *const kMRTXVersionBanner = @"MetalRTX v0.5.3";
-static NSString *const kMRTXVersionBadge  = @"v0.5.3";
+static NSString *const kMRTXVersionBanner = @"MetalRTX v0.5.4";
+static NSString *const kMRTXVersionBadge  = @"v0.5.4";
 
 static os_unfair_lock g_settingsLock = OS_UNFAIR_LOCK_INIT;
 static MetalRTXSettingsSnapshot g_settings = {
@@ -153,7 +153,7 @@ extern "C" void MetalRTXMenuLoadSettings(void) {
                     g_settings.timeOverride = (to >= 0 && to <= 3) ? (int)to : 0;
                 }
                 if ([ud objectForKey:kKeyPackExposureGain]) {
-                    g_settings.packExposureGain = clampf([ud floatForKey:kKeyPackExposureGain], 0.10f, 2.50f);
+                    g_settings.packExposureGain = clampf([ud floatForKey:kKeyPackExposureGain], 0.01f, 2.50f);
                 }
                 if ([ud objectForKey:kKeyPackSoftTonemap]) {
                     g_settings.packSoftTonemap = [ud boolForKey:kKeyPackSoftTonemap];
@@ -1214,7 +1214,7 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     // Global exposure/gain & soft tonemap for converted HDR .mclpack packs (e.g. SEUS v11).
     UILabel *packExpVal = nil;
     UIView *packExpRow = [self makeSliderRowWithTitle:@"Pack Exposure"
-                                                  min:0.10f max:2.50f value:s.packExposureGain isInt:NO
+                                                  min:0.01f max:2.50f value:s.packExposureGain isInt:NO
                                                action:@selector(onPackExposureChanged:) tag:0
                                            outValueLb:&packExpVal];
     self.packExposureValueLabel = packExpVal;
@@ -1574,7 +1574,7 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
 }
 
 - (void)onPackExposureChanged:(UISlider *)sender {
-    float v = clampf(sender.value, 0.10f, 2.50f);
+    float v = clampf(sender.value, 0.01f, 2.50f);
     os_unfair_lock_lock(&g_settingsLock);
     g_settings.packExposureGain = v;
     saveSettingsLocked(&g_settings);

@@ -1,4 +1,4 @@
-// MetalRTX.mm — Phase 1+2 Custom Metal Runtime, 8-Target MRT Pool, LUT Loader, Live Lighting/Weather & Session GPU Probe (v0.5.3)
+// MetalRTX.mm — Phase 1+2 Custom Metal Runtime, 8-Target MRT Pool, LUT Loader, Live Lighting/Weather & Session GPU Probe (v0.5.4)
 //
 // Features:
 //   - Zero Vibrant Visuals dependency.
@@ -82,6 +82,7 @@
 @property (nonatomic, strong) id<MTLTexture> gbufNormalWaterTex; // colortex1 (RGBA16Float normal + water mask)
 @property (nonatomic, strong) id<MTLTexture> shadowWhiteTex;     // 1x1 RGBA16Float (1.0,1.0,1.0,1.0) unshadowed daylight
 @property (nonatomic, strong) id<MTLTexture> depthWhiteTex;      // 1x1 R32Float (1.0) far-plane fallback
+@property (nonatomic, strong) id<MTLTexture> noise256Tex;        // 256x256 RGBA8Unorm procedural noise fallback
 @property (nonatomic, strong) id<MTLTexture> bloomA; // half res (RGBA16Float)
 @property (nonatomic, strong) id<MTLTexture> bloomB; // quarter res (RGBA16Float)
 @property (nonatomic, strong) id<MTLTexture> bloomC; // eighth res (RGBA16Float)
@@ -855,6 +856,32 @@ BOOL ensurePostProcessPipelines(id<MTLDevice> device, MTLPixelFormat outputColor
                 res.depthWhiteTex = dw;
             }
         }
+        if (!res.noise256Tex) {
+            const NSUInteger nSize = 256;
+            MTLTextureDescriptor *nd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                          width:nSize
+                                                                                         height:nSize
+                                                                                      mipmapped:NO];
+            nd.storageMode = MTLStorageModeShared;
+            nd.usage = MTLTextureUsageShaderRead;
+            id<MTLTexture> nt = [device newTextureWithDescriptor:nd];
+            if (nt) {
+                std::vector<uint8_t> pixels(nSize * nSize * 4);
+                uint32_t rng = 0x9E3779B9u;
+                for (size_t i = 0; i < pixels.size(); ++i) {
+                    rng ^= (rng << 13);
+                    rng ^= (rng >> 17);
+                    rng ^= (rng << 5);
+                    pixels[i] = static_cast<uint8_t>(rng & 0xFFu);
+                }
+                [nt replaceRegion:MTLRegionMake2D(0, 0, nSize, nSize)
+                      mipmapLevel:0
+                        withBytes:pixels.data()
+                      bytesPerRow:nSize * 4];
+                nt.label = @"MRTX_ProceduralNoise256";
+                res.noise256Tex = nt;
+            }
+        }
 
         if (res.kawaseUpPSO && (!res.compositePSO || !res.quadCopyPSO || !res.rgba16fCopyPSO || !res.depthCopyPSO || !res.normalWaterPSO || !res.synthGBufferPSO || res.psoColorFormat != outputColorFormat)) {
             res.compositePSO = buildFullscreenPSO(res, vs, @"mrtx_composite_fs", outputColorFormat, @"MRTX_Composite", &addedToArchive, &psoErr);
@@ -1371,22 +1398,40 @@ void populateFrameAndExtendedUniforms(const ActiveWorldFrame &frame,
     const float guaranteedTime = resolveGuaranteedFrameTime(frame);
     const uint32_t fc = frameCounter().fetch_add(1, std::memory_order_relaxed);
 
-    // 1. Camera Projection & ModelView matrices (always valid & invertible).
+    // 1. Camera Projection & ModelView matrices (strictly validated; never pass rotated/singular ViewProj).
+    auto isValidProjection = [](const float m[16]) -> bool {
+        return std::isfinite(m[0]) && std::isfinite(m[5]) && std::isfinite(m[11]) &&
+               m[0] > 0.35f && m[0] < 4.0f &&
+               m[5] > 0.35f && m[5] < 4.0f &&
+               std::fabs(m[11]) > 0.01f;
+    };
+    auto isValidOrthonormal3x3 = [](const float b[9]) -> bool {
+        for (int i = 0; i < 9; ++i) {
+            if (!std::isfinite(b[i])) return false;
+        }
+        auto lenSq = [](const float *r) { return r[0]*r[0] + r[1]*r[1] + r[2]*r[2]; };
+        auto dot3 = [](const float *a, const float *b2) { return a[0]*b2[0] + a[1]*b2[1] + a[2]*b2[2]; };
+        const float *r0 = &b[0], *r1 = &b[3], *r2 = &b[6];
+        float l0 = lenSq(r0), l1 = lenSq(r1), l2 = lenSq(r2);
+        return (l0 > 0.85f && l0 < 1.15f && l1 > 0.85f && l1 < 1.15f && l2 > 0.85f && l2 < 1.15f &&
+                std::fabs(dot3(r0, r1)) < 0.08f && std::fabs(dot3(r0, r2)) < 0.08f && std::fabs(dot3(r1, r2)) < 0.08f);
+    };
+
     float proj[16];
     float projInv[16];
-    if (frame.hasLiveMatrices) {
+    if (frame.hasLiveMatrices && isValidProjection(frame.liveViewProj)) {
         std::memcpy(proj, frame.liveViewProj, sizeof(proj));
         std::memcpy(projInv, frame.liveInvViewProj, sizeof(projInv));
     } else {
         constexpr float kFovY70Rad = 70.0f * (3.14159265358979323846f / 180.0f);
-        makePerspectiveMatrix4x4(kFovY70Rad, aspect, nearZ, farZ, frame.isDepthReversed, proj);
+        makePerspectiveMatrix4x4(kFovY70Rad, aspect, 0.05f, 256.0f, frame.isDepthReversed, proj);
         if (!invertMatrix4x4(proj, projInv)) setIdentity4x4(projInv);
     }
 
     float mv[16];
     float mvInv[16];
     setIdentity4x4(mv);
-    if (frame.hasLiveCamBasis) {
+    if (frame.hasLiveCamBasis && isValidOrthonormal3x3(frame.liveCamBasis)) {
         mv[0] = frame.liveCamBasis[0]; mv[1] = frame.liveCamBasis[3]; mv[2]  = frame.liveCamBasis[6];
         mv[4] = frame.liveCamBasis[1]; mv[5] = frame.liveCamBasis[4]; mv[6]  = frame.liveCamBasis[7];
         mv[8] = frame.liveCamBasis[2]; mv[9] = frame.liveCamBasis[5]; mv[10] = frame.liveCamBasis[8];
@@ -1582,10 +1627,13 @@ id<MTLTexture> resolvePackInputTexture(NSString *inputName,
         return [[MRTXPackManager shared] resolveLUTForCompiledPack:pack samplerName:sname prefer3D:NO] ?: res.worldColor;
     }
     NSString *lowIn = inputName.lowercaseString;
-    if ([lowIn isEqualToString:@"noisetex"]) {
+    if ([lowIn isEqualToString:@"noisetex"] || [lowIn isEqualToString:@"noise"]) {
         id<MTLTexture> lut = [[MRTXPackManager shared] resolveLUTForCompiledPack:pack samplerName:@"noisetex" prefer3D:NO];
+        if (!lut || lut == pack.fallbackLUT2D) {
+            lut = [[MRTXPackManager shared] resolveLUTForCompiledPack:pack samplerName:@"noise" prefer3D:NO];
+        }
         if (lut && lut != pack.fallbackLUT2D) return lut;
-        return res.shadowWhiteTex ?: res.worldColor;
+        return res.noise256Tex ?: res.shadowWhiteTex ?: res.worldColor;
     }
     // Unshadowed daylight (1.0) fallback for shadow maps & shadowcolor (NEVER bind 0.0 black!).
     if ([lowIn isEqualToString:@"shadowtex0"] || [lowIn isEqualToString:@"shadowtex1"] ||
@@ -3325,7 +3373,7 @@ static void MetalRTXInit(void) {
             NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier] ?: @"unknown";
             NSString *appVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?";
             NSString *banner = [NSString stringWithFormat:
-                @"=== MetalRTX v0.5.3 Session Log ===\n"
+                @"=== MetalRTX v0.5.4 Session Log ===\n"
                 @"Started: %@\n"
                 @"Device:  %@\n"
                 @"iOS:     %ld.%ld.%ld\n"
@@ -3356,7 +3404,7 @@ static void MetalRTXInit(void) {
                 }
             };
             int rc = rebind_symbols(rebs, 1);
-            NSLog(@"[MetalRTX v0.5.3] initialized (fishhook rc=%d)", rc);
+            NSLog(@"[MetalRTX v0.5.4] initialized (fishhook rc=%d)", rc);
 
             MetalRTXMenuInstallWithRetry(15, MetalRTXRequestFrameDump, getActiveMetalDevice);
         }

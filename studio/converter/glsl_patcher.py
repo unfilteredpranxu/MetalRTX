@@ -1397,7 +1397,7 @@ def patch_fragment_pass(
     # Assemble final Vulkan GLSL 450 source.
     header_parts: list[str] = [
         "#version 450",
-        f"// Patched by MetalRTX Studio v0.4.2 (pass: {pass_name}, source GLSL: {source_version}, target: {runtime_target})",
+        f"// Patched by MetalRTX Studio v0.4.3 (pass: {pass_name}, source GLSL: {source_version}, target: {runtime_target})",
         "",
         "// Standard Iris / OptiFine built-in preprocessor macros",
         "#ifndef MC_VERSION",

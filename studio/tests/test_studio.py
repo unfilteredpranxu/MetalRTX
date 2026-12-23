@@ -322,7 +322,7 @@ class EndToEndConversionTests(unittest.TestCase):
         comp_v04 = (Path(res_v04.output_dir) / "shaders" / "composite.metal").read_text(encoding="utf-8")
         self.assertIn("fragment float4 mrtx_composite_fs(", comp_v04)
         self.assertNotIn("[[color(", comp_v04)
-        self.assertIn("return float4(out.", comp_v04)
+        self.assertIn("return _mrtx_finite4(float4(out.", comp_v04)
 
     def test_auto_repair_loop_and_lut_metadata(self) -> None:
         from studio.converter.auto_repair import repair_glsl_errors
@@ -490,7 +490,7 @@ class EndToEndConversionTests(unittest.TestCase):
             self.assertTrue(res.success, f"{zp.name} failed: {res.validation.errors} / {res.report['passes']}")
             self.assertEqual(res.validation.error_count if hasattr(res.validation, "error_count") else len(res.validation.errors), 0)
             self.assertEqual(res.manifest["device_target"]["id"], target)
-            self.assertEqual(res.report["studio_version"], "0.4.2")
+            self.assertEqual(res.report["studio_version"], "0.4.3")
             self.assertEqual(res.manifest["runtime_target"], "v0.5")
 
             if "MakeUp" in zp.name:
@@ -674,6 +674,8 @@ class EndToEndConversionTests(unittest.TestCase):
         final_msl = (Path(res.output_dir) / "shaders" / "final.metal").read_text(encoding="utf-8")
         self.assertIn("_mrtx_tex_colortex1", final_msl)
         self.assertNotIn("_mrtx_unused_tex_colortex1", final_msl)
+        self.assertIn("_mrtx_finite4(", final_msl)
+        self.assertIn("_mrtx_powr(", final_msl)
 
         # 2. Verify validator rejects constant-black final.metal with 0 used texture inputs.
         bad_dir = self.tmpdir / "bad_black_final"
@@ -699,6 +701,31 @@ class EndToEndConversionTests(unittest.TestCase):
         val = validate_mclpack(bad_dir)
         self.assertFalse(val.passed)
         self.assertTrue(any("0 used texture inputs" in e or "constant black" in e for e in val.errors), val.errors)
+
+
+    def test_safe_math_wrappers_and_finite_return_sanitizer(self) -> None:
+        pack_root = self.tmpdir / "nan_math_pack"
+        (pack_root / "shaders").mkdir(parents=True)
+        (pack_root / "shaders" / "final.fsh").write_text(
+            "#version 120\n"
+            "uniform sampler2D colortex0;\n"
+            "varying vec2 texcoord;\n"
+            "void main() {\n"
+            "    vec3 c = texture2D(colortex0, texcoord).rgb;\n"
+            "    c = pow(c - vec3(0.5), vec3(0.25)) + vec3(sqrt(c.r - 0.5)) + normalize(c - c);\n"
+            "    gl_FragData[0] = vec4(c, 1.0);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        res = convert_pack(pack_root, self.tmpdir / "out_nan", make_zip=False, enable_spirv_opt=True)
+        self.assertTrue(res.success, f"Conversion failed: {res.validation.errors}")
+        msl = (Path(res.output_dir) / "shaders" / "final.metal").read_text(encoding="utf-8")
+        self.assertIn("static inline float4 _mrtx_finite4(", msl)
+        self.assertIn("static inline float3 _mrtx_powr(", msl)
+        self.assertIn("_mrtx_powr(", msl)
+        self.assertIn("_mrtx_sqrt(", msl)
+        self.assertIn("_mrtx_norm(", msl)
+        self.assertIn("return _mrtx_finite4(", msl)
 
 
 class WebServerTests(unittest.TestCase):
@@ -728,7 +755,7 @@ class WebServerTests(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             health = json.loads(resp.read().decode("utf-8"))
             self.assertTrue(health["toolchain"]["ready"])
-            self.assertEqual(health["studio_version"], "0.4.2")
+            self.assertEqual(health["studio_version"], "0.4.3")
             self.assertIn("glslang_version", health["toolchain"])
             self.assertEqual(len(health["device_targets"]), 3)
             self.assertEqual(health["runtime_targets"], ["v0.5", "v0.4"])

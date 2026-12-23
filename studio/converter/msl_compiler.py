@@ -34,6 +34,45 @@ static inline float4 mrtx_read_depth(depth2d<float> d, uint2 coord) {
 }
 """.strip()
 
+_SAFE_MATH_HELPERS_MSL = """
+static inline float4 _mrtx_finite4(float4 v) {
+    return select(v, float4(0.0, 0.0, 0.0, 1.0), isnan(v) | isinf(v));
+}
+static inline float  _mrtx_powr(float a, float b)   { return pow(max(a, 1e-5f), b); }
+static inline float2 _mrtx_powr(float2 a, float2 b) { return pow(max(a, float2(1e-5f)), b); }
+static inline float3 _mrtx_powr(float3 a, float3 b) { return pow(max(a, float3(1e-5f)), b); }
+static inline float4 _mrtx_powr(float4 a, float4 b) { return pow(max(a, float4(1e-5f)), b); }
+static inline float2 _mrtx_powr(float2 a, float b)  { return pow(max(a, float2(1e-5f)), float2(b)); }
+static inline float3 _mrtx_powr(float3 a, float b)  { return pow(max(a, float3(1e-5f)), float3(b)); }
+static inline float4 _mrtx_powr(float4 a, float b)  { return pow(max(a, float4(1e-5f)), float4(b)); }
+static inline float  _mrtx_sqrt(float x)   { return sqrt(max(x, 0.0f)); }
+static inline float2 _mrtx_sqrt(float2 x)  { return sqrt(max(x, float2(0.0f))); }
+static inline float3 _mrtx_sqrt(float3 x)  { return sqrt(max(x, float3(0.0f))); }
+static inline float4 _mrtx_sqrt(float4 x)  { return sqrt(max(x, float4(0.0f))); }
+static inline float  _mrtx_rsqrt(float x)  { return rsqrt(max(x, 1e-8f)); }
+static inline float2 _mrtx_rsqrt(float2 x) { return rsqrt(max(x, float2(1e-8f))); }
+static inline float3 _mrtx_rsqrt(float3 x) { return rsqrt(max(x, float3(1e-8f))); }
+static inline float4 _mrtx_rsqrt(float4 x) { return rsqrt(max(x, float4(1e-8f))); }
+static inline float2 _mrtx_norm(float2 v) { float l = dot(v, v); return (isfinite(l) && l > 1e-8f) ? (v * rsqrt(l)) : float2(0.0f); }
+static inline float3 _mrtx_norm(float3 v) { float l = dot(v, v); return (isfinite(l) && l > 1e-8f) ? (v * rsqrt(l)) : float3(0.0f, 0.0f, 1.0f); }
+static inline float4 _mrtx_norm(float4 v) { float l = dot(v, v); return (isfinite(l) && l > 1e-8f) ? (v * rsqrt(l)) : float4(0.0f, 0.0f, 0.0f, 1.0f); }
+""".strip()
+
+
+def _rewrite_safe_math(code: str) -> str:
+    """Replace Metal math ops that yield NaN on negative/zero inputs with safe inline helpers."""
+    code = re.sub(r"\bfast::powr\s*\(", "_mrtx_powr(", code)
+    code = re.sub(r"(?<![A-Za-z0-9_:])powr\s*\(", "_mrtx_powr(", code)
+    code = re.sub(r"\bfast::inversesqrt\s*\(", "_mrtx_rsqrt(", code)
+    code = re.sub(r"(?<![A-Za-z0-9_:])inversesqrt\s*\(", "_mrtx_rsqrt(", code)
+    code = re.sub(r"\bfast::rsqrt\s*\(", "_mrtx_rsqrt(", code)
+    code = re.sub(r"(?<![A-Za-z0-9_:])rsqrt\s*\(", "_mrtx_rsqrt(", code)
+    code = re.sub(r"\bfast::sqrt\s*\(", "_mrtx_sqrt(", code)
+    code = re.sub(r"(?<![A-Za-z0-9_:])sqrt\s*\(", "_mrtx_sqrt(", code)
+    code = re.sub(r"\bfast::normalize\s*\(", "_mrtx_norm(", code)
+    code = re.sub(r"(?<![A-Za-z0-9_:])normalize\s*\(", "_mrtx_norm(", code)
+    return code
+
 
 @dataclass
 class ToolchainInfo:
@@ -378,7 +417,7 @@ def _normalize_function_signature(
             assign_lines = [f"{MRTX_MRT_STRUCT_NAME} _mrtx_mrt_out;"]
             for sl, ft, fn in color_fields:
                 promoted = _promote_to_float4(f"{out_var_name}.{fn}", ft)
-                assign_lines.append(f"_mrtx_mrt_out.color{sl} = {promoted};")
+                assign_lines.append(f"_mrtx_mrt_out.color{sl} = _mrtx_finite4({promoted});")
             assign_lines.append("return _mrtx_mrt_out;")
             mrt_ret_block = "{\n        " + "\n        ".join(assign_lines) + "\n    }"
             body = re.sub(rf"\breturn\s+{re.escape(out_var_name)}\s*;", mrt_ret_block, body)
@@ -391,7 +430,7 @@ def _normalize_function_signature(
 
             if has_out_member_refs and out_struct_m:
                 keep_main0_out_struct = True
-                ret_expr = f"return {_promote_to_float4(f'{out_var_name}.{primary_field}', primary_type)};"
+                ret_expr = f"return _mrtx_finite4({_promote_to_float4(f'{out_var_name}.{primary_field}', primary_type)});"
                 body = re.sub(rf"\breturn\s+{re.escape(out_var_name)}\s*;", ret_expr, body)
             else:
                 zero_expr = f"{primary_type}(0.0)"
@@ -401,8 +440,16 @@ def _normalize_function_signature(
                     body,
                 )
                 body = re.sub(rf"\b{re.escape(out_var_name)}\.{re.escape(primary_field)}\b", "_mrtx_out0", body)
-                ret_expr = f"return {_promote_to_float4('_mrtx_out0', primary_type)};"
+                ret_expr = f"return _mrtx_finite4({_promote_to_float4('_mrtx_out0', primary_type)});"
                 body = re.sub(rf"\breturn\s+{re.escape(out_var_name)}\s*;", ret_expr, body)
+
+    # Also sanitize any direct `return <expr>;` on float4 fragment entry points not returning _mrtx_mrt_out.
+    if not is_mrt:
+        body = re.sub(
+            r"\breturn\s+(?!_mrtx_finite4\b|_mrtx_mrt_out\b)([^;]+);",
+            lambda rm: f"return _mrtx_finite4({rm.group(1).strip()});",
+            body,
+        )
 
     # Rewrite per-texture SPIRV-Cross Smplr aliases -> shared runtime linear/nearest samplers.
     for old_s, new_s in sampler_rewrites.items():
@@ -411,6 +458,9 @@ def _normalize_function_signature(
     # Rewrite depth0 sample/read calls to return float4 via helper so swizzles work identically.
     if depth0_var_names:
         body = _rewrite_depth0_samples(body, depth0_var_names)
+
+    # Rewrite NaN-prone Metal math calls (powr/sqrt/rsqrt/inversesqrt/normalize) in fragment body.
+    body = _rewrite_safe_math(body)
 
     # Inject `float4 gl_FragCoord = in.position;` as the first line(s) of the fragment body.
     if pos_inject_lines:
@@ -422,8 +472,8 @@ def _normalize_function_signature(
     new_frag = f"fragment {frag_ret_type} {frag_name}(\n    {sig_params}\n) {{{body}}}"
 
     # Remove old main0_in / MRTXFrameUniforms / main0; preserve or strip main0_out safely.
-    head = msl[: m.start()]
-    tail = msl[body_close + 1 :]
+    head = _rewrite_safe_math(msl[: m.start()])
+    tail = _rewrite_safe_math(msl[body_close + 1 :])
     combined = head + "\n" + new_frag + "\n" + tail
     combined = _strip_struct_block(combined, "main0_in")
     if keep_main0_out_struct:
@@ -439,7 +489,7 @@ def _normalize_function_signature(
     combined = _rewrite_custom_params_vec(combined)
 
     preamble_parts = [
-        f"// Generated by MetalRTX Studio v0.4.2 — Pass: {patch.pass_name} (target: {runtime_target})",
+        f"// Generated by MetalRTX Studio v0.4.3 — Pass: {patch.pass_name} (target: {runtime_target})",
         "// Target: Apple Silicon iOS/iPadOS Metal 2.4 (full float precision preserved)",
         "#include <metal_stdlib>",
         "#include <simd/simd.h>",
@@ -448,6 +498,8 @@ def _normalize_function_signature(
         MRTX_FRAME_UNIFORMS_MSL,
         "",
         MRTX_FULLSCREEN_VS_MSL,
+        "",
+        _SAFE_MATH_HELPERS_MSL,
     ]
     if mrt_struct_decl:
         preamble_parts.extend(["", mrt_struct_decl])

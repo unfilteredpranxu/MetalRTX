@@ -1,5 +1,5 @@
 // MRTXPackManager.mm — Universal Native Metal `.mclpack` Loader, 8-Target MRT Ping-Pong Pool,
-// Native 2D/3D LUT Loader, Async Compiler & Bundled MetalRTX_Cinema v2.1.0 (v0.5.3).
+// Native 2D/3D LUT Loader, Async Compiler & Bundled MetalRTX_Cinema v2.1.0 (v0.5.4).
 //
 // Strictly ARC-safe, zero non-trivial C++ global constructors, zero UI-thread stalls,
 // sandbox-relative paths via NSSearchPathForDirectoriesInDomains only.
@@ -780,7 +780,7 @@ extern "C" void MRTXSessionLogReset(NSString *banner) {
     os_unfair_lock_lock(&g_sessionLogLock);
     NSString *path = sessionLogPath();
     if (path) {
-        NSString *payload = [NSString stringWithFormat:@"%@\n", banner ?: @"=== MetalRTX v0.5.3 Session Log ==="];
+        NSString *payload = [NSString stringWithFormat:@"%@\n", banner ?: @"=== MetalRTX v0.5.4 Session Log ==="];
         [payload writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
     }
     os_unfair_lock_unlock(&g_sessionLogLock);
@@ -1998,6 +1998,11 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
 
                     BOOL isFinal = [pdDict[@"is_final"] boolValue];
                     MTLPixelFormat outFmt = parsePixelFormat(pdDict[@"pixel_format"]);
+                    // Render converted packs' final pass into HDR RGBA16Float so mrtx_copy_fs applies
+                    // Pack Exposure + HDR shoulder/log rolloff BEFORE clamping into the BGRA8Unorm drawable.
+                    MTLPixelFormat passFmt = (isFinal && ![info.packType isEqualToString:@"native_metal"])
+                        ? MTLPixelFormatRGBA16Float
+                        : outFmt;
                     NSArray<NSString *> *inNames = [pdDict[@"inputs"] isKindOfClass:[NSArray class]] ? pdDict[@"inputs"] : @[];
                     NSString *outName = [pdDict[@"output"] isKindOfClass:[NSString class]] ? pdDict[@"output"] : passName;
                     NSArray<NSString *> *outTargets = nil;
@@ -2027,7 +2032,7 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                             }
                         }
                     } else {
-                        rpd.colorAttachments[0].pixelFormat = outFmt;
+                        rpd.colorAttachments[0].pixelFormat = passFmt;
                         rpd.colorAttachments[0].blendingEnabled = NO;
                     }
                     if (archive) rpd.binaryArchives = @[archive];
@@ -2134,7 +2139,7 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                     cp.outputTargets = outTargets;
                     cp.mrtColorSlots = mrtSlots;
                     cp.isMRT = isMRT;
-                    cp.outputPixelFormat = isMRT ? MTLPixelFormatRGBA16Float : outFmt;
+                    cp.outputPixelFormat = isMRT ? MTLPixelFormatRGBA16Float : passFmt;
                     cp.isFinal = isFinal;
                     cp.pipelineState = pso;
                     [compiledPasses addObject:cp];
