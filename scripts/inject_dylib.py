@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Inject MetalRTXLogger.dylib into an MCPE .ipa locally for LocalSend -> LiveContainer.
+"""Inject MetalRTX.dylib (or MetalRTXLogger.dylib) into an MCPE .ipa locally for LocalSend -> LiveContainer.
 
 Hard rules:
 - Never auto-installs onto iPad/iPhone via USB (no xtool dev / usbmuxd).
 - Warns loudly about third-party injected dylibs (Hynis, CydiaSubstrate) without modifying them.
-- Outputs versioned .ipa files under build/ by default (e.g. build/MetalRTXLogger-v0.1.ipa).
+- Outputs versioned .ipa files under build/ by default (e.g. build/MetalRTX-v0.3.ipa).
 """
 
 from __future__ import annotations
@@ -43,11 +43,11 @@ def parse_args() -> argparse.Namespace:
         description="Inject a Mach-O .dylib into an iOS .ipa locally for LocalSend -> LiveContainer."
     )
     parser.add_argument("--ipa", required=True, help="Path to input MCPE .ipa")
-    parser.add_argument("--dylib", required=True, help="Path to MetalRTXLogger.dylib (arm64)")
+    parser.add_argument("--dylib", required=True, help="Path to MetalRTX.dylib or MetalRTXLogger.dylib (arm64)")
     out_group = parser.add_mutually_exclusive_group(required=True)
     out_group.add_argument(
         "--version",
-        help="Version tag (e.g. v0.1); writes build/MetalRTXLogger-<version>.ipa",
+        help="Version tag (e.g. v0.3); writes build/<dylib-stem>-<version>.ipa",
     )
     out_group.add_argument("--output", help="Custom output .ipa path")
     parser.add_argument(
@@ -68,7 +68,8 @@ def resolve_output_path(args: argparse.Namespace) -> Path:
     if not safe_ver:
         raise SystemExit("ERROR: --version contains no valid filename characters.")
     repo_root = Path(__file__).resolve().parent.parent
-    return repo_root / "build" / f"MetalRTXLogger-{safe_ver}.ipa"
+    prefix = Path(args.dylib).stem or "MetalRTX"
+    return repo_root / "build" / f"{prefix}-{safe_ver}.ipa"
 
 
 def arm64_cpu_type(lief):

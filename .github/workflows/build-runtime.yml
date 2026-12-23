@@ -1,0 +1,86 @@
+name: Build MetalRTX (arm64-apple-ios)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "runtime/**"
+      - ".github/workflows/build-runtime.yml"
+
+jobs:
+  build-runtime:
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build MetalRTX.dylib (arm64, iOS 16+)
+        run: |
+          set -euo pipefail
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          mkdir -p build
+
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -isysroot "$SDK_PATH" \
+            -miphoneos-version-min=16.0 \
+            -Iruntime/Sources/MetalRTX/Vendor \
+            -Iruntime/Sources/MetalRTX/include \
+            -Iruntime/Sources/MetalRTX \
+            -Wall -Wextra -Wno-unused-parameter \
+            -O2 -fPIC -c \
+            runtime/Sources/MetalRTX/Vendor/fishhook.c \
+            -o build/fishhook.o
+
+          xcrun --sdk iphoneos clang++ \
+            -arch arm64 \
+            -isysroot "$SDK_PATH" \
+            -miphoneos-version-min=16.0 \
+            -std=c++17 -fobjc-arc \
+            -Iruntime/Sources/MetalRTX/Vendor \
+            -Iruntime/Sources/MetalRTX/include \
+            -Iruntime/Sources/MetalRTX \
+            -Wall -Wextra -Wno-unused-parameter \
+            -O2 -fPIC -c \
+            runtime/Sources/MetalRTX/MetalRTXMenu.mm \
+            -o build/MetalRTXMenu.o
+
+          xcrun --sdk iphoneos clang++ \
+            -arch arm64 \
+            -isysroot "$SDK_PATH" \
+            -miphoneos-version-min=16.0 \
+            -std=c++17 -fobjc-arc \
+            -Iruntime/Sources/MetalRTX/Vendor \
+            -Iruntime/Sources/MetalRTX/include \
+            -Iruntime/Sources/MetalRTX \
+            -Wall -Wextra -Wno-unused-parameter \
+            -O2 -fPIC -c \
+            runtime/Sources/MetalRTX/MetalRTX.mm \
+            -o build/MetalRTX.o
+
+          xcrun --sdk iphoneos clang++ \
+            -arch arm64 \
+            -isysroot "$SDK_PATH" \
+            -miphoneos-version-min=16.0 \
+            -dynamiclib \
+            -install_name @executable_path/MetalRTX.dylib \
+            build/fishhook.o build/MetalRTXMenu.o build/MetalRTX.o \
+            -framework Foundation \
+            -framework UIKit \
+            -framework QuartzCore \
+            -framework CoreGraphics \
+            -framework Metal \
+            -weak_framework MetalFX \
+            -o build/MetalRTX.dylib
+
+          codesign --force --sign - build/MetalRTX.dylib
+          lipo -info build/MetalRTX.dylib
+          otool -L build/MetalRTX.dylib
+
+      - name: Upload MetalRTX.dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MetalRTX-arm64-dylib
+          path: build/MetalRTX.dylib
+          retention-days: 30

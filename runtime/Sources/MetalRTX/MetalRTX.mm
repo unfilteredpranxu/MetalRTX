@@ -1,0 +1,1972 @@
+// MetalRTX.mm — Phase 1+2 Custom Metal Runtime (v0.3)
+//
+// Features:
+//   - Zero Vibrant Visuals dependency.
+//   - Non-jailbroken W^X safe: ONLY Objective-C method_exchangeImplementations
+//     + fishhook for MTLCreateSystemDefaultDevice. NO Dobby, NO CydiaSubstrate,
+//     NO inline ARM64 patching, NO JIT.
+//   - ZERO non-trivial C++ global constructors (lazy heap singletons only).
+//   - Verified MCPE 26.70 A16 frame graph interception (Passes 1..10 -> offscreen
+//     Private targets; Pass 11 Load+Clear -> custom post-process + optional
+//     MTLFXSpatialScaler -> Passes 12..13 Hand/HUD native on real drawable).
+//   - Embedded MSL Dual-Kawase Bloom + Atmospheric Fog + ACES Filmic + Vibrance
+//     + Depth-Aware Sharpening/Vignette, cached in MTLBinaryArchive.
+//   - Safe fallback: shader errors write Documents/metalrtx_error.txt and pass
+//     frames through untouched.
+//   - Keeps on-demand 1-frame logger accessible via the MRTX menu Dump Frame button.
+
+#import "MetalRTX.h"
+#import "MetalRTXMenu.h"
+#import "MetalRTXShaders.h"
+#include "Vendor/fishhook.h"
+
+#import <CoreGraphics/CoreGraphics.h>
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
+#import <UIKit/UIKit.h>
+#import <dlfcn.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
+
+#if __has_include(<MetalFX/MetalFX.h>)
+#import <MetalFX/MetalFX.h>
+#define MRTX_HAS_METALFX_HEADERS 1
+#else
+#define MRTX_HAS_METALFX_HEADERS 0
+#endif
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+// ---------------------------------------------------------------------------
+// Objective-C Resource Container (ARC-managed, zero static C++ constructors)
+// ---------------------------------------------------------------------------
+
+@interface MRTXRenderResources : NSObject
+@property (nonatomic, strong) id<MTLDevice> device;
+@property (nonatomic, strong) id<MTLLibrary> shaderLibrary;
+@property (nonatomic, strong) id<MTLBinaryArchive> binaryArchive;
+@property (nonatomic, strong) id<MTLSamplerState> linearSampler;
+@property (nonatomic, strong) id<MTLSamplerState> nearestSampler;
+
+@property (nonatomic, strong) id<MTLRenderPipelineState> bloomExtractPSO;
+@property (nonatomic, strong) id<MTLRenderPipelineState> kawaseDownPSO;
+@property (nonatomic, strong) id<MTLRenderPipelineState> kawaseUpPSO;
+@property (nonatomic, strong) id<MTLRenderPipelineState> compositePSO;
+@property (nonatomic, assign) MTLPixelFormat psoColorFormat;
+@property (nonatomic, assign) BOOL pipelinesReady;
+@property (nonatomic, assign) BOOL compileFailed;
+
+@property (nonatomic, strong) id<MTLTexture> worldColor;
+@property (nonatomic, strong) id<MTLTexture> worldDepth;
+@property (nonatomic, strong) id<MTLTexture> bloomA; // half res (RGBA16Float)
+@property (nonatomic, strong) id<MTLTexture> bloomB; // quarter res (RGBA16Float)
+@property (nonatomic, strong) id<MTLTexture> bloomC; // eighth res (RGBA16Float)
+@property (nonatomic, strong) id<MTLTexture> postOut; // render res (if MetalFX active)
+@property (nonatomic, strong) id<MTLTexture> upscaleOut; // full res (if drawable lacks scaler usage)
+
+@property (nonatomic, assign) NSUInteger renderW;
+@property (nonatomic, assign) NSUInteger renderH;
+@property (nonatomic, assign) NSUInteger fullW;
+@property (nonatomic, assign) NSUInteger fullH;
+@property (nonatomic, assign) MTLPixelFormat worldColorFormat;
+@property (nonatomic, assign) MTLPixelFormat worldDepthFormat;
+
+@property (nonatomic, strong) id spatialScaler;
+@property (nonatomic, assign) BOOL spatialScalerSupported;
+@property (nonatomic, assign) BOOL spatialScalerChecked;
+@property (nonatomic, assign) NSUInteger scalerInputW;
+@property (nonatomic, assign) NSUInteger scalerInputH;
+@property (nonatomic, assign) NSUInteger scalerOutputW;
+@property (nonatomic, assign) NSUInteger scalerOutputH;
+@property (nonatomic, assign) MTLPixelFormat scalerFormat;
+@end
+
+@implementation MRTXRenderResources
+@end
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+constexpr size_t kMaxTrackedSlots = 32;
+constexpr size_t kMaxRecordedDrawsPerPass = 250;
+constexpr size_t kMaxPassesPerFrame = 128;
+
+constexpr NSInteger kGPUFamilyApple7 = 1007;
+constexpr NSInteger kGPUFamilyApple8 = 1008;
+constexpr NSInteger kGPUFamilyApple9 = 1009;
+constexpr NSInteger kGPUFamilyCommon3 = 3003;
+constexpr NSInteger kGPUFamilyMac2 = 2002;
+
+// ---------------------------------------------------------------------------
+// Pure Value Structs for Logger
+// ---------------------------------------------------------------------------
+
+struct BufferBinding {
+    uint32_t index = 0;
+    uint64_t length = 0;
+    uint64_t offset = 0;
+    bool isBytes = false;
+    bool bound = false;
+};
+
+struct TextureBinding {
+    uint32_t index = 0;
+    uint64_t width = 0;
+    uint64_t height = 0;
+    uint64_t depth = 0;
+    uint64_t mipmapLevelCount = 0;
+    NSUInteger textureType = 0;
+    NSUInteger pixelFormat = 0;
+    NSUInteger storageMode = 0;
+    NSUInteger usage = 0;
+    std::string label;
+    bool bound = false;
+};
+
+struct AttachmentSnapshot {
+    int32_t index = -1;
+    NSUInteger pixelFormat = 0;
+    uint64_t width = 0;
+    uint64_t height = 0;
+    NSUInteger loadAction = 0;
+    NSUInteger storeAction = 0;
+    NSUInteger storageMode = 0;
+    NSUInteger usage = 0;
+    NSUInteger mipLevel = 0;
+    NSUInteger slice = 0;
+};
+
+struct DrawSnapshot {
+    uint32_t drawIndex = 0;
+    bool isIndexed = false;
+    NSUInteger primitiveType = 0;
+    uint64_t count = 0;
+    NSUInteger indexType = 0;
+    uint64_t instanceCount = 0;
+    int64_t vertexStartOrBaseVertex = 0;
+    uint64_t baseInstance = 0;
+    std::string pipelineLabel;
+    uint64_t pipelineHash = 0;
+    std::vector<BufferBinding> vertexBuffers;
+    std::vector<BufferBinding> fragmentBuffers;
+    std::vector<TextureBinding> fragmentTextures;
+};
+
+struct PassSnapshot {
+    uint32_t passIndex = 0;
+    std::string commandBufferLabel;
+    std::string encoderLabel;
+    std::vector<AttachmentSnapshot> colorAttachments;
+    bool hasDepth = false;
+    AttachmentSnapshot depthAttachment;
+    bool hasStencil = false;
+    AttachmentSnapshot stencilAttachment;
+    uint64_t totalDrawCalls = 0;
+    std::vector<DrawSnapshot> draws;
+};
+
+struct ActiveEncoderState {
+    size_t passVectorIndex = 0;
+    std::string pipelineLabel;
+    uint64_t pipelineHash = 0;
+    BufferBinding vertexBuffers[kMaxTrackedSlots];
+    BufferBinding fragmentBuffers[kMaxTrackedSlots];
+    TextureBinding fragmentTextures[kMaxTrackedSlots];
+};
+
+struct DeviceMetadata {
+    bool initialized = false;
+    std::string name;
+    bool apple7 = false;
+    bool apple8 = false;
+    bool apple9 = false;
+    bool common3 = false;
+    bool mac2 = false;
+    bool metalFXSpatial = false;
+    bool metalFXTemporal = false;
+};
+
+struct FrameDump {
+    bool complete = false;
+    std::string triggerReason;
+    double timestampEpoch = 0.0;
+    double drawableWidth = 0.0;
+    double drawableHeight = 0.0;
+    uint64_t totalDrawCalls = 0;
+    DeviceMetadata device;
+    std::vector<PassSnapshot> passes;
+};
+
+struct ActiveWorldFrame {
+    bool inWorld = false;
+    bool isScaledDown = false;
+    bool isDepthReversed = false;
+    const void *origColorPtr = nullptr;
+    const void *origDepthPtr = nullptr;
+    NSUInteger fullW = 0;
+    NSUInteger fullH = 0;
+    NSUInteger renderW = 0;
+    NSUInteger renderH = 0;
+    double scaleX = 1.0;
+    double scaleY = 1.0;
+    double startTime = 0.0;
+    MTLPixelFormat colorFormat = MTLPixelFormatBGRA8Unorm;
+    MTLPixelFormat depthFormat = MTLPixelFormatDepth32Float_Stencil8;
+    MetalRTXSettingsSnapshot settings = {YES, 0.55f, 0.50f, 1.05f, 0.35f, 1.0f, YES};
+};
+
+struct RedirectedEncoderInfo {
+    NSUInteger renderW = 0;
+    NSUInteger renderH = 0;
+    double scaleX = 1.0;
+    double scaleY = 1.0;
+};
+
+struct ClassSelKey {
+    uintptr_t cls;
+    uintptr_t sel;
+    bool operator==(const ClassSelKey &o) const { return cls == o.cls && sel == o.sel; }
+};
+
+struct ClassSelHash {
+    size_t operator()(const ClassSelKey &k) const {
+        uint64_t x = static_cast<uint64_t>(k.cls) ^ (static_cast<uint64_t>(k.sel) * 0x9E3779B97F4A7C15ULL);
+        x ^= x >> 30;
+        x *= 0xBF58476D1CE4E5B9ULL;
+        x ^= x >> 27;
+        x *= 0x94D049BB133111EBULL;
+        x ^= x >> 31;
+        return static_cast<size_t>(x);
+    }
+};
+
+enum class CaptureState : int {
+    Idle = 0,
+    Capturing = 1
+};
+
+// ---------------------------------------------------------------------------
+// Lazy Heap-Allocated Singletons (ZERO non-trivial C++ global constructors)
+// ---------------------------------------------------------------------------
+
+std::mutex &swizzleMutex() { static auto *v = new std::mutex(); return *v; }
+std::unordered_map<ClassSelKey, IMP, ClassSelHash> &origImps() {
+    static auto *v = new std::unordered_map<ClassSelKey, IMP, ClassSelHash>();
+    return *v;
+}
+std::unordered_set<uintptr_t> &swizzledDeviceClasses() { static auto *v = new std::unordered_set<uintptr_t>(); return *v; }
+std::unordered_set<uintptr_t> &swizzledQueueClasses() { static auto *v = new std::unordered_set<uintptr_t>(); return *v; }
+std::unordered_set<uintptr_t> &swizzledCmdBufClasses() { static auto *v = new std::unordered_set<uintptr_t>(); return *v; }
+std::unordered_set<uintptr_t> &swizzledEncoderClasses() { static auto *v = new std::unordered_set<uintptr_t>(); return *v; }
+
+std::mutex &renderMutex() { static auto *v = new std::mutex(); return *v; }
+ActiveWorldFrame &worldFrame() { static auto *v = new ActiveWorldFrame(); return *v; }
+std::unordered_map<uintptr_t, RedirectedEncoderInfo> &redirectedEncoders() {
+    static auto *v = new std::unordered_map<uintptr_t, RedirectedEncoderInfo>();
+    return *v;
+}
+
+std::mutex &captureMutex() { static auto *v = new std::mutex(); return *v; }
+DeviceMetadata &deviceMeta() { static auto *v = new DeviceMetadata(); return *v; }
+FrameDump &currentFrame() { static auto *v = new FrameDump(); return *v; }
+std::unordered_map<uintptr_t, ActiveEncoderState> &activeEncoders() {
+    static auto *v = new std::unordered_map<uintptr_t, ActiveEncoderState>();
+    return *v;
+}
+
+std::atomic<bool> &isCapturingFrame() { static auto *v = new std::atomic<bool>(false); return *v; }
+std::atomic<int> &captureState() { static auto *v = new std::atomic<int>(0); return *v; }
+std::atomic<bool> &manualCaptureRequested() { static auto *v = new std::atomic<bool>(false); return *v; }
+std::atomic<bool> &hasScaledEncoders() { static auto *v = new std::atomic<bool>(false); return *v; }
+std::atomic<double> &drawableWidth() { static auto *v = new std::atomic<double>(0.0); return *v; }
+std::atomic<double> &drawableHeight() { static auto *v = new std::atomic<double>(0.0); return *v; }
+std::atomic<uintptr_t> &lastDrawableTexPtr() { static auto *v = new std::atomic<uintptr_t>(0); return *v; }
+
+// Trivially initialized globals ONLY.
+static bool g_cametalLayerSwizzled = false;
+static bool g_finalizeOnNextEmptyEncoders = false;
+static dispatch_queue_t g_ioQueue = nullptr;
+static MRTXRenderResources *g_res = nil;
+static id<MTLDevice> (*orig_MTLCreateSystemDefaultDevice)(void) = nullptr;
+
+// ---------------------------------------------------------------------------
+// String / Enum Helpers
+// ---------------------------------------------------------------------------
+
+uint64_t fnv1a64(const std::string &s, uint64_t seed = 14695981039346656037ULL) {
+    uint64_t h = seed;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+uint64_t hashPipelineState(const void *ptr, const std::string &label) {
+    uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr));
+    h ^= h >> 33;
+    h *= 0xFF51AFD7ED558CCDULL;
+    h ^= h >> 33;
+    h *= 0xC4CEB9FE1A85EC53ULL;
+    h ^= h >> 33;
+    if (!label.empty()) h = fnv1a64(label, h);
+    return h;
+}
+
+NSString *toNSString(const std::string &s) {
+    if (s.empty()) return @"";
+    NSString *ns = [NSString stringWithUTF8String:s.c_str()];
+    return ns ?: @"";
+}
+
+std::string fromNSString(NSString *s) {
+    if (!s) return {};
+    const char *utf8 = [s UTF8String];
+    return utf8 ? std::string(utf8) : std::string{};
+}
+
+NSString *storageModeName(NSUInteger mode) {
+    switch (mode) {
+        case MTLStorageModeShared: return @"Shared";
+        case 1: return @"Managed";
+        case MTLStorageModePrivate: return @"Private";
+        case MTLStorageModeMemoryless: return @"Memoryless";
+        default: return [NSString stringWithFormat:@"MTLStorageMode(%lu)", (unsigned long)mode];
+    }
+}
+
+NSString *loadActionName(NSUInteger action) {
+    switch (action) {
+        case MTLLoadActionDontCare: return @"DontCare";
+        case MTLLoadActionLoad: return @"Load";
+        case MTLLoadActionClear: return @"Clear";
+        default: return [NSString stringWithFormat:@"MTLLoadAction(%lu)", (unsigned long)action];
+    }
+}
+
+NSString *storeActionName(NSUInteger action) {
+    switch (action) {
+        case MTLStoreActionDontCare: return @"DontCare";
+        case MTLStoreActionStore: return @"Store";
+        case MTLStoreActionMultisampleResolve: return @"MultisampleResolve";
+        case MTLStoreActionStoreAndMultisampleResolve: return @"StoreAndMultisampleResolve";
+        case MTLStoreActionUnknown: return @"Unknown";
+        case MTLStoreActionCustomSampleDepthStore: return @"CustomSampleDepthStore";
+        default: return [NSString stringWithFormat:@"MTLStoreAction(%lu)", (unsigned long)action];
+    }
+}
+
+NSString *primitiveTypeName(NSUInteger type) {
+    switch (type) {
+        case MTLPrimitiveTypePoint: return @"Point";
+        case MTLPrimitiveTypeLine: return @"Line";
+        case MTLPrimitiveTypeLineStrip: return @"LineStrip";
+        case MTLPrimitiveTypeTriangle: return @"Triangle";
+        case MTLPrimitiveTypeTriangleStrip: return @"TriangleStrip";
+        default: return [NSString stringWithFormat:@"MTLPrimitiveType(%lu)", (unsigned long)type];
+    }
+}
+
+NSString *indexTypeName(NSUInteger type) {
+    switch (type) {
+        case MTLIndexTypeUInt16: return @"UInt16";
+        case MTLIndexTypeUInt32: return @"UInt32";
+        default: return [NSString stringWithFormat:@"MTLIndexType(%lu)", (unsigned long)type];
+    }
+}
+
+NSString *textureTypeName(NSUInteger type) {
+    switch (type) {
+        case MTLTextureType1D: return @"1D";
+        case MTLTextureType1DArray: return @"1DArray";
+        case MTLTextureType2D: return @"2D";
+        case MTLTextureType2DArray: return @"2DArray";
+        case MTLTextureType2DMultisample: return @"2DMultisample";
+        case MTLTextureTypeCube: return @"Cube";
+        case MTLTextureTypeCubeArray: return @"CubeArray";
+        case MTLTextureType3D: return @"3D";
+        case MTLTextureType2DMultisampleArray: return @"2DMultisampleArray";
+        case MTLTextureTypeTextureBuffer: return @"TextureBuffer";
+        default: return [NSString stringWithFormat:@"MTLTextureType(%lu)", (unsigned long)type];
+    }
+}
+
+NSArray<NSString *> *textureUsageFlags(NSUInteger usage) {
+    if (usage == MTLTextureUsageUnknown) return @[@"Unknown"];
+    NSMutableArray<NSString *> *flags = [NSMutableArray array];
+    if (usage & MTLTextureUsageShaderRead) [flags addObject:@"ShaderRead"];
+    if (usage & MTLTextureUsageShaderWrite) [flags addObject:@"ShaderWrite"];
+    if (usage & MTLTextureUsageRenderTarget) [flags addObject:@"RenderTarget"];
+    if (usage & MTLTextureUsagePixelFormatView) [flags addObject:@"PixelFormatView"];
+    return flags;
+}
+
+NSString *pixelFormatName(NSUInteger fmt) {
+    switch (fmt) {
+        case MTLPixelFormatInvalid: return @"Invalid";
+        case MTLPixelFormatA8Unorm: return @"A8Unorm";
+        case MTLPixelFormatR8Unorm: return @"R8Unorm";
+        case MTLPixelFormatR16Float: return @"R16Float";
+        case MTLPixelFormatRG8Unorm: return @"RG8Unorm";
+        case MTLPixelFormatRG16Float: return @"RG16Float";
+        case MTLPixelFormatRGBA8Unorm: return @"RGBA8Unorm";
+        case MTLPixelFormatRGBA8Unorm_sRGB: return @"RGBA8Unorm_sRGB";
+        case MTLPixelFormatBGRA8Unorm: return @"BGRA8Unorm";
+        case MTLPixelFormatBGRA8Unorm_sRGB: return @"BGRA8Unorm_sRGB";
+        case MTLPixelFormatRGB10A2Unorm: return @"RGB10A2Unorm";
+        case MTLPixelFormatRG11B10Float: return @"RG11B10Float";
+        case MTLPixelFormatBGR10A2Unorm: return @"BGR10A2Unorm";
+        case MTLPixelFormatRGBA16Float: return @"RGBA16Float";
+        case MTLPixelFormatRGBA32Float: return @"RGBA32Float";
+        case MTLPixelFormatDepth16Unorm: return @"Depth16Unorm";
+        case MTLPixelFormatDepth32Float: return @"Depth32Float";
+        case MTLPixelFormatStencil8: return @"Stencil8";
+        case MTLPixelFormatDepth32Float_Stencil8: return @"Depth32Float_Stencil8";
+        case 255: return @"Depth24Unorm_Stencil8";
+        default: return [NSString stringWithFormat:@"MTLPixelFormat(%lu)", (unsigned long)fmt];
+    }
+}
+
+bool isSRGBPixelFormat(MTLPixelFormat fmt) {
+    return fmt == MTLPixelFormatBGRA8Unorm_sRGB ||
+           fmt == MTLPixelFormatRGBA8Unorm_sRGB ||
+           fmt == MTLPixelFormatR8Unorm_sRGB ||
+           fmt == MTLPixelFormatRG8Unorm_sRGB;
+}
+
+// ---------------------------------------------------------------------------
+// Error File Writer (fallback diagnostics on device)
+// ---------------------------------------------------------------------------
+
+void writeErrorLogAsync(NSString *message) {
+    NSString *copy = [message copy] ?: @"Unknown error";
+    NSLog(@"[MetalRTX] ERROR: %@", copy);
+    if (!g_ioQueue) return;
+    dispatch_async(g_ioQueue, ^{
+        @autoreleasepool {
+            NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+            if (!docs.firstObject) return;
+            NSString *path = [docs.firstObject stringByAppendingPathComponent:@"metalrtx_error.txt"];
+            NSString *payload = [NSString stringWithFormat:@"[%@] %@\n", [NSDate date], copy];
+            [payload writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Safe Objective-C Swizzle Helpers (noexcept + @try/@catch + try/catch)
+// ---------------------------------------------------------------------------
+
+IMP getOrigImp(id selfObj, SEL sel) noexcept {
+    if (!selfObj || !sel) return nullptr;
+    try {
+        @try {
+            Class cls = object_getClass(selfObj);
+            uintptr_t selPtr = reinterpret_cast<uintptr_t>(sel);
+            std::lock_guard<std::mutex> lock(swizzleMutex());
+            auto &map = origImps();
+            while (cls) {
+                auto it = map.find(ClassSelKey{reinterpret_cast<uintptr_t>(cls), selPtr});
+                if (it != map.end()) return it->second;
+                cls = class_getSuperclass(cls);
+            }
+        } @catch (NSException *ex) {
+            NSLog(@"[MetalRTX] getOrigImp exception: %@", ex);
+        }
+    } catch (...) {
+        return nullptr;
+    }
+    return nullptr;
+}
+
+bool swizzleInstanceMethod(Class cls, SEL origSel, IMP newImp) noexcept {
+    if (!cls || !origSel || !newImp) return false;
+    try {
+        @try {
+            uintptr_t clsPtr = reinterpret_cast<uintptr_t>(cls);
+            uintptr_t selPtr = reinterpret_cast<uintptr_t>(origSel);
+            std::lock_guard<std::mutex> lock(swizzleMutex());
+            auto &map = origImps();
+            ClassSelKey key{clsPtr, selPtr};
+            if (map.find(key) != map.end()) return false;
+
+            Method origMethod = class_getInstanceMethod(cls, origSel);
+            if (!origMethod) return false;
+            const char *types = method_getTypeEncoding(origMethod);
+            IMP origImp = method_getImplementation(origMethod);
+            if (!types || !origImp) return false;
+
+            Class superCls = class_getSuperclass(cls);
+            Method superMethod = superCls ? class_getInstanceMethod(superCls, origSel) : nullptr;
+            if (origMethod == superMethod) {
+                class_addMethod(cls, origSel, origImp, types);
+                origMethod = class_getInstanceMethod(cls, origSel);
+                if (!origMethod) return false;
+            }
+
+            NSString *cleanSel = [[NSString stringWithUTF8String:sel_getName(origSel)]
+                                  stringByReplacingOccurrencesOfString:@":" withString:@"_"];
+            NSString *swzName = [NSString stringWithFormat:@"__mrx_swz_%@_%lx",
+                                 cleanSel, static_cast<unsigned long>(clsPtr)];
+            SEL swzSel = sel_registerName([swzName UTF8String]);
+            if (!class_addMethod(cls, swzSel, newImp, types)) return false;
+            Method swzMethod = class_getInstanceMethod(cls, swzSel);
+            if (!swzMethod) return false;
+
+            try {
+                map[key] = origImp;
+            } catch (...) {
+                return false;
+            }
+            method_exchangeImplementations(origMethod, swzMethod);
+            return true;
+        } @catch (NSException *ex) {
+            NSLog(@"[MetalRTX] swizzleInstanceMethod exception on %s: %@", sel_getName(origSel), ex);
+        }
+    } catch (...) {
+        return false;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// MetalFX Runtime Capability Probe
+// ---------------------------------------------------------------------------
+
+bool checkMetalFXScalerSupported(NSString *descriptorClassName, id<MTLDevice> device) {
+    Class cls = NSClassFromString(descriptorClassName);
+    if (!cls) return false;
+    SEL sel = NSSelectorFromString(@"supportsDevice:");
+    if (![cls respondsToSelector:sel]) return false;
+    using SupportsDeviceFn = BOOL (*)(id, SEL, id<MTLDevice>);
+    return reinterpret_cast<SupportsDeviceFn>(objc_msgSend)(cls, sel, device) == YES;
+}
+
+void captureDeviceMetadata(id<MTLDevice> device) {
+    if (!device) return;
+    std::lock_guard<std::mutex> lock(captureMutex());
+    DeviceMetadata &meta = deviceMeta();
+    if (meta.initialized) return;
+
+    meta.initialized = true;
+    meta.name = fromNSString(device.name);
+    if ([device respondsToSelector:@selector(supportsFamily:)]) {
+        meta.apple7 = [device supportsFamily:static_cast<MTLGPUFamily>(kGPUFamilyApple7)];
+        meta.apple8 = [device supportsFamily:static_cast<MTLGPUFamily>(kGPUFamilyApple8)];
+        meta.apple9 = [device supportsFamily:static_cast<MTLGPUFamily>(kGPUFamilyApple9)];
+        meta.common3 = [device supportsFamily:static_cast<MTLGPUFamily>(kGPUFamilyCommon3)];
+        meta.mac2 = [device supportsFamily:static_cast<MTLGPUFamily>(kGPUFamilyMac2)];
+    }
+    meta.metalFXSpatial = checkMetalFXScalerSupported(@"MTLFXSpatialScalerDescriptor", device);
+    meta.metalFXTemporal = checkMetalFXScalerSupported(@"MTLFXTemporalScalerDescriptor", device);
+
+    NSLog(@"[MetalRTX] Device: %s | Apple7=%d Apple8=%d Apple9=%d | MetalFX(Spatial=%d, Temporal=%d)",
+          meta.name.c_str(), meta.apple7, meta.apple8, meta.apple9,
+          meta.metalFXSpatial, meta.metalFXTemporal);
+}
+
+// ---------------------------------------------------------------------------
+// Post-Process Pipeline Creation & MTLBinaryArchive Caching
+// ---------------------------------------------------------------------------
+
+NSURL *binaryArchiveCacheURL() {
+    NSArray<NSString *> *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+    if (!caches.firstObject) return nil;
+    return [NSURL fileURLWithPath:[caches.firstObject stringByAppendingPathComponent:@"metalrtx_cache.metallib"]];
+}
+
+id<MTLRenderPipelineState> buildFullscreenPSO(MRTXRenderResources *res,
+                                              id<MTLFunction> vs,
+                                              NSString *fsName,
+                                              MTLPixelFormat colorFormat,
+                                              NSString *label,
+                                              BOOL *outAddedToArchive,
+                                              NSError **outErr) {
+    id<MTLFunction> fs = [res.shaderLibrary newFunctionWithName:fsName];
+    if (!fs) {
+        if (outErr) {
+            *outErr = [NSError errorWithDomain:@"MetalRTX"
+                                          code:100
+                                      userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Missing fragment function: %@", fsName]}];
+        }
+        return nil;
+    }
+
+    MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
+    pd.label = label;
+    pd.vertexFunction = vs;
+    pd.fragmentFunction = fs;
+    pd.colorAttachments[0].pixelFormat = colorFormat;
+    pd.colorAttachments[0].blendingEnabled = NO;
+
+    if (res.binaryArchive) {
+        pd.binaryArchives = @[res.binaryArchive];
+    }
+
+    NSError *err = nil;
+    id<MTLRenderPipelineState> pso = [res.device newRenderPipelineStateWithDescriptor:pd error:&err];
+    if (!pso) {
+        if (outErr) *outErr = err;
+        return nil;
+    }
+
+    if (res.binaryArchive && outAddedToArchive) {
+        @try {
+            NSError *archErr = nil;
+            if ([res.binaryArchive addRenderPipelineFunctionsWithDescriptor:pd error:&archErr]) {
+                *outAddedToArchive = YES;
+            }
+        } @catch (NSException *ex) {
+            NSLog(@"[MetalRTX] BinaryArchive add exception: %@", ex);
+        }
+    }
+    return pso;
+}
+
+BOOL ensurePostProcessPipelines(id<MTLDevice> device, MTLPixelFormat outputColorFormat) {
+    if (!device) return NO;
+    if (!g_res) {
+        g_res = [[MRTXRenderResources alloc] init];
+        g_res.device = device;
+    }
+    MRTXRenderResources *res = g_res;
+    if (res.compileFailed) return NO;
+    if (res.pipelinesReady && res.psoColorFormat == outputColorFormat) return YES;
+
+    @try {
+        if (!res.device) res.device = device;
+        if (!res.spatialScalerChecked) {
+            res.spatialScalerChecked = YES;
+            res.spatialScalerSupported = checkMetalFXScalerSupported(@"MTLFXSpatialScalerDescriptor", device);
+        }
+
+        if (!res.linearSampler) {
+            MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+            sd.minFilter = MTLSamplerMinMagFilterLinear;
+            sd.magFilter = MTLSamplerMinMagFilterLinear;
+            sd.mipFilter = MTLSamplerMipFilterNotMipmapped;
+            sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
+            sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+            res.linearSampler = [device newSamplerStateWithDescriptor:sd];
+        }
+        if (!res.nearestSampler) {
+            MTLSamplerDescriptor *nsd = [[MTLSamplerDescriptor alloc] init];
+            nsd.minFilter = MTLSamplerMinMagFilterNearest;
+            nsd.magFilter = MTLSamplerMinMagFilterNearest;
+            nsd.mipFilter = MTLSamplerMipFilterNotMipmapped;
+            nsd.sAddressMode = MTLSamplerAddressModeClampToEdge;
+            nsd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+            res.nearestSampler = [device newSamplerStateWithDescriptor:nsd];
+        }
+
+        NSURL *archiveURL = binaryArchiveCacheURL();
+        if (!res.binaryArchive && archiveURL) {
+            if (@available(iOS 14.0, *)) {
+                MTLBinaryArchiveDescriptor *ad = [[MTLBinaryArchiveDescriptor alloc] init];
+                if ([[NSFileManager defaultManager] fileExistsAtPath:archiveURL.path]) {
+                    ad.url = archiveURL;
+                }
+                NSError *archErr = nil;
+                res.binaryArchive = [device newBinaryArchiveWithDescriptor:ad error:&archErr];
+                if (!res.binaryArchive && ad.url) {
+                    // Corrupt/stale cache (e.g. OS update) -> clear and create fresh.
+                    [[NSFileManager defaultManager] removeItemAtURL:archiveURL error:nil];
+                    ad.url = nil;
+                    res.binaryArchive = [device newBinaryArchiveWithDescriptor:ad error:&archErr];
+                }
+            }
+        }
+
+        if (!res.shaderLibrary) {
+            NSString *mslSource = [NSString stringWithUTF8String:metalrtx::kPostProcessMSL];
+            MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+            opts.fastMathEnabled = YES;
+            NSError *libErr = nil;
+            res.shaderLibrary = [device newLibraryWithSource:mslSource options:opts error:&libErr];
+            if (!res.shaderLibrary) {
+                res.compileFailed = YES;
+                writeErrorLogAsync([NSString stringWithFormat:@"MSL library compile failed: %@", libErr.localizedDescription ?: @"unknown"]);
+                return NO;
+            }
+        }
+
+        id<MTLFunction> vs = [res.shaderLibrary newFunctionWithName:@"mrtx_fullscreen_vs"];
+        if (!vs) {
+            res.compileFailed = YES;
+            writeErrorLogAsync(@"Missing vertex function: mrtx_fullscreen_vs");
+            return NO;
+        }
+
+        BOOL addedToArchive = NO;
+        NSError *psoErr = nil;
+        if (!res.bloomExtractPSO) {
+            res.bloomExtractPSO = buildFullscreenPSO(res, vs, @"mrtx_bloom_extract_fs", MTLPixelFormatRGBA16Float, @"MRTX_BloomExtract", &addedToArchive, &psoErr);
+        }
+        if (res.bloomExtractPSO && !res.kawaseDownPSO) {
+            res.kawaseDownPSO = buildFullscreenPSO(res, vs, @"mrtx_kawase_down_fs", MTLPixelFormatRGBA16Float, @"MRTX_KawaseDown", &addedToArchive, &psoErr);
+        }
+        if (res.kawaseDownPSO && !res.kawaseUpPSO) {
+            res.kawaseUpPSO = buildFullscreenPSO(res, vs, @"mrtx_kawase_up_fs", MTLPixelFormatRGBA16Float, @"MRTX_KawaseUp", &addedToArchive, &psoErr);
+        }
+        if (res.kawaseUpPSO && (!res.compositePSO || res.psoColorFormat != outputColorFormat)) {
+            res.compositePSO = buildFullscreenPSO(res, vs, @"mrtx_composite_fs", outputColorFormat, @"MRTX_Composite", &addedToArchive, &psoErr);
+            res.psoColorFormat = outputColorFormat;
+        }
+
+        if (!res.bloomExtractPSO || !res.kawaseDownPSO || !res.kawaseUpPSO || !res.compositePSO) {
+            res.compileFailed = YES;
+            writeErrorLogAsync([NSString stringWithFormat:@"Pipeline creation failed: %@", psoErr.localizedDescription ?: @"unknown"]);
+            return NO;
+        }
+
+        res.pipelinesReady = YES;
+
+        if (addedToArchive && res.binaryArchive && archiveURL && g_ioQueue) {
+            id<MTLBinaryArchive> arch = res.binaryArchive;
+            dispatch_async(g_ioQueue, ^{
+                @try {
+                    NSError *saveErr = nil;
+                    [arch serializeToURL:archiveURL error:&saveErr];
+                } @catch (NSException *ex) {
+                    NSLog(@"[MetalRTX] BinaryArchive serialize exception: %@", ex);
+                }
+            });
+        }
+        return YES;
+    } @catch (NSException *ex) {
+        res.compileFailed = YES;
+        writeErrorLogAsync([NSString stringWithFormat:@"Pipeline init exception: %@", ex]);
+        return NO;
+    }
+}
+
+id<MTLTexture> makePrivateTexture(id<MTLDevice> device,
+                                  NSUInteger w,
+                                  NSUInteger h,
+                                  MTLPixelFormat fmt,
+                                  MTLTextureUsage usage,
+                                  NSString *label) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                  width:std::max<NSUInteger>(w, 1)
+                                                                                 height:std::max<NSUInteger>(h, 1)
+                                                                              mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    // Strict TBDR rule: no unneeded ShaderWrite or pixel format views so Apple lossless compression stays active.
+    td.usage = usage;
+    id<MTLTexture> tex = [device newTextureWithDescriptor:td];
+    tex.label = label;
+    return tex;
+}
+
+BOOL ensureOffscreenTextures(id<MTLDevice> device,
+                             NSUInteger renderW,
+                             NSUInteger renderH,
+                             NSUInteger fullW,
+                             NSUInteger fullH,
+                             MTLPixelFormat colorFormat,
+                             MTLPixelFormat depthFormat,
+                             BOOL needMetalFX) {
+    MRTXRenderResources *res = g_res;
+    if (!res || !device) return NO;
+
+    BOOL needRebuild =
+        !res.worldColor || !res.worldDepth ||
+        !res.bloomA || !res.bloomB || !res.bloomC ||
+        res.renderW != renderW || res.renderH != renderH ||
+        res.fullW != fullW || res.fullH != fullH ||
+        res.worldColorFormat != colorFormat || res.worldDepthFormat != depthFormat;
+
+    if (needRebuild) {
+        MTLTextureUsage rtRead = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        // Match drawable pixelFormat (BGRA8Unorm on A16) so MCPE's immutable PSOs never fail validation.
+        res.worldColor = makePrivateTexture(device, renderW, renderH, colorFormat, rtRead, @"MRTX_WorldColor");
+        res.worldDepth = makePrivateTexture(device, renderW, renderH, depthFormat, rtRead, @"MRTX_WorldDepth");
+
+        NSUInteger hw = std::max<NSUInteger>(renderW / 2, 1);
+        NSUInteger hh = std::max<NSUInteger>(renderH / 2, 1);
+        NSUInteger qw = std::max<NSUInteger>(renderW / 4, 1);
+        NSUInteger qh = std::max<NSUInteger>(renderH / 4, 1);
+        NSUInteger ew = std::max<NSUInteger>(renderW / 8, 1);
+        NSUInteger eh = std::max<NSUInteger>(renderH / 8, 1);
+
+        res.bloomA = makePrivateTexture(device, hw, hh, MTLPixelFormatRGBA16Float, rtRead, @"MRTX_BloomHalf");
+        res.bloomB = makePrivateTexture(device, qw, qh, MTLPixelFormatRGBA16Float, rtRead, @"MRTX_BloomQuarter");
+        res.bloomC = makePrivateTexture(device, ew, eh, MTLPixelFormatRGBA16Float, rtRead, @"MRTX_BloomEighth");
+
+        res.renderW = renderW;
+        res.renderH = renderH;
+        res.fullW = fullW;
+        res.fullH = fullH;
+        res.worldColorFormat = colorFormat;
+        res.worldDepthFormat = depthFormat;
+        res.postOut = nil;
+        res.upscaleOut = nil;
+        res.spatialScaler = nil;
+
+        NSLog(@"[MetalRTX] Allocated offscreen TBDR targets: world=%lux%lu (%@), full=%lux%lu",
+              (unsigned long)renderW, (unsigned long)renderH, pixelFormatName(colorFormat),
+              (unsigned long)fullW, (unsigned long)fullH);
+    }
+
+    if (needMetalFX && res.spatialScalerSupported) {
+#if MRTX_HAS_METALFX_HEADERS
+        if (@available(iOS 16.0, *)) {
+            if (!res.spatialScaler ||
+                res.scalerInputW != renderW || res.scalerInputH != renderH ||
+                res.scalerOutputW != fullW || res.scalerOutputH != fullH ||
+                res.scalerFormat != colorFormat) {
+                @try {
+                    MTLFXSpatialScalerDescriptor *sd = [[MTLFXSpatialScalerDescriptor alloc] init];
+                    sd.inputWidth = renderW;
+                    sd.inputHeight = renderH;
+                    sd.outputWidth = fullW;
+                    sd.outputHeight = fullH;
+                    sd.colorTextureFormat = colorFormat;
+                    sd.outputTextureFormat = colorFormat;
+                    sd.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+                    id<MTLFXSpatialScaler> scaler = [sd newSpatialScalerWithDevice:device];
+                    res.spatialScaler = scaler;
+                    res.scalerInputW = renderW;
+                    res.scalerInputH = renderH;
+                    res.scalerOutputW = fullW;
+                    res.scalerOutputH = fullH;
+                    res.scalerFormat = colorFormat;
+                    if (scaler) {
+                        MTLTextureUsage inUsage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | scaler.colorTextureUsage;
+                        res.postOut = makePrivateTexture(device, renderW, renderH, colorFormat, inUsage, @"MRTX_PostOut");
+                        NSLog(@"[MetalRTX] Created MTLFXSpatialScaler %lux%lu -> %lux%lu",
+                              (unsigned long)renderW, (unsigned long)renderH,
+                              (unsigned long)fullW, (unsigned long)fullH);
+                    }
+                } @catch (NSException *ex) {
+                    NSLog(@"[MetalRTX] MetalFX scaler creation failed, falling back to linear composite: %@", ex);
+                    res.spatialScaler = nil;
+                    res.postOut = nil;
+                }
+            }
+        }
+#endif
+    }
+
+    return (res.worldColor && res.worldDepth && res.bloomA && res.bloomB && res.bloomC);
+}
+
+// ---------------------------------------------------------------------------
+// Execute Post-Process & Optional MetalFX Spatial Upscale (before Pass 11)
+// ---------------------------------------------------------------------------
+
+void encodeFullscreenPass(id<MTLCommandBuffer> cmdBuf,
+                          id<MTLTexture> target,
+                          id<MTLRenderPipelineState> pso,
+                          id<MTLTexture> tex0,
+                          id<MTLTexture> tex1,
+                          id<MTLTexture> tex2,
+                          id<MTLSamplerState> sampler,
+                          id<MTLSamplerState> depthSampler,
+                          const metalrtx::PostProcessUniforms &u,
+                          NSString *label) {
+    if (!cmdBuf || !target || !pso) return;
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = target;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+    // Call the ORIGINAL unswizzled renderCommandEncoderWithDescriptor: directly
+    // so our own internal passes never trigger recursion or interception!
+    SEL encSel = @selector(renderCommandEncoderWithDescriptor:);
+    IMP origEncImp = getOrigImp(cmdBuf, encSel);
+    if (!origEncImp) return;
+    id<MTLRenderCommandEncoder> enc =
+        reinterpret_cast<id<MTLRenderCommandEncoder> (*)(id, SEL, MTLRenderPassDescriptor *)>(origEncImp)(cmdBuf, encSel, rpd);
+    if (!enc) return;
+
+    enc.label = label;
+    [enc setRenderPipelineState:pso];
+    if (tex0) [enc setFragmentTexture:tex0 atIndex:0];
+    if (tex1) [enc setFragmentTexture:tex1 atIndex:1];
+    if (tex2) [enc setFragmentTexture:tex2 atIndex:2];
+    if (sampler) [enc setFragmentSamplerState:sampler atIndex:0];
+    if (depthSampler) [enc setFragmentSamplerState:depthSampler atIndex:1];
+    [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+}
+
+void executePostProcessOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
+                                       id<MTLTexture> realDrawableColor,
+                                       const ActiveWorldFrame &frame) {
+    MRTXRenderResources *res = g_res;
+    if (!cmdBuf || !realDrawableColor || !res || !res.pipelinesReady || res.compileFailed) return;
+
+    const MetalRTXSettingsSnapshot &s = frame.settings;
+    const BOOL useMetalFX = (frame.isScaledDown && res.spatialScaler != nil && res.postOut != nil);
+    id<MTLTexture> compositeTarget = useMetalFX ? res.postOut : realDrawableColor;
+
+    metalrtx::PostProcessUniforms u{};
+    u.bloomIntensity = s.bloomIntensity;
+    u.fogIntensity = s.fogIntensity;
+    u.exposure = s.exposure;
+    u.vibrance = s.vibrance;
+    u.isDepthReversed = frame.isDepthReversed ? 1.0f : 0.0f;
+    u.encodeSRGB = isSRGBPixelFormat(compositeTarget.pixelFormat) ? 0.0f : 1.0f;
+    u.vignetteSharpen = s.vignetteSharpen ? 1.0f : 0.0f;
+    u.nearPlane = 0.05f;
+    u.farPlane = 200.0f;
+    u.timeSec = static_cast<float>(CACurrentMediaTime());
+
+    // Bloom Dual-Kawase pyramid (skip entirely when bloom == 0 for extra FPS).
+    if (s.bloomIntensity > 0.001f) {
+        u.texelSizeX = 1.0f / static_cast<float>(std::max<NSUInteger>(res.worldColor.width, 1));
+        u.texelSizeY = 1.0f / static_cast<float>(std::max<NSUInteger>(res.worldColor.height, 1));
+        encodeFullscreenPass(cmdBuf, res.bloomA, res.bloomExtractPSO,
+                             res.worldColor, res.worldDepth, nil, res.linearSampler, res.nearestSampler, u, @"MRTX_BloomExtract");
+
+        u.texelSizeX = 1.0f / static_cast<float>(std::max<NSUInteger>(res.bloomA.width, 1));
+        u.texelSizeY = 1.0f / static_cast<float>(std::max<NSUInteger>(res.bloomA.height, 1));
+        encodeFullscreenPass(cmdBuf, res.bloomB, res.kawaseDownPSO,
+                             res.bloomA, nil, nil, res.linearSampler, nil, u, @"MRTX_KawaseDown1");
+
+        u.texelSizeX = 1.0f / static_cast<float>(std::max<NSUInteger>(res.bloomB.width, 1));
+        u.texelSizeY = 1.0f / static_cast<float>(std::max<NSUInteger>(res.bloomB.height, 1));
+        encodeFullscreenPass(cmdBuf, res.bloomC, res.kawaseDownPSO,
+                             res.bloomB, nil, nil, res.linearSampler, nil, u, @"MRTX_KawaseDown2");
+
+        u.texelSizeX = 1.0f / static_cast<float>(std::max<NSUInteger>(res.bloomC.width, 1));
+        u.texelSizeY = 1.0f / static_cast<float>(std::max<NSUInteger>(res.bloomC.height, 1));
+        encodeFullscreenPass(cmdBuf, res.bloomB, res.kawaseUpPSO,
+                             res.bloomC, nil, nil, res.linearSampler, nil, u, @"MRTX_KawaseUp1");
+
+        u.texelSizeX = 1.0f / static_cast<float>(std::max<NSUInteger>(res.bloomB.width, 1));
+        u.texelSizeY = 1.0f / static_cast<float>(std::max<NSUInteger>(res.bloomB.height, 1));
+        encodeFullscreenPass(cmdBuf, res.bloomA, res.kawaseUpPSO,
+                             res.bloomB, nil, nil, res.linearSampler, nil, u, @"MRTX_KawaseUp2");
+    }
+
+    // Main composite (Fog + Bloom + ACES + Exposure + Vibrance + Sharpen/Vignette).
+    u.texelSizeX = 1.0f / static_cast<float>(std::max<NSUInteger>(res.worldColor.width, 1));
+    u.texelSizeY = 1.0f / static_cast<float>(std::max<NSUInteger>(res.worldColor.height, 1));
+    encodeFullscreenPass(cmdBuf, compositeTarget, res.compositePSO,
+                         res.worldColor, res.worldDepth, res.bloomA, res.linearSampler, res.nearestSampler, u, @"MRTX_Composite");
+
+    // Optional MetalFX Spatial Upscaling to native full drawable resolution.
+#if MRTX_HAS_METALFX_HEADERS
+    if (useMetalFX) {
+        if (@available(iOS 16.0, *)) {
+            id<MTLFXSpatialScaler> scaler = res.spatialScaler;
+            if (scaler) {
+                BOOL drawableSupportsOutput = ((realDrawableColor.usage & scaler.outputTextureUsage) == scaler.outputTextureUsage);
+                id<MTLTexture> upscaleDest = realDrawableColor;
+                if (!drawableSupportsOutput) {
+                    if (!res.upscaleOut || res.upscaleOut.width != realDrawableColor.width ||
+                        res.upscaleOut.height != realDrawableColor.height ||
+                        res.upscaleOut.pixelFormat != realDrawableColor.pixelFormat) {
+                        MTLTextureUsage upUsage = scaler.outputTextureUsage | MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+                        res.upscaleOut = makePrivateTexture(res.device, realDrawableColor.width,
+                                                            realDrawableColor.height,
+                                                            realDrawableColor.pixelFormat,
+                                                            upUsage, @"MRTX_UpscaleOut");
+                    }
+                    upscaleDest = res.upscaleOut;
+                }
+                if (upscaleDest) {
+                    scaler.colorTexture = res.postOut;
+                    scaler.outputTexture = upscaleDest;
+                    scaler.inputContentWidth = res.renderW;
+                    scaler.inputContentHeight = res.renderH;
+                    [scaler encodeToCommandBuffer:cmdBuf];
+
+                    if (upscaleDest != realDrawableColor) {
+                        id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
+                        if (blit) {
+                            blit.label = @"MRTX_UpscaleBlit";
+                            [blit copyFromTexture:upscaleDest
+                                      sourceSlice:0
+                                      sourceLevel:0
+                                     sourceOrigin:MTLOriginMake(0, 0, 0)
+                                       sourceSize:MTLSizeMake(realDrawableColor.width, realDrawableColor.height, 1)
+                                        toTexture:realDrawableColor
+                                 destinationSlice:0
+                                 destinationLevel:0
+                                destinationOrigin:MTLOriginMake(0, 0, 0)];
+                            [blit endEncoding];
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// On-Demand 1-Frame Logger Serialization (kept from Phase 0)
+// ---------------------------------------------------------------------------
+
+NSDictionary *serializeAttachment(const AttachmentSnapshot &a, bool includeIndex) {
+    NSMutableDictionary *d = [NSMutableDictionary dictionaryWithCapacity:10];
+    if (includeIndex) d[@"index"] = @(a.index);
+    d[@"pixelFormat"] = pixelFormatName(a.pixelFormat);
+    d[@"width"] = @(a.width);
+    d[@"height"] = @(a.height);
+    d[@"loadAction"] = loadActionName(a.loadAction);
+    d[@"storeAction"] = storeActionName(a.storeAction);
+    d[@"storageMode"] = storageModeName(a.storageMode);
+    d[@"usage"] = textureUsageFlags(a.usage);
+    if (includeIndex) {
+        d[@"mipLevel"] = @(a.mipLevel);
+        d[@"slice"] = @(a.slice);
+    }
+    return d;
+}
+
+void writeFrameDumpAsync(FrameDump &&dumpToWrite) {
+    if (!g_ioQueue) return;
+    auto *heapDump = new FrameDump(std::move(dumpToWrite));
+    dispatch_async(g_ioQueue, ^{
+        std::unique_ptr<FrameDump> dumpPtr(heapDump);
+        const FrameDump &dump = *dumpPtr;
+        @autoreleasepool {
+            NSMutableArray *passesArr = [NSMutableArray arrayWithCapacity:dump.passes.size()];
+            for (const auto &p : dump.passes) {
+                NSMutableArray *colorsArr = [NSMutableArray arrayWithCapacity:p.colorAttachments.size()];
+                for (const auto &c : p.colorAttachments) [colorsArr addObject:serializeAttachment(c, true)];
+
+                NSMutableArray *drawsArr = [NSMutableArray arrayWithCapacity:p.draws.size()];
+                for (const auto &dr : p.draws) {
+                    NSMutableArray *vbArr = [NSMutableArray arrayWithCapacity:dr.vertexBuffers.size()];
+                    for (const auto &b : dr.vertexBuffers) {
+                        [vbArr addObject:@{@"index": @(b.index), @"length": @(b.length), @"offset": @(b.offset), @"isBytes": @(b.isBytes)}];
+                    }
+                    NSMutableArray *fbArr = [NSMutableArray arrayWithCapacity:dr.fragmentBuffers.size()];
+                    for (const auto &b : dr.fragmentBuffers) {
+                        [fbArr addObject:@{@"index": @(b.index), @"length": @(b.length), @"offset": @(b.offset), @"isBytes": @(b.isBytes)}];
+                    }
+                    NSMutableArray *ftArr = [NSMutableArray arrayWithCapacity:dr.fragmentTextures.size()];
+                    for (const auto &t : dr.fragmentTextures) {
+                        [ftArr addObject:@{
+                            @"index": @(t.index), @"width": @(t.width), @"height": @(t.height),
+                            @"depth": @(t.depth), @"mipmapLevelCount": @(t.mipmapLevelCount),
+                            @"textureType": textureTypeName(t.textureType),
+                            @"pixelFormat": pixelFormatName(t.pixelFormat),
+                            @"storageMode": storageModeName(t.storageMode),
+                            @"usage": @(t.usage), @"usageFlags": textureUsageFlags(t.usage),
+                            @"label": toNSString(t.label)
+                        }];
+                    }
+                    [drawsArr addObject:@{
+                        @"drawIndex": @(dr.drawIndex), @"isIndexed": @(dr.isIndexed),
+                        @"primitiveType": primitiveTypeName(dr.primitiveType),
+                        @"count": @(dr.count),
+                        @"indexType": dr.isIndexed ? indexTypeName(dr.indexType) : [NSNull null],
+                        @"instanceCount": @(dr.instanceCount),
+                        @"vertexStartOrBaseVertex": @(dr.vertexStartOrBaseVertex),
+                        @"baseInstance": @(dr.baseInstance),
+                        @"pipeline": @{@"label": toNSString(dr.pipelineLabel),
+                                       @"hash": [NSString stringWithFormat:@"0x%016llx", static_cast<unsigned long long>(dr.pipelineHash)]},
+                        @"vertexBuffers": vbArr, @"fragmentBuffers": fbArr, @"fragmentTextures": ftArr
+                    }];
+                }
+
+                [passesArr addObject:@{
+                    @"passIndex": @(p.passIndex),
+                    @"commandBufferLabel": toNSString(p.commandBufferLabel),
+                    @"encoderLabel": toNSString(p.encoderLabel),
+                    @"totalDrawCalls": @(p.totalDrawCalls),
+                    @"recordedDrawCalls": @(p.draws.size()),
+                    @"truncatedDraws": @(p.totalDrawCalls > p.draws.size()),
+                    @"colorAttachments": colorsArr,
+                    @"depthAttachment": p.hasDepth ? serializeAttachment(p.depthAttachment, false) : [NSNull null],
+                    @"stencilAttachment": p.hasStencil ? serializeAttachment(p.stencilAttachment, false) : [NSNull null],
+                    @"draws": drawsArr
+                }];
+            }
+
+            NSISO8601DateFormatter *iso = [[NSISO8601DateFormatter alloc] init];
+            NSString *isoStr = [iso stringFromDate:[NSDate dateWithTimeIntervalSince1970:dump.timestampEpoch]] ?: @"";
+            NSBundle *bundle = [NSBundle mainBundle];
+            NSDictionary *root = @{
+                @"schemaVersion": @1,
+                @"deviceName": toNSString(dump.device.name),
+                @"gpuFamilies": @{
+                    @"Apple7": @(dump.device.apple7), @"Apple8": @(dump.device.apple8),
+                    @"Apple9": @(dump.device.apple9), @"Common3": @(dump.device.common3),
+                    @"Mac2": @(dump.device.mac2),
+                    @"MetalFX": @(dump.device.metalFXSpatial || dump.device.metalFXTemporal),
+                    @"metalFXSpatial": @(dump.device.metalFXSpatial),
+                    @"metalFXTemporal": @(dump.device.metalFXTemporal)
+                },
+                @"drawableSize": @{@"width": @(dump.drawableWidth), @"height": @(dump.drawableHeight)},
+                @"totalRenderPasses": @(dump.passes.size()),
+                @"totalDrawCalls": @(dump.totalDrawCalls),
+                @"timestamp": isoStr, @"timestampEpoch": @(dump.timestampEpoch),
+                @"appBundleId": [bundle bundleIdentifier] ?: @"unknown",
+                @"appVersion": [bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"unknown",
+                @"appBuild": [bundle objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"unknown",
+                @"triggerReason": toNSString(dump.triggerReason),
+                @"frameCaptureComplete": @(dump.complete),
+                @"maxRecordedDrawsPerPass": @(kMaxRecordedDrawsPerPass),
+                @"renderPasses": passesArr
+            };
+
+            NSError *jsonErr = nil;
+            NSData *data = [NSJSONSerialization dataWithJSONObject:root options:NSJSONWritingPrettyPrinted error:&jsonErr];
+            if (!data || jsonErr) {
+                MetalRTXMenuSetDumpStatus(@"Error");
+                return;
+            }
+            NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+            if (!docs.firstObject) { MetalRTXMenuSetDumpStatus(@"Error"); return; }
+            NSString *outPath = [docs.firstObject stringByAppendingPathComponent:@"metal_frame_dump.json"];
+            BOOL ok = [data writeToFile:outPath options:NSDataWritingAtomic error:nil];
+            MetalRTXMenuSetDumpStatus(ok ? @"Saved!" : @"Error");
+            if (ok) {
+                NSLog(@"[MetalRTX] Saved %@ (%lu passes, %llu draws)", outPath,
+                      (unsigned long)dump.passes.size(), (unsigned long long)dump.totalDrawCalls);
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                MetalRTXMenuSetDumpStatus(@"Dump Frame");
+            });
+        }
+    });
+}
+
+void finalizeCaptureLocked(bool complete) {
+    if (captureState().load(std::memory_order_relaxed) != static_cast<int>(CaptureState::Capturing)) return;
+    isCapturingFrame().store(false, std::memory_order_release);
+    captureState().store(static_cast<int>(CaptureState::Idle), std::memory_order_release);
+    g_finalizeOnNextEmptyEncoders = false;
+    activeEncoders().clear();
+
+    FrameDump &cur = currentFrame();
+    cur.complete = complete;
+    if (cur.device.name.empty() && deviceMeta().initialized) cur.device = deviceMeta();
+    if (cur.drawableWidth <= 0.0 || cur.drawableHeight <= 0.0) {
+        cur.drawableWidth = drawableWidth().load(std::memory_order_relaxed);
+        cur.drawableHeight = drawableHeight().load(std::memory_order_relaxed);
+    }
+    FrameDump finished = std::move(cur);
+    cur = FrameDump{};
+    writeFrameDumpAsync(std::move(finished));
+}
+
+void startCaptureLocked(const char *reason) {
+    FrameDump &cur = currentFrame();
+    cur = FrameDump{};
+    cur.triggerReason = reason ? reason : "manual";
+    cur.timestampEpoch = [[NSDate date] timeIntervalSince1970];
+    cur.drawableWidth = drawableWidth().load(std::memory_order_relaxed);
+    cur.drawableHeight = drawableHeight().load(std::memory_order_relaxed);
+    cur.device = deviceMeta();
+    activeEncoders().clear();
+    g_finalizeOnNextEmptyEncoders = false;
+    captureState().store(static_cast<int>(CaptureState::Capturing), std::memory_order_release);
+    isCapturingFrame().store(true, std::memory_order_release);
+    MetalRTXMenuSetDumpStatus(@"Capturing...");
+}
+
+void recordDrawLocked(id encoder, bool isIndexed, NSUInteger primitiveType, uint64_t count,
+                      NSUInteger indexType, uint64_t instanceCount, int64_t vertexStartOrBaseVertex, uint64_t baseInstance) {
+    auto it = activeEncoders().find(reinterpret_cast<uintptr_t>((__bridge void *)encoder));
+    if (it == activeEncoders().end()) return;
+    ActiveEncoderState &enc = it->second;
+    FrameDump &cur = currentFrame();
+    if (enc.passVectorIndex >= cur.passes.size()) return;
+    PassSnapshot &pass = cur.passes[enc.passVectorIndex];
+    pass.totalDrawCalls++;
+    cur.totalDrawCalls++;
+    if (pass.draws.size() >= kMaxRecordedDrawsPerPass) return;
+
+    DrawSnapshot dr;
+    dr.drawIndex = static_cast<uint32_t>(pass.draws.size());
+    dr.isIndexed = isIndexed;
+    dr.primitiveType = primitiveType;
+    dr.count = count;
+    dr.indexType = indexType;
+    dr.instanceCount = instanceCount;
+    dr.vertexStartOrBaseVertex = vertexStartOrBaseVertex;
+    dr.baseInstance = baseInstance;
+    dr.pipelineLabel = enc.pipelineLabel;
+    dr.pipelineHash = enc.pipelineHash;
+    for (size_t i = 0; i < kMaxTrackedSlots; ++i) {
+        if (enc.vertexBuffers[i].bound) dr.vertexBuffers.push_back(enc.vertexBuffers[i]);
+        if (enc.fragmentBuffers[i].bound) dr.fragmentBuffers.push_back(enc.fragmentBuffers[i]);
+        if (enc.fragmentTextures[i].bound) dr.fragmentTextures.push_back(enc.fragmentTextures[i]);
+    }
+    pass.draws.push_back(std::move(dr));
+}
+
+void captureAttachment(AttachmentSnapshot &out, MTLRenderPassAttachmentDescriptor *att, int32_t index) {
+    out.index = index;
+    id<MTLTexture> tex = att.texture;
+    if (tex) {
+        out.pixelFormat = static_cast<NSUInteger>(tex.pixelFormat);
+        out.width = static_cast<uint64_t>(tex.width);
+        out.height = static_cast<uint64_t>(tex.height);
+        out.storageMode = static_cast<NSUInteger>(tex.storageMode);
+        out.usage = static_cast<NSUInteger>(tex.usage);
+    }
+    out.loadAction = static_cast<NSUInteger>(att.loadAction);
+    out.storeAction = static_cast<NSUInteger>(att.storeAction);
+    out.mipLevel = static_cast<NSUInteger>(att.level);
+    out.slice = static_cast<NSUInteger>(att.slice);
+}
+
+// ---------------------------------------------------------------------------
+// Forward Declarations
+// ---------------------------------------------------------------------------
+
+void registerDeviceClass(id<MTLDevice> device);
+void registerCommandQueueClass(id<MTLCommandQueue> queue);
+void registerCommandBufferClass(id<MTLCommandBuffer> cmdBuf);
+void registerRenderEncoderClass(id<MTLRenderCommandEncoder> encoder);
+
+// ---------------------------------------------------------------------------
+// Helper: Viewport / Scissor Scaling for Redirected Encoders
+// ---------------------------------------------------------------------------
+
+bool lookupScaledEncoder(id encoder, RedirectedEncoderInfo &out) {
+    if (!hasScaledEncoders().load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::mutex> lock(renderMutex());
+    auto &map = redirectedEncoders();
+    auto it = map.find(reinterpret_cast<uintptr_t>((__bridge void *)encoder));
+    if (it == map.end()) return false;
+    out = it->second;
+    return true;
+}
+
+MTLViewport scaleViewport(MTLViewport vp, const RedirectedEncoderInfo &info) {
+    MTLViewport r = vp;
+    r.originX = vp.originX * info.scaleX;
+    r.originY = vp.originY * info.scaleY;
+    r.width   = std::max(0.0, vp.width * info.scaleX);
+    r.height  = std::max(0.0, vp.height * info.scaleY);
+    if (r.originX < 0.0) r.originX = 0.0;
+    if (r.originY < 0.0) r.originY = 0.0;
+    if (r.originX + r.width > static_cast<double>(info.renderW)) {
+        r.width = std::max(0.0, static_cast<double>(info.renderW) - r.originX);
+    }
+    if (r.originY + r.height > static_cast<double>(info.renderH)) {
+        r.height = std::max(0.0, static_cast<double>(info.renderH) - r.originY);
+    }
+    return r;
+}
+
+MTLScissorRect scaleScissor(MTLScissorRect sc, const RedirectedEncoderInfo &info) {
+    NSUInteger x = static_cast<NSUInteger>(std::floor(static_cast<double>(sc.x) * info.scaleX));
+    NSUInteger y = static_cast<NSUInteger>(std::floor(static_cast<double>(sc.y) * info.scaleY));
+    NSUInteger w = static_cast<NSUInteger>(std::ceil(static_cast<double>(sc.width) * info.scaleX));
+    NSUInteger h = static_cast<NSUInteger>(std::ceil(static_cast<double>(sc.height) * info.scaleY));
+    if (x >= info.renderW) x = info.renderW > 0 ? info.renderW - 1 : 0;
+    if (y >= info.renderH) y = info.renderH > 0 ? info.renderH - 1 : 0;
+    if (w > info.renderW - x) w = info.renderW - x;
+    if (h > info.renderH - y) h = info.renderH - y;
+    MTLScissorRect out = {x, y, w, h};
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Swizzled RenderCommandEncoder Implementations
+// ---------------------------------------------------------------------------
+
+void mrx_setViewport(id self, SEL _cmd, MTLViewport viewport) {
+    RedirectedEncoderInfo info{};
+    if (lookupScaledEncoder(self, info)) {
+        viewport = scaleViewport(viewport, info);
+    }
+    IMP orig = getOrigImp(self, _cmd);
+    if (orig) reinterpret_cast<void (*)(id, SEL, MTLViewport)>(orig)(self, _cmd, viewport);
+}
+
+void mrx_setViewports(id self, SEL _cmd, const MTLViewport *viewports, NSUInteger count) {
+    RedirectedEncoderInfo info{};
+    if (viewports && count > 0 && lookupScaledEncoder(self, info)) {
+        MTLViewport stackBuf[16];
+        std::vector<MTLViewport> heapBuf;
+        MTLViewport *dst = stackBuf;
+        if (count > 16) { heapBuf.resize(count); dst = heapBuf.data(); }
+        for (NSUInteger i = 0; i < count; ++i) dst[i] = scaleViewport(viewports[i], info);
+        IMP orig = getOrigImp(self, _cmd);
+        if (orig) reinterpret_cast<void (*)(id, SEL, const MTLViewport *, NSUInteger)>(orig)(self, _cmd, dst, count);
+        return;
+    }
+    IMP orig = getOrigImp(self, _cmd);
+    if (orig) reinterpret_cast<void (*)(id, SEL, const MTLViewport *, NSUInteger)>(orig)(self, _cmd, viewports, count);
+}
+
+void mrx_setScissorRect(id self, SEL _cmd, MTLScissorRect rect) {
+    RedirectedEncoderInfo info{};
+    if (lookupScaledEncoder(self, info)) {
+        rect = scaleScissor(rect, info);
+    }
+    IMP orig = getOrigImp(self, _cmd);
+    if (orig) reinterpret_cast<void (*)(id, SEL, MTLScissorRect)>(orig)(self, _cmd, rect);
+}
+
+void mrx_setScissorRects(id self, SEL _cmd, const MTLScissorRect *rects, NSUInteger count) {
+    RedirectedEncoderInfo info{};
+    if (rects && count > 0 && lookupScaledEncoder(self, info)) {
+        MTLScissorRect stackBuf[16];
+        std::vector<MTLScissorRect> heapBuf;
+        MTLScissorRect *dst = stackBuf;
+        if (count > 16) { heapBuf.resize(count); dst = heapBuf.data(); }
+        for (NSUInteger i = 0; i < count; ++i) dst[i] = scaleScissor(rects[i], info);
+        IMP orig = getOrigImp(self, _cmd);
+        if (orig) reinterpret_cast<void (*)(id, SEL, const MTLScissorRect *, NSUInteger)>(orig)(self, _cmd, dst, count);
+        return;
+    }
+    IMP orig = getOrigImp(self, _cmd);
+    if (orig) reinterpret_cast<void (*)(id, SEL, const MTLScissorRect *, NSUInteger)>(orig)(self, _cmd, rects, count);
+}
+
+void mrx_setRenderPipelineState(id self, SEL _cmd, id<MTLRenderPipelineState> state) {
+    if (isCapturingFrame().load(std::memory_order_acquire)) {
+        std::string label = state ? fromNSString(state.label) : std::string{};
+        uint64_t hash = state ? hashPipelineState((__bridge const void *)state, label) : 0;
+        std::lock_guard<std::mutex> lock(captureMutex());
+        auto it = activeEncoders().find(reinterpret_cast<uintptr_t>((__bridge void *)self));
+        if (it != activeEncoders().end()) {
+            it->second.pipelineLabel = std::move(label);
+            it->second.pipelineHash = hash;
+        }
+    }
+    IMP orig = getOrigImp(self, _cmd);
+    if (orig) reinterpret_cast<void (*)(id, SEL, id<MTLRenderPipelineState>)>(orig)(self, _cmd, state);
+}
+
+void trackBufferSlot(id self, bool isVertex, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger index, bool isBytes, NSUInteger bytesLen) {
+    if (!isCapturingFrame().load(std::memory_order_acquire) || index >= kMaxTrackedSlots) return;
+    uint64_t len = isBytes ? static_cast<uint64_t>(bytesLen) : (buffer ? static_cast<uint64_t>(buffer.length) : 0);
+    bool bound = isBytes ? (bytesLen > 0) : (buffer != nil);
+    std::lock_guard<std::mutex> lock(captureMutex());
+    auto it = activeEncoders().find(reinterpret_cast<uintptr_t>((__bridge void *)self));
+    if (it == activeEncoders().end()) return;
+    BufferBinding &slot = isVertex ? it->second.vertexBuffers[index] : it->second.fragmentBuffers[index];
+    slot = BufferBinding{static_cast<uint32_t>(index), len, static_cast<uint64_t>(offset), isBytes, bound};
+}
+
+void mrx_setVertexBuffer(id self, SEL _cmd, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger index) {
+    trackBufferSlot(self, true, buffer, offset, index, false, 0);
+    IMP orig = getOrigImp(self, _cmd);
+    if (orig) reinterpret_cast<void (*)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger)>(orig)(self, _cmd, buffer, offset, index);
+}
+
+void mrx_setVertexBuffersRange(id self, SEL _cmd, const id<MTLBuffer> __unsafe_unretained *buffers, const NSUInteger *offsets, NSRange range) {
+    if (isCapturingFrame().load(std::memory_order_acquire) && buffers && offsets) {
+        for (NSUInteger i = 0; i < range.length; ++i) trackBufferSlot(self, true, buffers[i], offsets[i], range.location + i, false, 0);
+    }
+    IMP orig = getOrigImp(self, _cmd);
+    if (orig) reinterpret_cast<void (*)(id, SEL, const id<MTLBuffer> __unsafe_unretained *, const NSUInteger *, NSRange)>(orig)(self, _cmd, buffers, offsets, range);
+}
+
+void mrx_setVertexBufferOffset(id self, SEL _cmd, NSUInteger offset, NSUInteger index) {
+    if (isCapturingFrame().load(std::memory_order_acquire) && index < kMaxTrackedSlots) {
+        std::lock_guard<std::mutex> lock(captureMutex());
+        auto it = activeEncoders().find(reinterpret_cast<uintptr_t>((__bridge void *)self));
+        if (it != activeEncoders().end() && it->second.vertexBuffers[index].bound) {
+            it->second.vertexBuffers[index].offset = static_cast<uint64_t>(offset);
+        }
+    }
+    IMP orig = getOrigImp(self, _cmd);
+    if (orig) reinterpret_cast<void (*)(id, SEL, NSUInteger, NSUInteger)>(orig)(self, _cmd, offset, index);
+}
+
+void mrx_setVertexBytes(id self, SEL _cmd, const void *bytes, NSUInteger length, NSUInteger index) {
+    trackBufferSlot(self, true, nil, 0, index, true, length);
+    IMP orig = getOrigImp(self, _cmd);
+    if (orig) reinterpret_cast<void (*)(id, SEL, const void *, NSUInteger, NSUInteger)>(orig)(self, _cmd, bytes, length, index);
+}
+
+void mrx_setFragmentBuffer(id self, SEL _cmd, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger index) {
+    trackBufferSlot(self, false, buffer, offset, index, false, 0);
+    IMP orig = getOrigImp(self, _cmd);
+    if (orig) reinterpret_cast<void (*)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger)>(orig)(self, _cmd, buffer, offset, index);
+}
+
+void mrx_setFragmentBuffersRange(id self, SEL _cmd, const id<MTLBuffer> __unsafe_unretained *buffers, const NSUInteger *offsets, NSRange range) {
+    if (isCapturingFrame().load(std::memory_order_acquire) && buffers && offsets) {
+        for (NSUInteger i = 0; i < range.length; ++i) trackBufferSlot(self, false, buffers[i], offsets[i], range.location + i, false, 0);
+    }
+    IMP orig = getOrigImp(self, _cmd);
+    if (orig) reinterpret_cast<void (*)(id, SEL, const id<MTLBuffer> __unsafe_unretained *, const NSUInteger *, NSRange)>(orig)(self, _cmd, buffers, offsets, range);
+}
+
+void mrx_setFragmentBufferOffset(id self, SEL _cmd, NSUInteger offset, NSUInteger index) {
+    if (isCapturingFrame().load(std::memory_order_acquire) && index < kMaxTrackedSlots) {
+        std::lock_guard<std::mutex> lock(captureMutex());
+        auto it = activeEncoders().find(reinterpret_cast<uintptr_t>((__bridge void *)self));
+        if (it != activeEncoders().end() && it->second.fragmentBuffers[index].bound) {
+            it->second.fragmentBuffers[index].offset = static_cast<uint64_t>(offset);
+        }
+    }
+    IMP orig = getOrigImp(self, _cmd);
+    if (orig) reinterpret_cast<void (*)(id, SEL, NSUInteger, NSUInteger)>(orig)(self, _cmd, offset, index);
+}
+
+void mrx_setFragmentBytes(id self, SEL _cmd, const void *bytes, NSUInteger length, NSUInteger index) {
+    trackBufferSlot(self, false, nil, 0, index, true, length);
+    IMP orig = getOrigImp(self, _cmd);
+    if (orig) reinterpret_cast<void (*)(id, SEL, const void *, NSUInteger, NSUInteger)>(orig)(self, _cmd, bytes, length, index);
+}
+
+void trackFragmentTexture(id self, id<MTLTexture> tex, NSUInteger index) {
+    if (!isCapturingFrame().load(std::memory_order_acquire) || index >= kMaxTrackedSlots) return;
+    TextureBinding snap;
+    snap.index = static_cast<uint32_t>(index);
+    if (tex) {
+        snap.bound = true;
+        snap.width = static_cast<uint64_t>(tex.width);
+        snap.height = static_cast<uint64_t>(tex.height);
+        snap.depth = static_cast<uint64_t>(tex.depth);
+        snap.mipmapLevelCount = static_cast<uint64_t>(tex.mipmapLevelCount);
+        snap.textureType = static_cast<NSUInteger>(tex.textureType);
+        snap.pixelFormat = static_cast<NSUInteger>(tex.pixelFormat);
+        snap.storageMode = static_cast<NSUInteger>(tex.storageMode);
+        snap.usage = static_cast<NSUInteger>(tex.usage);
+        snap.label = fromNSString(tex.label);
+    }
+    std::lock_guard<std::mutex> lock(captureMutex());
+    auto it = activeEncoders().find(reinterpret_cast<uintptr_t>((__bridge void *)self));
+    if (it != activeEncoders().end()) it->second.fragmentTextures[index] = std::move(snap);
+}
+
+void mrx_setFragmentTexture(id self, SEL _cmd, id<MTLTexture> texture, NSUInteger index) {
+    trackFragmentTexture(self, texture, index);
+    IMP orig = getOrigImp(self, _cmd);
+    if (orig) reinterpret_cast<void (*)(id, SEL, id<MTLTexture>, NSUInteger)>(orig)(self, _cmd, texture, index);
+}
+
+void mrx_setFragmentTexturesRange(id self, SEL _cmd, const id<MTLTexture> __unsafe_unretained *textures, NSRange range) {
+    if (isCapturingFrame().load(std::memory_order_acquire) && textures) {
+        for (NSUInteger i = 0; i < range.length; ++i) trackFragmentTexture(self, textures[i], range.location + i);
+    }
+    IMP orig = getOrigImp(self, _cmd);
+    if (orig) reinterpret_cast<void (*)(id, SEL, const id<MTLTexture> __unsafe_unretained *, NSRange)>(orig)(self, _cmd, textures, range);
+}
+
+void mrx_drawPrimitives(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger vs, NSUInteger vc) {
+    if (isCapturingFrame().load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(captureMutex());
+        recordDrawLocked(self, false, static_cast<NSUInteger>(t), vc, 0, 1, static_cast<int64_t>(vs), 0);
+    }
+    IMP orig = getOrigImp(self, _cmd);
+    if (orig) reinterpret_cast<void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger)>(orig)(self, _cmd, t, vs, vc);
+}
+
+void mrx_drawPrimitivesInst(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger vs, NSUInteger vc, NSUInteger ic) {
+    if (isCapturingFrame().load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(captureMutex());
+        recordDrawLocked(self, false, static_cast<NSUInteger>(t), vc, 0, ic, static_cast<int64_t>(vs), 0);
+    }
+    IMP orig = getOrigImp(self, _cmd);
+    if (orig) reinterpret_cast<void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger)>(orig)(self, _cmd, t, vs, vc, ic);
+}
+
+void mrx_drawPrimitivesInstBase(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger vs, NSUInteger vc, NSUInteger ic, NSUInteger bi) {
+    if (isCapturingFrame().load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(captureMutex());
+        recordDrawLocked(self, false, static_cast<NSUInteger>(t), vc, 0, ic, static_cast<int64_t>(vs), bi);
+    }
+    IMP orig = getOrigImp(self, _cmd);
+    if (orig) reinterpret_cast<void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger, NSUInteger)>(orig)(self, _cmd, t, vs, vc, ic, bi);
+}
+
+void mrx_drawIndexed(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger count, MTLIndexType it, id<MTLBuffer> ib, NSUInteger off) {
+    if (isCapturingFrame().load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(captureMutex());
+        recordDrawLocked(self, true, static_cast<NSUInteger>(t), count, static_cast<NSUInteger>(it), 1, 0, 0);
+    }
+    IMP orig = getOrigImp(self, _cmd);
+    if (orig) reinterpret_cast<void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id<MTLBuffer>, NSUInteger)>(orig)(self, _cmd, t, count, it, ib, off);
+}
+
+void mrx_drawIndexedInst(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger count, MTLIndexType it, id<MTLBuffer> ib, NSUInteger off, NSUInteger ic) {
+    if (isCapturingFrame().load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(captureMutex());
+        recordDrawLocked(self, true, static_cast<NSUInteger>(t), count, static_cast<NSUInteger>(it), ic, 0, 0);
+    }
+    IMP orig = getOrigImp(self, _cmd);
+    if (orig) reinterpret_cast<void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id<MTLBuffer>, NSUInteger, NSUInteger)>(orig)(self, _cmd, t, count, it, ib, off, ic);
+}
+
+void mrx_drawIndexedInstBase(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger count, MTLIndexType it, id<MTLBuffer> ib, NSUInteger off, NSUInteger ic, NSInteger bv, NSUInteger bi) {
+    if (isCapturingFrame().load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(captureMutex());
+        recordDrawLocked(self, true, static_cast<NSUInteger>(t), count, static_cast<NSUInteger>(it), ic, static_cast<int64_t>(bv), bi);
+    }
+    IMP orig = getOrigImp(self, _cmd);
+    if (orig) reinterpret_cast<void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id<MTLBuffer>, NSUInteger, NSUInteger, NSInteger, NSUInteger)>(orig)(self, _cmd, t, count, it, ib, off, ic, bv, bi);
+}
+
+void mrx_endEncoding(id self, SEL _cmd) {
+    if (hasScaledEncoders().load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(renderMutex());
+        auto &map = redirectedEncoders();
+        map.erase(reinterpret_cast<uintptr_t>((__bridge void *)self));
+        if (map.empty()) hasScaledEncoders().store(false, std::memory_order_release);
+    }
+    if (isCapturingFrame().load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(captureMutex());
+        auto &encs = activeEncoders();
+        auto it = encs.find(reinterpret_cast<uintptr_t>((__bridge void *)self));
+        if (it != encs.end()) {
+            size_t idx = it->second.passVectorIndex;
+            FrameDump &cur = currentFrame();
+            if (idx < cur.passes.size() && cur.passes[idx].encoderLabel.empty()) {
+                NSString *lbl = [(id<MTLRenderCommandEncoder>)self label];
+                if (lbl) cur.passes[idx].encoderLabel = fromNSString(lbl);
+            }
+            encs.erase(it);
+        }
+        if ((g_finalizeOnNextEmptyEncoders && encs.empty()) ||
+            (currentFrame().passes.size() >= kMaxPassesPerFrame && encs.empty())) {
+            finalizeCaptureLocked(g_finalizeOnNextEmptyEncoders);
+        }
+    }
+    IMP orig = getOrigImp(self, _cmd);
+    if (orig) reinterpret_cast<void (*)(id, SEL)>(orig)(self, _cmd);
+}
+
+// ---------------------------------------------------------------------------
+// Swizzled CommandBuffer Implementations (Frame Interception + Logger)
+// ---------------------------------------------------------------------------
+
+bool isDrawableColorTarget(id<MTLTexture> tex) {
+    if (!tex) return false;
+    uintptr_t known = lastDrawableTexPtr().load(std::memory_order_relaxed);
+    if (known != 0 && reinterpret_cast<uintptr_t>((__bridge const void *)tex) == known) {
+        return true;
+    }
+    double dw = drawableWidth().load(std::memory_order_relaxed);
+    double dh = drawableHeight().load(std::memory_order_relaxed);
+    if (dw > 0.0 && dh > 0.0 &&
+        tex.width == static_cast<NSUInteger>(dw) &&
+        tex.height == static_cast<NSUInteger>(dh) &&
+        tex.storageMode == MTLStorageModeShared &&
+        (tex.pixelFormat == MTLPixelFormatBGRA8Unorm || tex.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB)) {
+        return true;
+    }
+    return false;
+}
+
+void onFrameBoundaryPresent() {
+    MetalRTXMenuNotifyFramePresented();
+
+    // Reset stuck world state if Pass 11 did not fire this frame (e.g. menu/loading screens).
+    {
+        std::lock_guard<std::mutex> lock(renderMutex());
+        ActiveWorldFrame &wf = worldFrame();
+        if (wf.inWorld) {
+            wf.inWorld = false;
+            wf.isScaledDown = false;
+            wf.origColorPtr = nullptr;
+            wf.origDepthPtr = nullptr;
+        }
+    }
+
+    // Handle optional manual Dump Frame trigger.
+    std::lock_guard<std::mutex> lock(captureMutex());
+    CaptureState st = static_cast<CaptureState>(captureState().load(std::memory_order_relaxed));
+    if (st == CaptureState::Capturing) {
+        if (activeEncoders().empty()) {
+            finalizeCaptureLocked(true);
+        } else {
+            g_finalizeOnNextEmptyEncoders = true;
+        }
+        return;
+    }
+    if (manualCaptureRequested().exchange(false, std::memory_order_acq_rel)) {
+        startCaptureLocked("manual");
+    }
+}
+
+id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL _cmd, MTLRenderPassDescriptor *descriptor) {
+    IMP orig = getOrigImp(self, _cmd);
+    if (!orig) return nil;
+
+    id<MTLCommandBuffer> cmdBuf = (id<MTLCommandBuffer>)self;
+    MTLRenderPassDescriptor *useDescriptor = descriptor;
+    BOOL redirectThisPass = NO;
+    RedirectedEncoderInfo scaleInfo{};
+    BOOL hasPostProcessToRun = NO;
+    ActiveWorldFrame finishedFrame{};
+    id<MTLTexture> realDrawableColorForPost = nil;
+
+    if (descriptor) {
+        MTLRenderPassColorAttachmentDescriptor *ca0 = descriptor.colorAttachments[0];
+        MTLRenderPassDepthAttachmentDescriptor *da = descriptor.depthAttachment;
+        id<MTLTexture> colorTex = ca0 ? ca0.texture : nil;
+        id<MTLTexture> depthTex = da ? da.texture : nil;
+        const void *colorPtr = colorTex ? (__bridge const void *)colorTex : nullptr;
+
+        if (colorTex && depthTex) {
+            std::lock_guard<std::mutex> lock(renderMutex());
+            ActiveWorldFrame &wf = worldFrame();
+
+            const BOOL isWorldEnd =
+                wf.inWorld &&
+                (colorPtr == wf.origColorPtr) &&
+                (ca0.loadAction == MTLLoadActionLoad) &&
+                (da.loadAction == MTLLoadActionClear);
+
+            const BOOL isWorldStart =
+                isDrawableColorTarget(colorTex) &&
+                (ca0.loadAction == MTLLoadActionClear) &&
+                (da.loadAction == MTLLoadActionClear);
+
+            if (isWorldEnd) {
+                // Exact Pass 11 boundary: stop redirecting, run custom shaders + MetalFX before Pass 11!
+                finishedFrame = wf;
+                realDrawableColorForPost = colorTex;
+                hasPostProcessToRun = YES;
+                wf.inWorld = false;
+                wf.isScaledDown = false;
+                wf.origColorPtr = nullptr;
+                wf.origDepthPtr = nullptr;
+            } else if (isWorldStart) {
+                // Pass 1 boundary: snapshot settings for this entire frame.
+                MetalRTXSettingsSnapshot settings = MetalRTXMenuGetSettings();
+                wf.inWorld = false;
+                wf.isScaledDown = false;
+                wf.origColorPtr = nullptr;
+                wf.origDepthPtr = nullptr;
+
+                if (settings.shadersEnabled && ensurePostProcessPipelines(cmdBuf.device, colorTex.pixelFormat)) {
+                    NSUInteger fw = colorTex.width;
+                    NSUInteger fh = colorTex.height;
+                    float scale = settings.renderScale;
+                    if (scale < 0.70f) scale = 0.65f;
+                    else if (scale < 0.88f) scale = 0.75f;
+                    else scale = 1.00f;
+
+                    // Keep dimensions even for clean half-res bloom.
+                    NSUInteger rw = std::max<NSUInteger>(64, (static_cast<NSUInteger>(std::llround(fw * scale)) & ~static_cast<NSUInteger>(1)));
+                    NSUInteger rh = std::max<NSUInteger>(64, (static_cast<NSUInteger>(std::llround(fh * scale)) & ~static_cast<NSUInteger>(1)));
+                    if (scale >= 0.99f) { rw = fw; rh = fh; }
+
+                    BOOL wantFX = (rw < fw || rh < fh);
+                    if (ensureOffscreenTextures(cmdBuf.device, rw, rh, fw, fh,
+                                                colorTex.pixelFormat, depthTex.pixelFormat, wantFX)) {
+                        wf.inWorld = true;
+                        wf.isScaledDown = wantFX;
+                        wf.isDepthReversed = (da.clearDepth < 0.5);
+                        wf.origColorPtr = colorPtr;
+                        wf.origDepthPtr = (__bridge const void *)depthTex;
+                        wf.fullW = fw;
+                        wf.fullH = fh;
+                        wf.renderW = rw;
+                        wf.renderH = rh;
+                        wf.scaleX = static_cast<double>(rw) / static_cast<double>(std::max<NSUInteger>(fw, 1));
+                        wf.scaleY = static_cast<double>(rh) / static_cast<double>(std::max<NSUInteger>(fh, 1));
+                        wf.startTime = CACurrentMediaTime();
+                        wf.colorFormat = colorTex.pixelFormat;
+                        wf.depthFormat = depthTex.pixelFormat;
+                        wf.settings = settings;
+                        redirectThisPass = YES;
+                        scaleInfo = RedirectedEncoderInfo{rw, rh, wf.scaleX, wf.scaleY};
+                    }
+                }
+            } else if (wf.inWorld && colorPtr == wf.origColorPtr) {
+                redirectThisPass = YES;
+                scaleInfo = RedirectedEncoderInfo{wf.renderW, wf.renderH, wf.scaleX, wf.scaleY};
+            }
+        }
+
+        if (hasPostProcessToRun && realDrawableColorForPost) {
+            @try {
+                executePostProcessOnCommandBuffer(cmdBuf, realDrawableColorForPost, finishedFrame);
+            } @catch (NSException *ex) {
+                writeErrorLogAsync([NSString stringWithFormat:@"Post-process execution failed: %@", ex]);
+                if (g_res) g_res.compileFailed = YES;
+            }
+        }
+
+        if (redirectThisPass && g_res && g_res.worldColor && g_res.worldDepth) {
+            MTLRenderPassDescriptor *copy = [descriptor copy];
+            copy.colorAttachments[0].texture = g_res.worldColor;
+            copy.colorAttachments[0].resolveTexture = nil;
+            copy.depthAttachment.texture = g_res.worldDepth;
+            if (descriptor.stencilAttachment && descriptor.stencilAttachment.texture) {
+                copy.stencilAttachment.texture = g_res.worldDepth;
+            }
+            useDescriptor = copy;
+        }
+    }
+
+    id<MTLRenderCommandEncoder> encoder =
+        reinterpret_cast<id<MTLRenderCommandEncoder> (*)(id, SEL, MTLRenderPassDescriptor *)>(orig)(self, _cmd, useDescriptor);
+    if (!encoder) return nil;
+
+    registerRenderEncoderClass(encoder);
+
+    if (redirectThisPass && scaleInfo.scaleX < 0.999) {
+        std::lock_guard<std::mutex> lock(renderMutex());
+        redirectedEncoders()[reinterpret_cast<uintptr_t>((__bridge void *)encoder)] = scaleInfo;
+        hasScaledEncoders().store(true, std::memory_order_release);
+    }
+
+    // Optional on-demand 1-frame logger records the ORIGINAL descriptor requested by MCPE.
+    if (isCapturingFrame().load(std::memory_order_acquire) && descriptor) {
+        std::lock_guard<std::mutex> lock(captureMutex());
+        FrameDump &cur = currentFrame();
+        if (captureState().load(std::memory_order_relaxed) == static_cast<int>(CaptureState::Capturing) &&
+            cur.passes.size() < kMaxPassesPerFrame) {
+            PassSnapshot pass;
+            pass.passIndex = static_cast<uint32_t>(cur.passes.size());
+            pass.commandBufferLabel = fromNSString(cmdBuf.label);
+            pass.encoderLabel = fromNSString(encoder.label);
+            for (NSUInteger i = 0; i < 8; ++i) {
+                MTLRenderPassColorAttachmentDescriptor *ca = descriptor.colorAttachments[i];
+                if (ca && ca.texture) {
+                    AttachmentSnapshot snap;
+                    captureAttachment(snap, ca, static_cast<int32_t>(i));
+                    pass.colorAttachments.push_back(std::move(snap));
+                }
+            }
+            if (descriptor.depthAttachment && descriptor.depthAttachment.texture) {
+                pass.hasDepth = true;
+                captureAttachment(pass.depthAttachment, descriptor.depthAttachment, -1);
+            }
+            if (descriptor.stencilAttachment && descriptor.stencilAttachment.texture) {
+                pass.hasStencil = true;
+                captureAttachment(pass.stencilAttachment, descriptor.stencilAttachment, -1);
+            }
+            size_t vecIdx = cur.passes.size();
+            cur.passes.push_back(std::move(pass));
+            ActiveEncoderState state;
+            state.passVectorIndex = vecIdx;
+            activeEncoders()[reinterpret_cast<uintptr_t>((__bridge void *)encoder)] = std::move(state);
+        }
+    }
+
+    return encoder;
+}
+
+void mrx_presentDrawable(id self, SEL _cmd, id<MTLDrawable> drawable) {
+    onFrameBoundaryPresent();
+    IMP orig = getOrigImp(self, _cmd);
+    if (orig) reinterpret_cast<void (*)(id, SEL, id<MTLDrawable>)>(orig)(self, _cmd, drawable);
+}
+
+void mrx_presentDrawableAtTime(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval t) {
+    onFrameBoundaryPresent();
+    IMP orig = getOrigImp(self, _cmd);
+    if (orig) reinterpret_cast<void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval)>(orig)(self, _cmd, drawable, t);
+}
+
+void mrx_presentDrawableAfterMinDuration(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval d) {
+    onFrameBoundaryPresent();
+    IMP orig = getOrigImp(self, _cmd);
+    if (orig) reinterpret_cast<void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval)>(orig)(self, _cmd, drawable, d);
+}
+
+// ---------------------------------------------------------------------------
+// Swizzled CommandQueue, Device & CAMetalLayer Implementations
+// ---------------------------------------------------------------------------
+
+id<MTLCommandBuffer> mrx_commandBuffer(id self, SEL _cmd) {
+    IMP orig = getOrigImp(self, _cmd);
+    if (!orig) return nil;
+    id<MTLCommandBuffer> cb = reinterpret_cast<id<MTLCommandBuffer> (*)(id, SEL)>(orig)(self, _cmd);
+    if (cb) registerCommandBufferClass(cb);
+    return cb;
+}
+
+id<MTLCommandBuffer> mrx_commandBufferUnretained(id self, SEL _cmd) {
+    IMP orig = getOrigImp(self, _cmd);
+    if (!orig) return nil;
+    id<MTLCommandBuffer> cb = reinterpret_cast<id<MTLCommandBuffer> (*)(id, SEL)>(orig)(self, _cmd);
+    if (cb) registerCommandBufferClass(cb);
+    return cb;
+}
+
+id<MTLCommandQueue> mrx_newCommandQueue(id self, SEL _cmd) {
+    IMP orig = getOrigImp(self, _cmd);
+    if (!orig) return nil;
+    id<MTLCommandQueue> q = reinterpret_cast<id<MTLCommandQueue> (*)(id, SEL)>(orig)(self, _cmd);
+    if (q) registerCommandQueueClass(q);
+    return q;
+}
+
+id<MTLCommandQueue> mrx_newCommandQueueMax(id self, SEL _cmd, NSUInteger maxCount) {
+    IMP orig = getOrigImp(self, _cmd);
+    if (!orig) return nil;
+    id<MTLCommandQueue> q = reinterpret_cast<id<MTLCommandQueue> (*)(id, SEL, NSUInteger)>(orig)(self, _cmd, maxCount);
+    if (q) registerCommandQueueClass(q);
+    return q;
+}
+
+id<CAMetalDrawable> mrx_nextDrawable(id self, SEL _cmd) {
+    CAMetalLayer *layer = (CAMetalLayer *)self;
+    if (layer && layer.device) registerDeviceClass(layer.device);
+    IMP orig = getOrigImp(self, _cmd);
+    if (!orig) return nil;
+    id<CAMetalDrawable> drawable = reinterpret_cast<id<CAMetalDrawable> (*)(id, SEL)>(orig)(self, _cmd);
+    if (drawable && drawable.texture) {
+        drawableWidth().store(static_cast<double>(drawable.texture.width), std::memory_order_relaxed);
+        drawableHeight().store(static_cast<double>(drawable.texture.height), std::memory_order_relaxed);
+        lastDrawableTexPtr().store(reinterpret_cast<uintptr_t>((__bridge const void *)drawable.texture), std::memory_order_relaxed);
+    } else if (layer) {
+        CGSize sz = layer.drawableSize;
+        if (sz.width > 0.0 && sz.height > 0.0) {
+            drawableWidth().store(sz.width, std::memory_order_relaxed);
+            drawableHeight().store(sz.height, std::memory_order_relaxed);
+        }
+    }
+    return drawable;
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic Runtime Class Registration
+// ---------------------------------------------------------------------------
+
+void registerCAMetalLayer() {
+    {
+        std::lock_guard<std::mutex> lock(swizzleMutex());
+        if (g_cametalLayerSwizzled) return;
+        g_cametalLayerSwizzled = true;
+    }
+    Class cls = [CAMetalLayer class];
+    if (cls) swizzleInstanceMethod(cls, @selector(nextDrawable), reinterpret_cast<IMP>(mrx_nextDrawable));
+}
+
+void registerDeviceClass(id<MTLDevice> device) {
+    if (!device) return;
+    captureDeviceMetadata(device);
+    Class cls = object_getClass(device);
+    if (!cls) return;
+    uintptr_t ptr = reinterpret_cast<uintptr_t>(cls);
+    {
+        std::lock_guard<std::mutex> lock(swizzleMutex());
+        if (!swizzledDeviceClasses().insert(ptr).second) return;
+    }
+    swizzleInstanceMethod(cls, @selector(newCommandQueue), reinterpret_cast<IMP>(mrx_newCommandQueue));
+    swizzleInstanceMethod(cls, @selector(newCommandQueueWithMaxCommandBufferCount:), reinterpret_cast<IMP>(mrx_newCommandQueueMax));
+    NSLog(@"[MetalRTX] Swizzled MTLDevice class: %s", class_getName(cls));
+}
+
+void registerCommandQueueClass(id<MTLCommandQueue> queue) {
+    if (!queue) return;
+    Class cls = object_getClass(queue);
+    if (!cls) return;
+    uintptr_t ptr = reinterpret_cast<uintptr_t>(cls);
+    {
+        std::lock_guard<std::mutex> lock(swizzleMutex());
+        if (!swizzledQueueClasses().insert(ptr).second) return;
+    }
+    swizzleInstanceMethod(cls, @selector(commandBuffer), reinterpret_cast<IMP>(mrx_commandBuffer));
+    swizzleInstanceMethod(cls, @selector(commandBufferWithUnretainedReferences), reinterpret_cast<IMP>(mrx_commandBufferUnretained));
+    NSLog(@"[MetalRTX] Swizzled MTLCommandQueue class: %s", class_getName(cls));
+}
+
+void registerCommandBufferClass(id<MTLCommandBuffer> cmdBuf) {
+    if (!cmdBuf) return;
+    Class cls = object_getClass(cmdBuf);
+    if (!cls) return;
+    uintptr_t ptr = reinterpret_cast<uintptr_t>(cls);
+    {
+        std::lock_guard<std::mutex> lock(swizzleMutex());
+        if (!swizzledCmdBufClasses().insert(ptr).second) return;
+    }
+    swizzleInstanceMethod(cls, @selector(renderCommandEncoderWithDescriptor:), reinterpret_cast<IMP>(mrx_renderCommandEncoderWithDescriptor));
+    swizzleInstanceMethod(cls, @selector(presentDrawable:), reinterpret_cast<IMP>(mrx_presentDrawable));
+    swizzleInstanceMethod(cls, @selector(presentDrawable:atTime:), reinterpret_cast<IMP>(mrx_presentDrawableAtTime));
+    swizzleInstanceMethod(cls, @selector(presentDrawable:afterMinimumDuration:), reinterpret_cast<IMP>(mrx_presentDrawableAfterMinDuration));
+    NSLog(@"[MetalRTX] Swizzled MTLCommandBuffer class: %s", class_getName(cls));
+}
+
+void registerRenderEncoderClass(id<MTLRenderCommandEncoder> encoder) {
+    if (!encoder) return;
+    Class cls = object_getClass(encoder);
+    if (!cls) return;
+    uintptr_t ptr = reinterpret_cast<uintptr_t>(cls);
+    {
+        std::lock_guard<std::mutex> lock(swizzleMutex());
+        if (!swizzledEncoderClasses().insert(ptr).second) return;
+    }
+    swizzleInstanceMethod(cls, @selector(setViewport:), reinterpret_cast<IMP>(mrx_setViewport));
+    swizzleInstanceMethod(cls, @selector(setViewports:count:), reinterpret_cast<IMP>(mrx_setViewports));
+    swizzleInstanceMethod(cls, @selector(setScissorRect:), reinterpret_cast<IMP>(mrx_setScissorRect));
+    swizzleInstanceMethod(cls, @selector(setScissorRects:count:), reinterpret_cast<IMP>(mrx_setScissorRects));
+    swizzleInstanceMethod(cls, @selector(setRenderPipelineState:), reinterpret_cast<IMP>(mrx_setRenderPipelineState));
+    swizzleInstanceMethod(cls, @selector(setVertexBuffer:offset:atIndex:), reinterpret_cast<IMP>(mrx_setVertexBuffer));
+    swizzleInstanceMethod(cls, @selector(setVertexBuffers:offsets:withRange:), reinterpret_cast<IMP>(mrx_setVertexBuffersRange));
+    swizzleInstanceMethod(cls, @selector(setVertexBufferOffset:atIndex:), reinterpret_cast<IMP>(mrx_setVertexBufferOffset));
+    swizzleInstanceMethod(cls, @selector(setVertexBytes:length:atIndex:), reinterpret_cast<IMP>(mrx_setVertexBytes));
+    swizzleInstanceMethod(cls, @selector(setFragmentBuffer:offset:atIndex:), reinterpret_cast<IMP>(mrx_setFragmentBuffer));
+    swizzleInstanceMethod(cls, @selector(setFragmentBuffers:offsets:withRange:), reinterpret_cast<IMP>(mrx_setFragmentBuffersRange));
+    swizzleInstanceMethod(cls, @selector(setFragmentBufferOffset:atIndex:), reinterpret_cast<IMP>(mrx_setFragmentBufferOffset));
+    swizzleInstanceMethod(cls, @selector(setFragmentBytes:length:atIndex:), reinterpret_cast<IMP>(mrx_setFragmentBytes));
+    swizzleInstanceMethod(cls, @selector(setFragmentTexture:atIndex:), reinterpret_cast<IMP>(mrx_setFragmentTexture));
+    swizzleInstanceMethod(cls, @selector(setFragmentTextures:withRange:), reinterpret_cast<IMP>(mrx_setFragmentTexturesRange));
+    swizzleInstanceMethod(cls, @selector(drawPrimitives:vertexStart:vertexCount:), reinterpret_cast<IMP>(mrx_drawPrimitives));
+    swizzleInstanceMethod(cls, @selector(drawPrimitives:vertexStart:vertexCount:instanceCount:), reinterpret_cast<IMP>(mrx_drawPrimitivesInst));
+    swizzleInstanceMethod(cls, @selector(drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:), reinterpret_cast<IMP>(mrx_drawPrimitivesInstBase));
+    swizzleInstanceMethod(cls, @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:), reinterpret_cast<IMP>(mrx_drawIndexed));
+    swizzleInstanceMethod(cls, @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:), reinterpret_cast<IMP>(mrx_drawIndexedInst));
+    swizzleInstanceMethod(cls, @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:), reinterpret_cast<IMP>(mrx_drawIndexedInstBase));
+    swizzleInstanceMethod(cls, @selector(endEncoding), reinterpret_cast<IMP>(mrx_endEncoding));
+    NSLog(@"[MetalRTX] Swizzled MTLRenderCommandEncoder class: %s", class_getName(cls));
+}
+
+// ---------------------------------------------------------------------------
+// fishhook Replacement for MTLCreateSystemDefaultDevice
+// ---------------------------------------------------------------------------
+
+static id<MTLDevice> mrx_MTLCreateSystemDefaultDevice(void) {
+    id<MTLDevice> (*fn)(void) = orig_MTLCreateSystemDefaultDevice;
+    if (!fn) fn = reinterpret_cast<id<MTLDevice> (*)(void)>(dlsym(RTLD_NEXT, "MTLCreateSystemDefaultDevice"));
+    if (!fn) return nil;
+    id<MTLDevice> device = fn();
+    if (device) registerDeviceClass(device);
+    return device;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Public C API & Constructor Entrypoint
+// ---------------------------------------------------------------------------
+
+extern "C" void MetalRTXRequestFrameDump(void) {
+    manualCaptureRequested().store(true, std::memory_order_release);
+    MetalRTXMenuSetDumpStatus(@"Armed...");
+    NSLog(@"[MetalRTX] Manual 1-frame dump armed");
+}
+
+__attribute__((constructor))
+static void MetalRTXInit(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        @autoreleasepool {
+            g_ioQueue = dispatch_queue_create("com.metalrtx.runtime.io", DISPATCH_QUEUE_SERIAL);
+            MetalRTXMenuLoadSettings();
+            registerCAMetalLayer();
+
+            struct rebinding rebs[1] = {
+                {
+                    "MTLCreateSystemDefaultDevice",
+                    reinterpret_cast<void *>(mrx_MTLCreateSystemDefaultDevice),
+                    reinterpret_cast<void **>(&orig_MTLCreateSystemDefaultDevice)
+                }
+            };
+            int rc = rebind_symbols(rebs, 1);
+            NSLog(@"[MetalRTX] v0.3 initialized (fishhook rc=%d)", rc);
+
+            MetalRTXMenuInstallWithRetry(15, MetalRTXRequestFrameDump);
+        }
+    });
+}

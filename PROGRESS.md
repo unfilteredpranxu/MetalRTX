@@ -1,13 +1,13 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 0 — RE & Mapping
-- **Last updated:** 2026-12-23 (Prompt 003 — Phase 0 Hotfix: `v0.2` C++ static-init order crash fix in `MetalRTXLogger.mm`)
+- **Active phase:** Phase 1+2 — Custom Metal Frame Interception, Native Post-Process Shaders, MetalFX Spatial, & In-Game Menu (`v0.3` ready for LiveContainer test)
+- **Last updated:** 2026-12-23 (Prompt 004 — `MetalRTX v0.3` runtime, bloom/fog/ACES/vibrance MSL pipeline, `MTLFXSpatialScaler`, and `MRTX` menu)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
 - **Hard rules:** see [`AGENTS.md`](AGENTS.md) — never violate the 7 architecture rules.
 
-## Phase 0 — RE & Mapping (ACTIVE)
+## Phase 0 — RE & Mapping (COMPLETE ✅)
 
 ### Prompt 001 — Bootstrap + material inspection
 
@@ -31,7 +31,7 @@
 - [x] Compile `MetalRTXLogger.dylib` (`arm64-apple-ios`) via GitHub Actions artifact download (`MetalRTXLogger-arm64-dylib`, built in 21s on `macos-latest`)
 - [x] Install `lief` on Pond OS and run `scripts/inject_dylib.py --ipa <clean.ipa> --dylib MetalRTXLogger.dylib --version v0.1`
 - [x] Transfer `build/MetalRTXLogger-v0.1.ipa` via LocalSend → LiveContainer — dylib loaded cleanly (image index 10) and `MetalRTXLoggerInit()` ran, but aborted inside `swizzleInstanceMethod` (`std::__1::__throw_overflow_error` → `std::__1::__next_prime` while inserting `mrx_nextDrawable` into uninitialized global `g_origImps`; fixed in Prompt 003 / `v0.2`)
-- [ ] Transfer `build/MetalRTXLogger-v0.2.ipa` via LocalSend → LiveContainer, capture `Documents/metal_frame_dump.json`, and finalize manual Phase 0 mapping notes in `docs/renderdragon_metal_map.md` (pass ordering, uniform buffer layout/bindings, vertex formats, world-vs-HUD boundaries, `mc_Entity` tagging plan)
+- [x] Transfer `build/MetalRTXLogger-v0.2.ipa` via LocalSend → LiveContainer, capture `Documents/metal_frame_dump.json` (`docs/metal_frame_dump_26.70_a16.json`, 14 passes, 586 draws, Apple A16 GPU `2360×1640`, MetalFX Spatial+Temporal supported), and finalize Phase 0 frame-graph & world-vs-HUD boundary notes in `docs/renderdragon_metal_map.md`
 
 ### Prompt 003 — Phase 0 Hotfix: `v0.2` static-init-order crash fix
 
@@ -40,18 +40,40 @@
 - [x] Harden `getOrigImp` and `swizzleInstanceMethod` with `noexcept`, C++ `try/catch (...)` + Objective-C `@try/@catch`, thread-safe lookup/insert under `swizzleMutex()`, and safe failure if recording `origImp` throws
 - [x] Local static verification: delimiters balanced (`{}` 232/232, `()` 1081/1081, `[]` 119/119), no remaining old global identifiers or file-scope `std::` variable declarations, host `clang++` singleton assembly emitted `0` `global_var_init`/`cxx_global` symbols, `__weak` global emitted plain BSS `.quad 0`; `scripts/inject_dylib.py` and `.github/workflows/build-logger.yml` untouched
 - [x] Write handoff log `docs/agent_logs/2026-12-23_003_deepseek-v4.1-flash-free_fix_static_init.md`
-- [ ] Push `main` so `.github/workflows/build-logger.yml` rebuilds `MetalRTXLogger-arm64-dylib` from the `v0.2` source
-- [ ] Inject `build/MetalRTXLogger-v0.2.ipa` via `scripts/inject_dylib.py --version v0.2`
-- [ ] Transfer `build/MetalRTXLogger-v0.2.ipa` via LocalSend → LiveContainer, confirm `MetalRTXLoggerInit()` passes `registerCAMetalLayer()`, and capture `Documents/metal_frame_dump.json`
+- [x] Push `main` so `.github/workflows/build-logger.yml` rebuilds `MetalRTXLogger-arm64-dylib` from the `v0.2` source (`macos-15-intel` runner)
+- [x] Inject `build/MetalRTXLogger-v0.2.ipa` via `scripts/inject_dylib.py --version v0.2`
+- [x] Transfer `build/MetalRTXLogger-v0.2.ipa` via LocalSend → LiveContainer, confirm `MetalRTXLoggerInit()` passes `registerCAMetalLayer()`, and capture `Documents/metal_frame_dump.json` (saved as `docs/metal_frame_dump_26.70_a16.json`)
 
-## Phase 1 — Runtime Containment & Instrumentation (PLANNED)
+## Phase 1+2 — Frame Interception, Native Shader Pass, MetalFX Spatial & Menu (`v0.3` — READY FOR TEST)
 
-- [ ] Install `xtool` toolchain on Pond OS (lightweight; verify 8 GB RAM/HDD footprint)
-- [ ] SwiftPM `dynamic` library skeleton for ARM64 `.dylib`
-- [ ] Objective-C method swizzles for `CAMetalLayer`, `MTLCommandQueue`, `MTLCommandBuffer`, `MTLRenderCommandEncoder`
-- [ ] `fishhook` for C symbols (`MTLCreateSystemDefaultDevice`)
-- [ ] Verify no JIT / no W^X / no Dobby / no Cydia Substrate / no inline ARM64 patching
-- [ ] On-device validation of 1-frame logger output and HUD vs world boundary capture
+### Prompt 004 — `MetalRTX v0.3`
+
+- [x] Update `docs/renderdragon_metal_map.md` with verified 14-pass A16 26.70 frame graph (Pass 1 Clear+Clear World-Start, Passes 2..10 world, Pass 11 Load+Clear exact World-End/HUD-Start, Passes 12..13 Hand+HUD)
+- [x] Build `runtime/Sources/MetalRTX/` (`MetalRTX.h`, `MetalRTXShaders.h`, `MetalRTXMenu.{h,mm}`, `MetalRTX.mm`, vendored `fishhook.{c,h}`):
+  - [x] Zero non-trivial C++ global constructors (lazy heap singletons + `os_unfair_lock` + `MRTXRenderResources` ObjC container)
+  - [x] `noexcept` + C++ `try/catch` + ObjC `@try/@catch` swizzle helpers (`method_exchangeImplementations` + `fishhook` only)
+  - [x] Redirects Passes 1..10 to `Private` (`RenderTarget | ShaderRead`, no `ShaderWrite`) offscreen targets matching drawable `pixelFormat` (`BGRA8Unorm`) so immutable MCPE PSOs never fail format validation
+  - [x] Scales & clamps `setViewport:` / `setViewports:count:` / `setScissorRect:` / `setScissorRects:count:` on redirected encoders when render scale < 1.0 (`75%` / `65%`)
+  - [x] Embedded MSL post-process pipeline compiled once and cached in `MTLBinaryArchive` (`Library/Caches/metalrtx_cache.metallib`): 3-mip Dual-Kawase Bloom (`RGBA16Float`), depth-aware Atmospheric Fog (respects `clearDepth` reversed/standard Z, nearest depth sampler), ACES Filmic tonemap + Exposure + Vibrance + Contrast, subtle CAS-lite Sharpening & Vignette
+  - [x] Optional `MTLFXSpatialScaler` upscaling with drawable usage check & `MRTX_UpscaleOut` + blit fallback
+  - [x] Safe fallback: writes shader/pipeline errors to `Documents/metalrtx_error.txt` and renders vanilla cleanly
+  - [x] On-demand Phase 0 `Dump Frame` logger preserved inside `MRTX` menu
+- [x] Compact top-right UIKit `MRTX` menu + live `FPS` pill (Shaders ON/OFF, Bloom, Fog, Exposure, Vibrance, MetalFX Scale `100%/75%/65%`, Sharpen & Vignette, Dump Frame), persisted in `NSUserDefaults`
+- [x] Update `runtime/Package.swift` (adds `MetalRTX` dynamic library product), `scripts/inject_dylib.py` (auto-names `build/<dylib-stem>-<version>.ipa`), and replace `build-logger.yml` with `.github/workflows/build-runtime.yml` on `macos-15-intel` building `MetalRTX.dylib`
+- [x] Static checks passed (Python `py_compile`/`--help`, YAML CI check, C/C++ header syntax, `PostProcessUniforms` 48-byte `static_assert`, brace/paren/bracket balances, 0 bad C++ globals, 0 forbidden tokens, 32 unique `mrx_` hooks)
+- [x] Write handoff log `docs/agent_logs/2026-12-23_004_gemini-helium-high_metal_postprocess_metalfx.md`
+- [ ] Push `main` so `.github/workflows/build-runtime.yml` compiles `MetalRTX.dylib` on `macos-15-intel`
+- [ ] Download `MetalRTX-arm64-dylib`, run `python3 scripts/inject_dylib.py --ipa <input.ipa> --dylib MetalRTX.dylib --version v0.3`
+- [ ] Transfer `build/MetalRTX-v0.3.ipa` via LocalSend → LiveContainer and test on A16 (`iPad15,7`): verify visual pass, Pass 11 HUD crispness, `MRTX` menu sliders, `75%`/`65%` MetalFX Spatial FPS, and zero `metalrtx_error.txt`
+
+## Phase 1 — Runtime Containment & Instrumentation (CORE DONE IN `v0.3`)
+
+- [ ] Install `xtool` toolchain on Pond OS (lightweight; verify 8 GB RAM/HDD footprint) — optional while CI `macos-15-intel` builds fast
+- [x] SwiftPM `dynamic` library skeleton for ARM64 `.dylib` (`MetalRTX` + `MetalRTXLogger`)
+- [x] Objective-C method swizzles for `CAMetalLayer`, `MTLDevice`, `MTLCommandQueue`, `MTLCommandBuffer`, `MTLRenderCommandEncoder`
+- [x] `fishhook` for C symbols (`MTLCreateSystemDefaultDevice`)
+- [x] Verify no JIT / no W^X / no Dobby / no Cydia Substrate / no inline ARM64 patching
+- [x] On-device validation of 1-frame logger output and exact Pass 11 HUD vs world boundary capture
 
 ## Phase 2 — Offline AOT Shader Converter (`.mclpack`) (PLANNED)
 
@@ -96,7 +118,7 @@
 
 ## Exact Next Step
 
-**Prompt 004 — Rebuild and device-test `MetalRTXLogger` `v0.2`:**
-1. Push `main` and let `.github/workflows/build-logger.yml` produce `MetalRTXLogger-arm64-dylib` from the `v0.2` commit; download `MetalRTXLogger.dylib`.
-2. Run `python3 scripts/inject_dylib.py --ipa <input.ipa> --dylib <MetalRTXLogger.dylib> --version v0.2` to produce `build/MetalRTXLogger-v0.2.ipa`.
-3. Transfer via **LocalSend → LiveContainer**, confirm init completes past `registerCAMetalLayer()`, pull `Documents/metal_frame_dump.json`, and complete `docs/renderdragon_metal_map.md` Sections 2–6. Do **not** add speculative RenderDragon/Vibrant Visuals hooks.
+**Build & device-test `MetalRTX v0.3` on A16 (`iPad15,7`):**
+1. Push `main` so `.github/workflows/build-runtime.yml` builds `MetalRTX-arm64-dylib` on `macos-15-intel`; download `MetalRTX.dylib`.
+2. Run `python3 scripts/inject_dylib.py --ipa <input.ipa> --dylib <MetalRTX.dylib> --version v0.3` to create `build/MetalRTX-v0.3.ipa`.
+3. Transfer via **LocalSend → LiveContainer**, test **Shaders ON/OFF**, **Bloom / Fog / Exposure / Vibrance**, **MetalFX Scale (`100% / 75% / 65%`)**, verify crisp un-scaled HUD, and check `Documents/metalrtx_error.txt` if anything falls back.

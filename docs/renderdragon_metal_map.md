@@ -93,11 +93,32 @@ Observed keys: `name`, `register_slot`, `binding_slot`, `type` (e.g. `texture2D`
 | `Terrain*` | None found in 26.70 set | — | Terrain uses `RenderChunk*` |
 | `UI*` | TODO | HUD | Separate HUD pass (strict separation, no MetalFX) |
 
-### Pass ordering / dependencies
+### Pass ordering / dependencies (verified live on Apple A16, MCPE 26.70, 2360×1640)
 
-- TODO (from runtime logger in Prompt 002+): record actual pass order per frame.
-- TODO: map depth-only prepass passes (`DepthOnlyOpaque`, `DepthOnlyAlphaTest`, etc.) to Metal depth/depth-normal targets.
-- TODO: record blend state / color write masks per pass from runtime capture.
+Source capture: [`docs/metal_frame_dump_26.70_a16.json`](metal_frame_dump_26.70_a16.json) (`deviceName: "Apple A16 GPU"`, `Apple7=true`, `Apple8=true`, `Apple9=false`, `Common3=true`, `metalFXSpatial=true`, `metalFXTemporal=true`, `totalRenderPasses: 14`, `totalDrawCalls: 586`, `frameCaptureComplete: true`).
+
+| Pass | Draws | Color (`BGRA8Unorm`, `Shared`, `RenderTarget` only) | Depth / Stencil (`Depth32Float_Stencil8`, `Private`, `RenderTarget` only) | Observed textures (`fragmentTextures`) | Role |
+| --- | --- | --- | --- | --- | --- |
+| 0 | 0 | `Load` / `Store` | `Load` / `Store` | — | Pre-frame setup / tail |
+| 1 | 0 | **`Clear` / `Store`** | **`Clear` / `Store`** | — | **World-Start boundary** |
+| 2 | 1 | `Load` / `Store` | `Load` / `Store` | — | Sky dome |
+| 3 | 313 (250 rec) | `Load` / `Store` | `Load` / `Store` | `(0) 16×16`, `(1) 1024×512` | Opaque terrain (`RenderChunk/Opaque`) |
+| 4 | 139 | `Load` / `Store` | `Load` / `Store` | `(0) 16×16 / 28×21`, `(1) 1024×512` | AlphaTest foliage (`RenderChunk/AlphaTest`) |
+| 5 | 6 | `Load` / `Store` | `Load` / `Store` | `(0) 64×64 / 128×64` | Actors / entities |
+| 6 | 8 | `Load` / `Store` | `Load` / `Store` | `(0) 32×32`, `(1) 32×32` | Particles |
+| 7 | 2 | `Load` / `Store` | `Load` / `Store` | — | Clouds |
+| 8 | 1 | `Load` / `Store` | `Load` / `Store` | — | Celestial / sky layer |
+| 9 | 1 | `Load` / `Store` | `Load` / `Store` | `(0) 32×32` | Sun / Moon |
+| 10 | 88 | `Load` / `Store` | `Load` / `Store` | `(0) 16×16`, `(1) 1024×512` | Water / Transparent (`RenderChunk/Transparent`) |
+| 11 | 0 | **`Load` / `Store`** | **`Clear` / `Store`** | — | **Exact World-End / HUD-Start boundary** |
+| 12 | 1 | `Load` / `Store` | `Load` / `Store` | `(0) 256×256` | First-person hand / held item |
+| 13 | 26 | `Load` / `Store` | `Load` / `Store` | `(0) 1×22 / 4×4 / 14×4 / 16×16` | HUD / UI |
+
+Key hardware constraints discovered in the live dump:
+- All 14 passes render to the drawable color texture (`BGRA8Unorm`, `Shared`, `RenderTarget` only — **no `ShaderRead`**) and depth texture (`Depth32Float_Stencil8`, `Private`, `RenderTarget` only — **no `ShaderRead`**).
+- Therefore MetalRTX redirects Passes 1..10 to its own `Private` offscreen targets with `RenderTarget | ShaderRead` (NO `ShaderWrite`, NO pixel format views to preserve Apple Silicon lossless compression).
+- Because MCPE's existing `MTLRenderPipelineState`s are compiled for `BGRA8Unorm` color + `Depth32Float_Stencil8` depth/stencil, `v0.3` matches `worldColor` to the drawable's `pixelFormat` (`BGRA8Unorm`) to avoid pipeline-format validation crashes, and runs Bloom/Fog/ACES/Vibrance working buffers in `RGBA16Float`. (True HDR `RGBA16Float` `worldColor` requires `newRenderPipelineStateWithDescriptor:` cloning in Phase 3.)
+- Notice `vb0=[(4194304, False)]`: BGFX uses a 4 MiB transient dynamic vertex buffer ring on slot 0.
 
 ---
 
@@ -137,15 +158,13 @@ Observed shader `inputs[]` carry `name`, `type`, `semantic`, `per_instance`, `pr
 
 ---
 
-## 5. World vs HUD Draw-Call Boundaries (to complete from runtime capture)
+## 5. World vs HUD Draw-Call Boundaries (verified from A16 live capture)
 
-> Boundary inference from material names is a starting hypothesis only; confirm with the Prompt 002 1-frame Metal logger before implementing any separation.
-
-- **World candidates (observed material groups):** `RenderChunk*` (5), `Actor*` (22), `Sky*` (2), `Clouds*` (2), `Water*` (3).
-- **HUD / UI candidates (observed material groups):** `UIBase`, `UIBlit`, `UIFill`, `UIGlint`, `UISprite`, `UIText` (6).
-- TODO: record actual `MTLRenderCommandEncoder` boundaries, render pass descriptors, viewport/scissor, depth attachment presence, and pipeline label/state at capture time.
-- TODO: verify whether HUD renders in a separate encoder/pass after world post-processing (required for strict MetalFX separation).
-- TODO: confirm how `HUD` elements mix with world rendering (e.g. `Nametag`, `BlockSelectionOverlay`, `CameraEffect` — not yet categorized).
+- **World-Start signal (Pass 1):** Drawable color `loadAction == Clear` AND depth `loadAction == Clear` (0 draws).
+- **World Passes (Passes 2..10):** 559 total draws (`Sky`, `Opaque Terrain`, `AlphaTest`, `Actors`, `Particles`, `Clouds`, `Sun/Moon`, `Water/Transparent`).
+- **Exact World-End / HUD-Start signal (Pass 11):** Drawable color `loadAction == Load` AND depth `loadAction == Clear` (0 draws).
+- **HUD Passes (Passes 12..13):** First-person hand (1 draw) + HUD/UI (26 draws) rendered natively at full `2360×1640` on top of the post-processed (and optionally MetalFX-upscaled) world output.
+- Strict MetalFX separation is therefore exact at Pass 11 — no HUD/UI elements are touched by Fog, Bloom, Tonemapping, or MetalFX Spatial upscaling.
 
 ---
 
