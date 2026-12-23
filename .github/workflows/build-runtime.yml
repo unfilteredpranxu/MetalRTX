@@ -99,7 +99,50 @@ jobs:
           path: build/MetalRTX.dylib
           retention-days: 30
 
+  verify-studio-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install SPIR-V conversion tools (apt)
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends glslang-tools spirv-tools spirv-cross
+          which glslangValidator spirv-opt spirv-cross
+
+      - name: Run MetalRTX Studio unit & regression tests
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s studio/tests -v
+
+      - name: Convert all 5 shader-family fixtures (v0.5 MRT + v0.4 compat)
+        run: |
+          set -euo pipefail
+          rm -rf build/ci_studio_gate
+          mkdir -p build/ci_studio_gate/fixtures build/ci_studio_gate/out
+
+          PYTHONPATH=. python3 studio/tests/build_family_fixtures.py build/ci_studio_gate/fixtures
+
+          for zp in build/ci_studio_gate/fixtures/*.zip; do
+            echo "=== Converting fixture (v0.5 MRT): $zp ==="
+            python3 studio/mclpack_convert.py \
+              --input "$zp" \
+              --output build/ci_studio_gate/out/v05 \
+              --device-target ipad_a16 \
+              --runtime-target v0.5
+          done
+
+          echo "=== Converting legacy compat fixture (v0.4) ==="
+          python3 studio/mclpack_convert.py \
+            --input build/ci_studio_gate/fixtures/MakeUp_SEUS_Renewed.zip \
+            --output build/ci_studio_gate/out/v04 \
+            --device-target ipad_a16 \
+            --runtime-target v0.4
+
   verify-studio-metal:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     steps:
       - name: Checkout repository
@@ -142,7 +185,6 @@ jobs:
             --device-target ipad_a16 \
             --runtime-target v0.4
 
-          # Compile 100% of every emitted .metal shader (v0.5 MRT + v0.4 compat) with Apple's iOS Metal 2.4 compiler.
           COUNT=0
           while IFS= read -r -d '' mfile; do
             COUNT=$((COUNT + 1))

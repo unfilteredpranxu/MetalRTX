@@ -322,7 +322,7 @@ def load_pack_contents(input_path: str | Path) -> PackContents:
                 DeferredPass(
                     name=f"{dim}/{stem}",
                     rel_path=rel,
-                    reason=f"Deferred dimension pack ({dim} / {dim_label}) — Overworld world0 only in Studio v0.4.0",
+                    reason=f"Deferred dimension pack ({dim} / {dim_label}) — Overworld world0 only in Studio v0.4.1",
                 )
             )
 
@@ -436,6 +436,70 @@ class PreprocessResult:
     cycles: list[str] = field(default_factory=list)
     directives_sanitized: int = 0
     warnings: list[str] = field(default_factory=list)
+
+
+def extract_asset_bytes(
+    input_path: str | Path,
+    shaders_root_prefix: str,
+    rel_asset_path: str,
+) -> tuple[bytes, str] | None:
+    """Locate a binary LUT/texture asset inside a shader pack (.zip or folder).
+
+    Searches `shaders/<rel_asset_path>` first, then pack root `<rel_asset_path>`,
+    case-insensitively, rejecting any path traversal (`..` / absolute paths).
+    """
+    cleaned = rel_asset_path.replace("\\", "/").strip().lstrip("/")
+    if not cleaned or ":" in cleaned or ".." in PurePosixPath(cleaned).parts:
+        return None
+    norm_rel = _normalize_posix(cleaned)
+    if not norm_rel:
+        return None
+
+    prefix_norm = shaders_root_prefix.replace("\\", "/")
+    if prefix_norm and not prefix_norm.endswith("/"):
+        prefix_norm += "/"
+    parent_prefix = ""
+    parts = [p for p in prefix_norm.strip("/").split("/") if p]
+    if len(parts) >= 2:
+        parent_prefix = "/".join(parts[:-1]) + "/"
+
+    candidates = [
+        prefix_norm + norm_rel,
+        (parent_prefix + norm_rel) if parent_prefix else norm_rel,
+        norm_rel,
+    ]
+    candidates_low = [c.lower() for c in candidates]
+    path = Path(input_path)
+
+    if path.is_dir():
+        for cand in candidates:
+            fp = path / cand
+            if fp.is_file():
+                return fp.read_bytes(), norm_rel
+        # Case-insensitive fallback scan inside shaders/ dir.
+        shaders_dir = path / prefix_norm.rstrip("/") if prefix_norm else path
+        if shaders_dir.is_dir():
+            target_low = norm_rel.lower()
+            for fp in shaders_dir.rglob("*"):
+                if not fp.is_file():
+                    continue
+                rel_fp = fp.relative_to(shaders_dir).as_posix()
+                if rel_fp.lower() == target_low:
+                    return fp.read_bytes(), rel_fp
+        return None
+
+    if zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path, "r") as zf:
+            name_map = {
+                _normalize_posix(info.filename).lower(): info
+                for info in zf.infolist()
+                if not info.is_dir() and _is_safe_zip_member(info.filename.replace("\\", "/"))
+            }
+            for cand_low in candidates_low:
+                info = name_map.get(cand_low)
+                if info is not None and info.file_size <= 32 * 1024 * 1024:
+                    return zf.read(info), norm_rel
+    return None
 
 
 def expand_includes(

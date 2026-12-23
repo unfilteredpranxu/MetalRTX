@@ -410,6 +410,71 @@ class EndToEndConversionTests(unittest.TestCase):
         self.assertEqual(out, "float4 d = mrtx_sample_depth(_mrtx_tex_depthtex0, _mrtx_near_samp, in.uv);\n")
         self.assertEqual(out.count("("), out.count(")"))
 
+    def test_texcoord_rewrite_validator_vec4_and_lut_bundling(self) -> None:
+        import base64
+
+        # 1. Minimal valid 1x1 PNG bytes bundled into pack.
+        tiny_png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        )
+        pack_root = self.tmpdir / "CompLutPack"
+        (pack_root / "shaders" / "lib" / "textures").mkdir(parents=True)
+        (pack_root / "shaders" / "lib" / "textures" / "noise.png").write_bytes(tiny_png)
+        (pack_root / "shaders" / "shaders.properties").write_text(
+            "pack.name = Comp LUT Test\n"
+            "texture.noise = lib/textures/noise.png\n",
+            encoding="utf-8",
+        )
+        # Test noperspective in vec2 texCoord (Complementary pattern) + DRAWBUFFERS:46.
+        (pack_root / "shaders" / "composite.fsh").write_text(
+            "#version 330 compatibility\n"
+            "/* DRAWBUFFERS:46 */\n"
+            "uniform sampler2D colortex0;\n"
+            "noperspective in vec2 texCoord;\n"
+            "void main() {\n"
+            "    vec3 c = texture(colortex0, texCoord).rgb;\n"
+            "    gl_FragData[0] = vec4(c, 1.0);\n"
+            "    gl_FragData[1] = vec4(c * 0.5, 1.0);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        # Test varying vec4 texcoord (SEUS Renewed / SEUS v11 pattern).
+        (pack_root / "shaders" / "final.fsh").write_text(
+            "#version 120\n"
+            "uniform sampler2D colortex4;\n"
+            "uniform sampler2D noisetex;\n"
+            "varying vec4 texcoord;\n"
+            "void main() {\n"
+            "    vec3 c = texture2D(colortex4, texcoord.xy).rgb;\n"
+            "    c += texture2D(noisetex, texcoord.st).rgb * 0.01;\n"
+            "    gl_FragColor = vec4(c, 1.0);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        res = convert_pack(pack_root, self.tmpdir / "out_complut", make_zip=True, runtime_target="v0.5")
+        self.assertTrue(res.success, f"Errors: {res.validation.errors} / {res.report}")
+        self.assertEqual(res.report["luts_bundled_count"], 1)
+        lut = res.manifest["luts"][0]
+        self.assertTrue(lut["bundled"])
+        self.assertTrue((Path(res.output_dir) / lut["path"]).is_file())
+        # Verify real DRAWBUFFERS:46 preserved in output_targets!
+        self.assertEqual(res.manifest["passes"][0]["output_targets"], ["colortex4", "colortex6"])
+        # Verify NO in.texCoord survived and vec4 texcoord wasn't dropped to float2(0.0).
+        comp_msl = (Path(res.output_dir) / "shaders" / "composite.metal").read_text(encoding="utf-8")
+        self.assertNotIn("in.texCoord", comp_msl)
+        self.assertIn("in.uv", comp_msl)
+        final_msl = (Path(res.output_dir) / "shaders" / "final.metal").read_text(encoding="utf-8")
+        self.assertNotIn("sample(_mrtx_lin_samp, float2(0.0))", final_msl)
+        self.assertIn("in.uv", final_msl)
+
+        # 2. Verify validator explicitly rejects bogus `in.texCoord`.
+        (Path(res.output_dir) / "shaders" / "composite.metal").write_text(
+            comp_msl.replace("in.uv", "in.texCoord"), encoding="utf-8"
+        )
+        bad_val = validate_mclpack(res.output_dir)
+        self.assertFalse(bad_val.passed)
+        self.assertTrue(any("in.texCoord" in e for e in bad_val.errors))
+
     def test_all_five_shader_families_and_device_targets(self) -> None:
         from studio.tests.build_family_fixtures import write_all_family_fixtures
 
@@ -424,7 +489,7 @@ class EndToEndConversionTests(unittest.TestCase):
             self.assertTrue(res.success, f"{zp.name} failed: {res.validation.errors} / {res.report['passes']}")
             self.assertEqual(res.validation.error_count if hasattr(res.validation, "error_count") else len(res.validation.errors), 0)
             self.assertEqual(res.manifest["device_target"]["id"], target)
-            self.assertEqual(res.report["studio_version"], "0.4.0")
+            self.assertEqual(res.report["studio_version"], "0.4.1")
             self.assertEqual(res.manifest["runtime_target"], "v0.5")
 
             if "MakeUp" in zp.name:
@@ -615,7 +680,7 @@ class WebServerTests(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             health = json.loads(resp.read().decode("utf-8"))
             self.assertTrue(health["toolchain"]["ready"])
-            self.assertEqual(health["studio_version"], "0.4.0")
+            self.assertEqual(health["studio_version"], "0.4.1")
             self.assertIn("glslang_version", health["toolchain"])
             self.assertEqual(len(health["device_targets"]), 3)
             self.assertEqual(health["runtime_targets"], ["v0.5", "v0.4"])

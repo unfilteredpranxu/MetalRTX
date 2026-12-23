@@ -119,6 +119,24 @@ def _check_fragment_safety(clean_msl: str, sig: str, body_open: int, file_label:
     if body_close == -1:
         return
     body = clean_msl[body_open + 1 : body_close]
+
+    # 3. Reject any `in.<field>` inside fragment body that is not a declared member of struct FullscreenOut.
+    fs_out_m = re.search(r"\bstruct\s+FullscreenOut\s*\{(.*?)\}\s*;", clean_msl, re.DOTALL)
+    allowed_in_fields = {"position", "uv"}
+    if fs_out_m:
+        parsed_fields = set(
+            re.findall(r"\b(?:float[234]?|half[234]?|int[234]?|uint[234]?)\s+([A-Za-z_][A-Za-z0-9_]*)\b", fs_out_m.group(1))
+        )
+        if parsed_fields:
+            allowed_in_fields = parsed_fields
+    for im in re.finditer(r"(?<![A-Za-z0-9_.])in\.([A-Za-z_][A-Za-z0-9_]*)\b", body):
+        fld = im.group(1)
+        if fld not in allowed_in_fields:
+            errors.append(
+                f"{file_label}: pass '{pass_name}' references 'in.{fld}', which is not a member of "
+                f"struct FullscreenOut ({sorted(allowed_in_fields)})."
+            )
+            break
     if re.search(r"(?<![A-Za-z0-9_])out\.[A-Za-z_]", body):
         has_param_decl = bool(re.search(r"\b[A-Za-z_][A-Za-z0-9_]*\s+out\b", sig))
         has_local_decl = bool(re.search(r"\b[A-Za-z_][A-Za-z0-9_]*\s+out\s*(?:=|;|\[)", body))

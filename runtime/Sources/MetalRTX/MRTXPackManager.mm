@@ -1,5 +1,5 @@
 // MRTXPackManager.mm — Universal Native Metal `.mclpack` Loader, 8-Target MRT Ping-Pong Pool,
-// Native 2D/3D LUT Loader, Async Compiler & Bundled MetalRTX_Cinema v2.1.0 (v0.5.0).
+// Native 2D/3D LUT Loader, Async Compiler & Bundled MetalRTX_Cinema v2.1.0 (v0.5.1).
 //
 // Strictly ARC-safe, zero non-trivial C++ global constructors, zero UI-thread stalls,
 // sandbox-relative paths via NSSearchPathForDirectoriesInDomains only.
@@ -2092,6 +2092,11 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                 compiled.mrtPassCount = mrtPassCount;
                 compiled.skippedPassCount = skippedPassCount;
                 compiled.lutCount = info.luts.count;
+                BOOL hasFinal = NO;
+                for (MRTXCompiledPass *cp in compiledPasses) {
+                    if (cp.isFinal) { hasFinal = YES; break; }
+                }
+                compiled.hasFinalPass = hasFinal;
                 compiled.colortexPingA = [NSMutableArray arrayWithCapacity:8];
                 compiled.colortexPingB = [NSMutableArray arrayWithCapacity:8];
                 for (int i = 0; i < 8; ++i) {
@@ -2123,13 +2128,21 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
 
                 if (swapped) {
                     double elapsedMs = (CACurrentMediaTime() - t0) * 1000.0;
-                    MRTXPackManagerLogDebug([NSString stringWithFormat:@"pack_compiled id=%@ profile=%@ passes=%lu mrt=%lu luts=%lu(%lu loaded) skipped=%lu poolMask=0x%02x synth=%d ms=%.1f",
+                    NSUInteger fallbackLUTCount = (info.luts.count >= loadedLUTCount)
+                        ? (info.luts.count - loadedLUTCount) : 0;
+                    MRTXPackManagerLogDebug([NSString stringWithFormat:@"pack_lut_loaded id=%@ loaded=%lu/%lu fallback=%lu",
+                                             info.packId,
+                                             (unsigned long)loadedLUTCount,
+                                             (unsigned long)info.luts.count,
+                                             (unsigned long)fallbackLUTCount]);
+                    MRTXPackManagerLogDebug([NSString stringWithFormat:@"pack_compiled id=%@ profile=%@ passes=%lu mrt=%lu luts=%lu(%lu loaded) skipped=%lu hasFinal=%d poolMask=0x%02x synth=%d ms=%.1f",
                                              info.packId, profLabel,
                                              (unsigned long)compiledPasses.count,
                                              (unsigned long)mrtPassCount,
                                              (unsigned long)info.luts.count,
                                              (unsigned long)loadedLUTCount,
                                              (unsigned long)skippedPassCount,
+                                             hasFinal ? 1 : 0,
                                              referencedColortexMask,
                                              useSynth ? 1 : 0,
                                              elapsedMs]);

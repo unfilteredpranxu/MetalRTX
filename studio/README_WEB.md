@@ -1,4 +1,4 @@
-# MetalRTX Studio v0.4.0 — Web Hosting & Local Run Guide
+# MetalRTX Studio v0.4.1 — Web Hosting & Local Run Guide
 
 ## 1. Local Launch (Pond OS / Linux / macOS)
 
@@ -13,8 +13,8 @@ Open `http://127.0.0.1:8787/` on desktop (or pass `--host 0.0.0.0` to open from 
 ## 2. One-Click Docker Build
 
 ```bash
-docker build -f studio/Dockerfile -t metalrtx-studio:v0.4.0 .
-docker run --rm -p 7860:7860 metalrtx-studio:v0.4.0
+docker build -f studio/Dockerfile -t metalrtx-studio:v0.4.1 .
+docker run --rm -p 7860:7860 metalrtx-studio:v0.4.1
 ```
 
 ## 3. Free Hosting Deployment

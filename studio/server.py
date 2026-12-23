@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MetalRTX Studio v0.4.0 — Lightweight stdlib HTTP server for batch drag-and-drop conversion."""
+"""MetalRTX Studio v0.4.1 — Lightweight stdlib HTTP server for batch drag-and-drop conversion."""
 
 from __future__ import annotations
 
@@ -401,7 +401,7 @@ def create_server(host: str = "127.0.0.1", port: int = 8787) -> ThreadingHTTPSer
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="metalrtx-studio-server",
-        description="Serve the MetalRTX Studio v0.4.0 batch drag-and-drop shader converter web UI.",
+        description="Serve the MetalRTX Studio v0.4.1 batch drag-and-drop shader converter web UI.",
     )
     parser.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"), help="Bind address")
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8787")), help="Listen port")

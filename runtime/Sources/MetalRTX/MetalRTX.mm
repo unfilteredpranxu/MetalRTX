@@ -1,4 +1,4 @@
-// MetalRTX.mm — Phase 1+2 Custom Metal Runtime, 8-Target MRT Pool, LUT Loader & Live Lighting/Weather (v0.5.0)
+// MetalRTX.mm — Phase 1+2 Custom Metal Runtime, 8-Target MRT Pool, LUT Loader & Live Lighting/Weather (v0.5.1)
 //
 // Features:
 //   - Zero Vibrant Visuals dependency.
@@ -1559,6 +1559,27 @@ static inline id<MTLTexture> getPoolSlotTex(NSMutableArray *pool, NSInteger idx)
     return (obj && obj != [NSNull null]) ? (id<MTLTexture>)obj : nil;
 }
 
+void encodeClearColorTexture(id<MTLCommandBuffer> cmdBuf,
+                             id<MTLTexture> target,
+                             double r, double g, double b, double a,
+                             NSString *label) {
+    if (!cmdBuf || !target) return;
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = target;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rpd.colorAttachments[0].clearColor = MTLClearColorMake(r, g, b, a);
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+    SEL encSel = @selector(renderCommandEncoderWithDescriptor:);
+    IMP origEncImp = getOrigImp(cmdBuf, encSel);
+    if (!origEncImp) return;
+    id<MTLRenderCommandEncoder> enc =
+        reinterpret_cast<id<MTLRenderCommandEncoder> (*)(id, SEL, MTLRenderPassDescriptor *)>(origEncImp)(cmdBuf, encSel, rpd);
+    if (!enc) return;
+    enc.label = label;
+    [enc endEncoding];
+}
+
 BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                                 id<MTLTexture> realDrawableColor,
                                 const ActiveWorldFrame &frame,
@@ -1574,7 +1595,21 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
         return NO;
     }
 
-    // Initialize 8-target ping-pong read state.
+    // If a converted pack's final pass failed to compile (e.g. skippedPassCount > 0 && !hasFinalPass),
+    // fall back cleanly to presenting Bedrock's live scene color instead of showing magenta/black garbage.
+    if (!pack.hasFinalPass && pack.skippedPassCount > 0) {
+        if (res.quadCopyPSO && res.worldColor) {
+            metalrtx::PostProcessUniforms copyU{};
+            encodeFullscreenPass(cmdBuf, realDrawableColor, res.quadCopyPSO,
+                                 res.worldColor, nil, nil,
+                                 res.linearSampler, nil, copyU, @"MRTX_MissingFinalFallback");
+            return YES;
+        }
+        return NO;
+    }
+
+    // Initialize 8-target ping-pong read state; clear unseeded secondary slots to finite (0,0,0,1)
+    // so converted shaders never sample undefined GPU memory or NaN garbage.
     id<MTLTexture> activeColortex[8] = {nil, nil, nil, nil, nil, nil, nil, nil};
     bool pingFlip[8] = {false, false, false, false, false, false, false, false};
     for (int i = 0; i < 8; ++i) {
@@ -1593,6 +1628,12 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
             pingFlip[0] = true;
             pingFlip[1] = true;
             pingFlip[2] = true;
+        }
+        for (int i = 3; i < 8; ++i) {
+            if ((pack.referencedColortexMask & (1u << (uint32_t)i)) == 0) continue;
+            id<MTLTexture> ctA = getPoolSlotTex(pack.colortexPingA, i);
+            if (ctA) encodeClearColorTexture(cmdBuf, ctA, 0.0, 0.0, 0.0, 1.0,
+                                             [NSString stringWithFormat:@"MRTX_Clear_C%d", i]);
         }
     } else {
         // Preserve MetalRTX_Cinema v2.1.0 normal+water layout in colortex1.
@@ -2972,7 +3013,7 @@ static void MetalRTXInit(void) {
                 }
             };
             int rc = rebind_symbols(rebs, 1);
-            NSLog(@"[MetalRTX v0.5.0] initialized (fishhook rc=%d)", rc);
+            NSLog(@"[MetalRTX v0.5.1] initialized (fishhook rc=%d)", rc);
 
             MetalRTXMenuInstallWithRetry(15, MetalRTXRequestFrameDump, getActiveMetalDevice);
         }

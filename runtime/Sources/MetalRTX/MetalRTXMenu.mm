@@ -1,7 +1,8 @@
-// MetalRTXMenu.mm — Lightweight v0.5.0 iOS/iPadOS UI for MetalRTX.
+// MetalRTXMenu.mm — Lightweight v0.5.1 iOS/iPadOS UI for MetalRTX.
 // Plain UIKit controls only (zero blur views, zero system popup menus),
 // draggable "MRTX · FPS" capsule pill, inline collapsible pack switcher,
-// live v0.5 telemetry footer, Environment (Weather/Time) overrides, and clean Shaders / Performance tabs.
+// horizontally scrollable profile bar, live v0.5 telemetry footer,
+// Environment (Weather/Time) overrides, and tight Shaders / Performance tabs.
 // Zero non-trivial C++ global constructors; zero ARC-banned property names.
 
 #import "MetalRTXMenu.h"
@@ -11,8 +12,8 @@
 #import <UIKit/UIKit.h>
 #import <os/lock.h>
 
-static NSString *const kMRTXVersionBanner = @"MetalRTX v0.5.0";
-static NSString *const kMRTXVersionBadge  = @"v0.5.0";
+static NSString *const kMRTXVersionBanner = @"MetalRTX v0.5.1";
+static NSString *const kMRTXVersionBadge  = @"v0.5.1";
 
 static os_unfair_lock g_settingsLock = OS_UNFAIR_LOCK_INIT;
 static MetalRTXSettingsSnapshot g_settings = {
@@ -190,6 +191,7 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
 @property (nonatomic, weak) UISegmentedControl *tabSwitch;
 @property (nonatomic, weak) UIStackView *shadersTabStack;
 @property (nonatomic, weak) UIView *profileContainer;
+@property (nonatomic, weak) UIScrollView *profileScrollView;
 @property (nonatomic, weak) UIStackView *profileRowStack;
 @property (nonatomic, weak) UIScrollView *optionsScrollView;
 @property (nonatomic, weak) UIStackView *dynamicStack;
@@ -645,12 +647,26 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
                                             titleColor:fg
                                            borderColor:border
                                           cornerRadius:8.0
-                                                insets:NSDirectionalEdgeInsetsMake(4.0, 4.0, 4.0, 4.0)
+                                                insets:NSDirectionalEdgeInsetsMake(4.0, 11.0, 4.0, 11.0)
                                              alignment:UIControlContentHorizontalAlignmentCenter];
+        if (@available(iOS 15.0, *)) {
+            UIButtonConfiguration *pc = btn.configuration;
+            if (pc) {
+                pc.titleLineBreakMode = NSLineBreakByClipping;
+                btn.configuration = pc;
+            }
+        }
+        btn.titleLabel.numberOfLines = 1;
+        btn.titleLabel.lineBreakMode = NSLineBreakByClipping;
+        [btn setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+        [btn setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
         btn.tag = (NSInteger)i;
         [btn addTarget:self action:@selector(onProfileButtonTapped:) forControlEvents:UIControlEventTouchUpInside];
         [btn.heightAnchor constraintEqualToConstant:26.0].active = YES;
         [row addArrangedSubview:btn];
+    }
+    if (self.profileScrollView) {
+        [self.profileScrollView setContentOffset:CGPointZero animated:NO];
     }
 }
 
@@ -1055,21 +1071,41 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     UIView *profContainer = [[UIView alloc] init];
     profContainer.translatesAutoresizingMaskIntoConstraints = NO;
     profContainer.userInteractionEnabled = YES;
+
+    UIScrollView *profScroll = [[UIScrollView alloc] init];
+    profScroll.translatesAutoresizingMaskIntoConstraints = NO;
+    profScroll.userInteractionEnabled = YES;
+    profScroll.showsHorizontalScrollIndicator = NO;
+    profScroll.showsVerticalScrollIndicator = NO;
+    profScroll.alwaysBounceHorizontal = YES;
+    profScroll.alwaysBounceVertical = NO;
+    profScroll.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    [profContainer addSubview:profScroll];
+
     UIStackView *profRow = [[UIStackView alloc] init];
     profRow.translatesAutoresizingMaskIntoConstraints = NO;
     profRow.userInteractionEnabled = YES;
     profRow.axis = UILayoutConstraintAxisHorizontal;
-    profRow.distribution = UIStackViewDistributionFillEqually;
-    profRow.spacing = 5.0;
-    [profContainer addSubview:profRow];
+    profRow.distribution = UIStackViewDistributionFill;
+    profRow.alignment = UIStackViewAlignmentCenter;
+    profRow.spacing = 6.0;
+    [profScroll addSubview:profRow];
+
     [NSLayoutConstraint activateConstraints:@[
-        [profRow.topAnchor constraintEqualToAnchor:profContainer.topAnchor],
-        [profRow.bottomAnchor constraintEqualToAnchor:profContainer.bottomAnchor],
-        [profRow.leadingAnchor constraintEqualToAnchor:profContainer.leadingAnchor],
-        [profRow.trailingAnchor constraintEqualToAnchor:profContainer.trailingAnchor]
+        [profScroll.topAnchor constraintEqualToAnchor:profContainer.topAnchor],
+        [profScroll.bottomAnchor constraintEqualToAnchor:profContainer.bottomAnchor],
+        [profScroll.leadingAnchor constraintEqualToAnchor:profContainer.leadingAnchor],
+        [profScroll.trailingAnchor constraintEqualToAnchor:profContainer.trailingAnchor],
+        [profScroll.heightAnchor constraintEqualToConstant:28.0],
+        [profRow.topAnchor constraintEqualToAnchor:profScroll.contentLayoutGuide.topAnchor],
+        [profRow.bottomAnchor constraintEqualToAnchor:profScroll.contentLayoutGuide.bottomAnchor],
+        [profRow.leadingAnchor constraintEqualToAnchor:profScroll.contentLayoutGuide.leadingAnchor],
+        [profRow.trailingAnchor constraintEqualToAnchor:profScroll.contentLayoutGuide.trailingAnchor],
+        [profRow.heightAnchor constraintEqualToAnchor:profScroll.frameLayoutGuide.heightAnchor]
     ]];
     [shadersTab addArrangedSubview:profContainer];
     self.profileContainer = profContainer;
+    self.profileScrollView = profScroll;
     self.profileRowStack = profRow;
 
     UIScrollView *scroll = [[UIScrollView alloc] init];
@@ -1105,12 +1141,13 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     [shadersTab addArrangedSubview:scroll];
     [rootStack addArrangedSubview:shadersTab];
 
-    // 2e. Performance Tab
+    // 2e. Performance Tab (tight vertical flow, zero wasted gaps)
     UIStackView *perfTab = [[UIStackView alloc] init];
     perfTab.translatesAutoresizingMaskIntoConstraints = NO;
     perfTab.userInteractionEnabled = YES;
     perfTab.axis = UILayoutConstraintAxisVertical;
-    perfTab.spacing = 12.0;
+    perfTab.distribution = UIStackViewDistributionFill;
+    perfTab.spacing = 10.0;
     perfTab.hidden = YES;
     self.perfTabStack = perfTab;
 

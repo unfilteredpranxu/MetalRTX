@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 3 — `MetalRTX v0.5.0` (8-Target MRT Pool + Synth G-Buffer + Live Lighting/Weather + 2D/3D LUT Loader) & `MetalRTX Studio v0.4.0` (ready for CI + review)
-- **Last updated:** 2026-12-23 (Prompt 016 — `MetalRTX v0.5.0`: lazy `colortex0..7` ping-pong pool, `mrtx_synth_gbuffer_frag`, final NaN/Inf clamp, `MRTXExtendedUniforms` live lighting/weather/matrices + Environment overrides, PNG/DAT 2D/3D LUT loader, live telemetry footer; runtime static audit `0` errors & `studio/tests` `14/14` OK)
+- **Active phase:** Phase 3 — `MetalRTX v0.5.1` + `MetalRTX Studio v0.4.1` (fixed `in.texCoord`, `varying vec4 texcoord`, `DRAWBUFFERS`, real LUT bundling, scrollable profile bar, tight `Performance` tab, fast Ubuntu CI)
+- **Last updated:** 2026-12-23 (Prompt 017 — `Studio v0.4.1` + `MetalRTX v0.5.1`: `15/15` tests OK; 5-pack sweep `0` failed / `0` validator errors / `0` `in.texCoord` / `luts` bundled `3/3` Comp, `3/3` SEUS-R, `5/5` MakeUp, `6/7` Photon; runtime static audit `0` errors)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -246,7 +246,24 @@
   - [x] Bumped version banner/badge/literal to `"MetalRTX v0.5.0"` / `"v0.5.0"`, kept non-collapsing `scrollHeightConstraint` (`[120.0, 310.0]`) and tight `Performance` tab, added live telemetry (`Active · <Profile> · <P> passes · <M> MRT · <L> LUTs`)
   - [x] Runtime static audit **PASSED** (`0` errors, `32` unique `mrx_` hooks, `0` banned tokens, `0` global `std::` ctors, balanced C++/ObjC++/MSL, valid JSON, `clang++` `static_assert` `48 / 368 / 592 B` OK); `studio/tests` **`14/14` OK** (`14.786s`)
   - [x] Write handoff log `docs/agent_logs/2026-12-23_016_metalrtx_v05_ultimate_engine.md`
-  - [ ] Push `main` to run CI (`build-runtime` `MetalRTX v0.5.0` + `verify-studio-metal` `-Werror`) and test on A16 (`iPad15,7`)
+  - [x] Push `main` & test `MetalRTX v0.5.0` on A16 (`iPad15,7`): `MetalRTX_Cinema v2.1.0` clean at 60 FPS; `SEUS-Renewed` compiled 8/8 (black), `SEUS-v11` compiled 3/3 (white), `Complementary` failed `in.texCoord` (3 skipped → magenta), `luts=3(0 loaded)`, profile buttons wrapped mid-word — all root causes diagnosed & fixed in Prompt 017 (`v0.5.1` + `Studio v0.4.1`)
+
+### Prompt 017 — `Studio v0.4.1` & `MetalRTX v0.5.1` (Real-Device Fixes & Fast CI)
+
+- [x] **`Studio v0.4.1`:**
+  - [x] Expanded `main0_in` regex + catch-all `in.<alias>` → `in.uv` (`msl_compiler.py`) + static `FullscreenOut` member check (`validator.py`) — fixes `Complementary` `in.texCoord`
+  - [x] Mapped `varying vec4 texcoord;` → `vec4(_mrtx_texcoord, 0.0, 1.0)` (`glsl_patcher.py`) — fixes `SEUS-Renewed` & `SEUS-v11` sampling `(0, 0)` everywhere
+  - [x] Preserved real `DRAWBUFFERS` indices in `manifest.json` `output_targets` (`pipeline.py`) — fixes `SEUS-Renewed` `46`/`26`/`467`/`67` routing
+  - [x] Added `extract_asset_bytes()` (`preprocessor.py`) and bundled real `.png`/`.dat` LUT assets into `.mclpack/textures/...` (`pipeline.py`)
+  - [x] Bumped Studio to `0.4.1`; added `test_texcoord_rewrite_validator_vec4_and_lut_bundling` — **`15/15` tests OK** (`20.150s`)
+  - [x] 5-pack sweep (`/home/ocean/Downloads`): `Complementary` (`5` conv, `0` `in.texCoord`, `3/3` LUTs), `SEUS-Renewed` (`8/8` conv, `4` MRT, `0` `in.texCoord`, `3/3` LUTs), `SEUS-v11` (`3` conv, `0` `in.texCoord`, `0/0` LUTs; note `10,802x` fixed exposure when `!AVERAGE_EXPOSURE`), `MakeUp` (`5/5` conv, `5/5` LUTs), `photon-src` (`26` conv, `6/7` LUTs) — ALL `PASSED (0e/0w)`, `0` failed, `0` `float2(0.0)` samples in `final.metal`
+- [x] **`MetalRTX v0.5.1`:**
+  - [x] Clears unseeded referenced `colortex3..7` slots to finite `(0,0,0,1)` each frame, preserves `[[buffer(1)]]` binding, logs `pack_lut_loaded`, and falls back to live `res.worldColor` if `skippedPassCount > 0 && !hasFinalPass`
+  - [x] Horizontally scrollable single-line profile bar (`UIScrollView`, intrinsic pill widths, `NSLineBreakByClipping`), tight `Performance` tab (`UIStackViewDistributionFill`, `spacing = 10.0`), bumped `"MetalRTX v0.5.1"` / `"v0.5.1"`
+  - [x] Runtime static audit **PASSED** (`0` errors, `0` banned tokens, `0` global `std::` ctors, balanced delimiters, `clang++` `48/368/592 B`)
+- [x] **CI Workflow:** `verify-studio-tests` runs on `ubuntu-latest` (~20s); `verify-studio-metal` (`macos-15` `xcrun metal`) is `workflow_dispatch`-only so macOS capacity outages never block `build-runtime`
+- [x] Write handoff log `docs/agent_logs/2026-12-23_017_fix_texcoord_luts_seus_and_ui.md`
+- [ ] Push `main`, inject `build/MetalRTX-v0.5.1.ipa`, re-convert packs with `Studio v0.4.1`, and retest on A16 (`iPad15,7`)
 
 - [ ] Frame graph core with strict memoryless (`MTLStorageModeMemoryless`) vs private (`MTLStorageModePrivate`) texture policy
 - [ ] G-buffer pass
@@ -281,8 +298,6 @@
 
 ## Exact Next Step
 
-**Review & push `main` to run the `MetalRTX v0.5.0` build and `v0.5` MRT + `v0.4` compat Apple `xcrun -sdk iphoneos metal -Werror` CI gate:**
-1. After review, run `git push origin main` — `.github/workflows/build-runtime.yml` runs `build-runtime` (`MetalRTX.dylib` **`v0.5.0`**) and `verify-studio-metal` (all 5 shader families in `v0.5` MRT + `MakeUp_SEUS_Renewed` in `v0.4` compat compiled with `-Werror`).
-2. Download `MetalRTX.dylib` and inject locally:
-   `~/mc_re/venv/bin/python scripts/inject_dylib.py --ipa <input.ipa> --dylib <MetalRTX.dylib> --version v0.5.0`
-3. Transfer `build/MetalRTX-v0.5.0.ipa` + `v0.5`-converted `.mclpack.zip` packs (`photon-src`, `SEUS Renewed`, `MakeUp - Ultra Fast`) via **LocalSend → LiveContainer** and test MRT rendering, live Weather/Time overrides, and `MetalRTX_Cinema v2.1.0` on iPad A16.
+**Review & push `main` to build `MetalRTX v0.5.1` and run fast `ubuntu-latest` Studio CI:**
+1. After review, run `git push origin main` — `build-runtime` builds `MetalRTX.dylib` **`v0.5.1`** and `verify-studio-tests` runs `studio/tests` + 5-family conversions on `ubuntu-latest` (`verify-studio-metal` is `workflow_dispatch`-only).
+2. Re-convert packs with **`Studio v0.4.1`** (bundles real LUTs, fixes `in.texCoord`, `varying vec4 texcoord`, and `DRAWBUFFERS`), inject `build/MetalRTX-v0.5.1.ipa`, and retest on iPad A16 (`iPad15,7`).

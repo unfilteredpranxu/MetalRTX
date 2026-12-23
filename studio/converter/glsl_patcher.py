@@ -1035,20 +1035,30 @@ def patch_fragment_pass(
     if re.search(r"\bgl_FragCoord\b", _strip_comments_keep_newlines(body)):
         compat_tags.append("gl_fragcoord_remapped")
 
-    # Map varyings: texcoord -> layout(location = 0) in vec2 <name>; extras -> deduplicated fallback globals.
+    # Map varyings: texcoord (vec2 OR vec4) -> layout(location = 0) in vec2 <name>; extras -> deduplicated fallback globals.
     in_decls: list[str] = []
     fallback_globals: list[str] = []
     struct_fallback_varyings: list[tuple[str, str]] = []
     seen_fallback_names: set[str] = set()
     texcoord_name: str | None = None
+    vec4_texcoord_aliases: list[str] = []
     for qual, vtype, vname in kept_varyings:
-        if vtype == "vec2" and texcoord_name is None and (
-            "texcoord" in vname.lower() or "uv" in vname.lower() or "coord" in vname.lower()
-        ):
+        is_uv_varying = ("texcoord" in vname.lower() or "uv" in vname.lower() or "coord" in vname.lower())
+        if vtype == "vec2" and texcoord_name is None and is_uv_varying:
             texcoord_name = vname
             seen_fallback_names.add(vname)
             q_prefix = f"{qual} " if qual else ""
             in_decls.append(f"layout(location = 0) {q_prefix}in vec2 {vname};")
+        elif vtype == "vec4" and is_uv_varying and texcoord_name is None:
+            # Classic OptiFine packs (SEUS Renewed, SEUS v11) declare `varying vec4 texcoord;`.
+            # Map to fullscreen UV vec4(_mrtx_texcoord, 0.0, 1.0) so shaders never sample (0, 0)!
+            texcoord_name = "_mrtx_texcoord"
+            seen_fallback_names.add("_mrtx_texcoord")
+            seen_fallback_names.add(vname)
+            q_prefix = f"{qual} " if qual else ""
+            in_decls.append(f"layout(location = 0) {q_prefix}in vec2 _mrtx_texcoord;")
+            vec4_texcoord_aliases.append(vname)
+            compat_tags.append("vec4_texcoord_remapped")
         elif vname in seen_fallback_names:
             continue
         elif vtype in _BUILTIN_VARYING_TYPES:
@@ -1064,6 +1074,10 @@ def patch_fragment_pass(
             warnings.append(
                 f"Struct varying '{vtype} {vname}' has no fullscreen VS counterpart; replaced with zero-initialized global."
             )
+
+    if vec4_texcoord_aliases:
+        alias_map = {nm: f"vec4({texcoord_name}, 0.0, 1.0)" for nm in vec4_texcoord_aliases}
+        body, _ = _replace_uniform_identifiers_safe(body, alias_map)
 
     # Append fallback globals for unmapped custom Iris uniforms (deduplicated across varyings/includes).
     for utype, uname, expr in custom_uniform_fallbacks:
@@ -1381,7 +1395,7 @@ def patch_fragment_pass(
     # Assemble final Vulkan GLSL 450 source.
     header_parts: list[str] = [
         "#version 450",
-        f"// Patched by MetalRTX Studio v0.4.0 (pass: {pass_name}, source GLSL: {source_version}, target: {runtime_target})",
+        f"// Patched by MetalRTX Studio v0.4.1 (pass: {pass_name}, source GLSL: {source_version}, target: {runtime_target})",
         "",
         "// Standard Iris / OptiFine built-in preprocessor macros",
         "#ifndef MC_VERSION",
