@@ -48,7 +48,14 @@ _RENDERTARGETS_RE = re.compile(r"/\*\s*RENDERTARGETS\s*:\s*([0-9,\s]+)\s*\*/")
 _VERSION_LINE_RE = re.compile(r"^[ \t]*#[ \t]*version[ \t]+(\d+)(?:[ \t]+(\w+))?.*$", re.MULTILINE)
 _EXT_LINE_RE = re.compile(r"^[ \t]*#[ \t]*extension[ \t]+([A-Za-z0-9_]+)[ \t]*:[ \t]*(\w+).*$")
 _UNIFORM_DECL_RE = re.compile(
-    r"^[ \t]*uniform[ \t]+(?:lowp|mediump|highp)?[ \t]*([A-Za-z0-9_]+)[ \t]+([^;]+);[ \t]*(?://.*)?$"
+    r"^[ \t]*(?:layout[ \t]*\([^)]*\)[ \t]*)?uniform[ \t]+(?:lowp|mediump|highp)?[ \t]*"
+    r"([A-Za-z0-9_]+)[ \t]+([^;]+);[ \t]*(?://.*|/\*.*\*/[ \t]*)?$"
+)
+_SAMPLER_TYPE_RE = re.compile(r"^(?:[iu]?sampler(?:1D|2D|3D|Cube|2DRect|2DArray)(?:Shadow|Array)?)$")
+_UNBOUND_SAMPLER_LINE_RE = re.compile(
+    r"^[ \t]*(?P<layout>layout[ \t]*\((?P<layout_body>[^)]*)\)[ \t]*)?uniform[ \t]+"
+    r"(?:(?:lowp|mediump|highp)[ \t]+)?(?P<stype>[iu]?sampler(?:1D|2D|3D|Cube|2DRect|2DArray)(?:Shadow|Array)?)"
+    r"[ \t]+(?P<names>[^;]+);[ \t]*(?P<tail>//.*|/\*.*\*/[ \t]*)?$"
 )
 _VARYING_DECL_RE = re.compile(
     r"^[ \t]*(?:(flat|smooth|noperspective|centroid)[ \t]+)?(?:varying|in)[ \t]+"
@@ -756,12 +763,14 @@ def patch_fragment_pass(
 
     # Scan preprocessor lines, extensions, declarations, varyings, and option definitions.
     declared_samplers: dict[str, str] = {}  # declared_name -> canonical name
+    declared_custom_samplers: set[str] = set()  # unknown/custom samplers -> safe colortex0 fallback
     declared_uniform_names: set[str] = set()
     custom_uniform_fallbacks: list[tuple[str, str, str]] = []  # (utype, uname, expr)
     kept_varyings: list[tuple[str, str, str]] = []  # (qualifier, type, name)
     seen_option_defs: set[str] = set()
     top_level_option_macros: set[str] = set()
     declared_sampler3d: set[str] = set()
+    declared_samplercube: set[str] = set()
 
     # Check which option symbols appear in top-level #if/#ifdef BEFORE stripping their #define.
     body_lines = raw_src.split("\n")
@@ -831,29 +840,18 @@ def patch_fragment_pass(
                 seen_option_defs.add(sym)
                 continue
 
-        # Strip uniform declarations for mapped samplers and built-in Iris uniforms.
+        # Strip uniform declarations for mapped samplers (incl. multi-declarator & layout(...)) and built-in uniforms.
         um = _UNIFORM_DECL_RE.match(line)
         if um:
             utype = um.group(1)
             names_part = um.group(2)
-            names = [n.strip().split("=")[0].strip() for n in names_part.split(",")]
-            if utype in ("sampler2D", "sampler2DShadow"):
-                kept_names: list[str] = []
-                for uname in names:
-                    if uname in ALL_KNOWN_SAMPLERS or uname in BUFFER_ALIASES:
-                        canon = BUFFER_ALIASES.get(uname, uname)
-                        declared_samplers[uname] = canon
-                        if utype == "sampler2DShadow":
-                            warnings.append(f"Shadow sampler '{uname}' detected (shadow pass deferred to v0.5).")
-                    else:
-                        kept_names.append(uname)
-                if not kept_names:
-                    continue
-                warnings.append(
-                    f"Custom sampler '{', '.join(kept_names)}' is not provided by MRTXPackManager v0.4.3."
-                )
-                cleaned_lines.append(line)
-                continue
+            # Clean any inline /* ... */ comment inside multi-declarator list before splitting.
+            names_clean = re.sub(r"/\*.*?\*/", "", names_part)
+            names = [
+                re.sub(r"\[[^\]]*\]", "", n.strip().split("=")[0].strip())
+                for n in names_clean.split(",")
+            ]
+            names = [n for n in names if n]
             if utype == "sampler3D":
                 for uname in names:
                     declared_sampler3d.add(uname)
@@ -868,6 +866,30 @@ def patch_fragment_pass(
                         f"3D LUT sampler '{', '.join(names)}' (sampler3D) is not yet provided by MRTXPackManager v0.4.4."
                     )
                     cleaned_lines.append(f"// [MRTX unsupported sampler3D] {line.strip()}")
+                continue
+            if _SAMPLER_TYPE_RE.match(utype):
+                if utype == "samplerCube":
+                    for uname in names:
+                        declared_samplercube.add(uname)
+                for uname in names:
+                    if uname in ALL_KNOWN_SAMPLERS or uname in BUFFER_ALIASES:
+                        canon = BUFFER_ALIASES.get(uname, uname)
+                        declared_samplers[uname] = canon
+                        if "Shadow" in utype:
+                            warnings.append(
+                                f"Shadow sampler '{utype} {uname}' normalized to sampler2D '{canon}' (shadow pass deferred to v0.5)."
+                            )
+                        elif utype != "sampler2D":
+                            warnings.append(
+                                f"Sampler '{utype} {uname}' normalized to sampler2D '{canon}'."
+                            )
+                    else:
+                        declared_custom_samplers.add(uname)
+                        if "custom_sampler_autobound" not in compat_tags:
+                            compat_tags.append("custom_sampler_autobound")
+                        warnings.append(
+                            f"Custom sampler '{utype} {uname}' auto-bound to safe colortex0 fallback slot."
+                        )
                 continue
             # Built-in Iris uniform?
             unmapped_names: list[str] = []
@@ -929,6 +951,18 @@ def patch_fragment_pass(
         body, did_s3d = _rewrite_sampler3d_to_2d_fallback(body, declared_sampler3d)
         if did_s3d and "sampler3d_2d_fallback" not in compat_tags:
             compat_tags.append("sampler3d_2d_fallback")
+    if declared_samplercube or "samplerCube" in body:
+        body, _did_cube = _rewrite_sampler3d_to_2d_fallback(body, declared_samplercube)
+        body = _sub_outside_comments_and_strings(
+            body, re.compile(r"\bsamplerCube\b"), lambda _m: "sampler2D", skip_preprocessor=True
+        )
+    # Normalize any remaining parameter/helper sampler types (sampler2DShadow / Rect / i/u sampler2D) -> sampler2D.
+    body = _sub_outside_comments_and_strings(
+        body,
+        re.compile(r"\b(?:sampler2DShadow|sampler2DRect|sampler2DArrayShadow|samplerCubeShadow|isampler2D|usampler2D)\b"),
+        lambda _m: "sampler2D",
+        skip_preprocessor=True,
+    )
 
     # Replace legacy gl_Color with neutral vec4(1.0) fallback.
     if re.search(r"\bgl_Color\b", _strip_comments_keep_newlines(body)):
@@ -1179,9 +1213,71 @@ def patch_fragment_pass(
             input_is_depth_any.append(False)
             s3d_sampler_map[s3d_name] = tex_var
 
+    # Bind safe 2D fallback sampler2D slots for any unknown/custom samplers (e.g. customNoiseTex).
+    custom_sampler_map: dict[str, str] = {}
+    if declared_custom_samplers:
+        for cname in sorted(declared_custom_samplers):
+            if not re.search(rf"(?<![.\w]){re.escape(cname)}\b", code_scan):
+                continue
+            tex_slot = len(input_logical_names)
+            tex_var = f"_mrtx_tex_custom_{cname}"
+            tex_decls.append(f"layout(set = 0, binding = {tex_slot}) uniform sampler2D {tex_var};")
+            input_logical_names.append(f"custom_{cname}")
+            input_manifest_names.append("colortex0")
+            input_is_depth0.append(False)
+            input_is_depth_any.append(False)
+            custom_sampler_map[cname] = tex_var
+
     body = _replace_sampler_map(body, sampler_expr_map)
     if s3d_sampler_map:
         body = _replace_sampler_map(body, s3d_sampler_map)
+    if custom_sampler_map:
+        body = _replace_sampler_map(body, custom_sampler_map)
+
+    # Final catch-all sweep: guarantee ZERO unbound `uniform sampler*` lines remain anywhere in body.
+    final_body_lines: list[str] = []
+    auto_sampler_rewrites: dict[str, str] = {}
+    in_block_c = False
+    for ln in body.split("\n"):
+        if in_block_c:
+            if "*/" in ln:
+                in_block_c = False
+            final_body_lines.append(ln)
+            continue
+        stripped_ln = ln.lstrip()
+        if not stripped_ln.startswith("//") and "/*" in _strip_comments_keep_newlines(ln):
+            if "*/" not in ln:
+                in_block_c = True
+        um2 = _UNBOUND_SAMPLER_LINE_RE.match(ln)
+        if um2:
+            layout_body = um2.group("layout_body") or ""
+            if not re.search(r"\bbinding\s*=", layout_body):
+                raw_names = re.sub(r"/\*.*?\*/", "", um2.group("names"))
+                for rn in raw_names.split(","):
+                    uname = re.sub(r"\[[^\]]*\]", "", rn.strip().split("=")[0].strip())
+                    if not uname:
+                        continue
+                    tex_slot = len(input_logical_names)
+                    tex_var = f"_mrtx_tex_auto_{uname}"
+                    tex_decls.append(f"layout(set = 0, binding = {tex_slot}) uniform sampler2D {tex_var};")
+                    canon_fb = BUFFER_ALIASES.get(uname, uname) if (uname in ALL_KNOWN_SAMPLERS or uname in BUFFER_ALIASES) else "colortex0"
+                    manifest_fb = prior_buffer_outputs.get(canon_fb, canon_fb)
+                    input_logical_names.append(f"auto_{uname}")
+                    input_manifest_names.append(manifest_fb)
+                    input_is_depth0.append(False)
+                    input_is_depth_any.append(canon_fb in _DEPTH_SAMPLERS)
+                    auto_sampler_rewrites[uname] = tex_var
+                    if "custom_sampler_autobound" not in compat_tags:
+                        compat_tags.append("custom_sampler_autobound")
+                    warnings.append(
+                        f"Catch-all auto-bound sampler '{uname}' to binding={tex_slot} (fallback: {manifest_fb})."
+                    )
+                final_body_lines.append(f"// [MRTX catch-all bound sampler] {ln.strip()}")
+                continue
+        final_body_lines.append(ln)
+    body = "\n".join(final_body_lines)
+    if auto_sampler_rewrites:
+        body = _replace_sampler_map(body, auto_sampler_rewrites)
 
     # Insert zero-initialized struct varying fallbacks right after their struct definition so type is in scope.
     for sv_type, sv_name in struct_fallback_varyings:
@@ -1197,7 +1293,7 @@ def patch_fragment_pass(
     # Assemble final Vulkan GLSL 450 source.
     header_parts: list[str] = [
         "#version 450",
-        f"// Patched by MetalRTX Studio v0.3 (pass: {pass_name}, source GLSL: {source_version})",
+        f"// Patched by MetalRTX Studio v0.3.1 (pass: {pass_name}, source GLSL: {source_version})",
         "",
         "// Standard Iris / OptiFine built-in preprocessor macros",
         "#ifndef MC_VERSION",

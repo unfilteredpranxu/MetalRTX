@@ -18,6 +18,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from studio.converter.contract import FRAME_UNIFORMS_STRUCT_FIELDS  # noqa: E402
+from studio.converter.glsl_patcher import patch_fragment_pass  # noqa: E402
 from studio.converter.msl_compiler import detect_toolchain  # noqa: E402
 from studio.converter.pipeline import convert_pack  # noqa: E402
 from studio.converter.preprocessor import expand_includes, load_pack_contents  # noqa: E402
@@ -327,12 +328,15 @@ class EndToEndConversionTests(unittest.TestCase):
             self.assertTrue(res.success, f"{zp.name} failed: {res.validation.errors} / {res.report['passes']}")
             self.assertEqual(res.validation.error_count if hasattr(res.validation, "error_count") else len(res.validation.errors), 0)
             self.assertEqual(res.manifest["device_target"]["id"], target)
-            self.assertEqual(res.report["studio_version"], "0.3.0")
+            self.assertEqual(res.report["studio_version"], "0.3.1")
 
             if "MakeUp" in zp.name:
                 self.assertEqual(res.manifest["passes"][0]["scale"], 0.75)
                 self.assertTrue(res.manifest["passes"][-1]["is_final"])
                 self.assertEqual(res.manifest["passes"][-1]["scale"], 1.0)
+                by_name = {p["name"]: p for p in res.report["passes"]}
+                self.assertEqual(by_name["composite1"]["status"], "converted")
+                self.assertIn("custom_sampler_autobound", by_name["composite1"]["compatibility_tags"])
             elif "Bliss_Photon" in zp.name:
                 by_name = {p["name"]: p for p in res.report["passes"]}
                 self.assertEqual(by_name["composite2"]["status"], "skipped_by_profile")
@@ -345,6 +349,52 @@ class EndToEndConversionTests(unittest.TestCase):
                 self.assertEqual(by_name["composite"]["status"], "deferred_v05_compute")
                 self.assertEqual(by_name["deferred.csh"]["status"], "deferred_v05_compute")
                 self.assertGreaterEqual(res.report["summary"]["converted"], 2)
+
+    def test_universal_sampler_binding_and_zero_unbound_samplers(self) -> None:
+        import re
+
+        src = (
+            "#version 120\n"
+            "uniform sampler2D gcolor, gdepth, gnormal, composite;\n"
+            "uniform sampler2D gaux1, gaux2, gaux3, gaux4;\n"
+            "uniform sampler2D colortex0, colortex1, depthtex0;\n"
+            "uniform sampler2D noisetex;\n"
+            "uniform sampler2DShadow watershadow;\n"
+            "uniform highp sampler2D customNoiseTex;\n"
+            "layout(set = 0) uniform sampler2D layoutNoBindingTex;\n"
+            "varying vec2 texcoord;\n"
+            "void main() {\n"
+            "    vec3 c = texture2D(gcolor, texcoord).rgb\n"
+            "           + texture2D(gdepth, texcoord).rgb\n"
+            "           + texture2D(gnormal, texcoord).rgb\n"
+            "           + texture2D(composite, texcoord).rgb\n"
+            "           + texture2D(gaux1, texcoord).rgb\n"
+            "           + texture2D(gaux2, texcoord).rgb\n"
+            "           + texture2D(gaux3, texcoord).rgb\n"
+            "           + texture2D(gaux4, texcoord).rgb\n"
+            "           + texture2D(colortex0, texcoord).rgb\n"
+            "           + texture2D(colortex1, texcoord).rgb\n"
+            "           + texture2D(noisetex, texcoord).rgb\n"
+            "           + shadow2D(watershadow, vec3(texcoord, texture2D(depthtex0, texcoord).r)).rgb\n"
+            "           + texture2D(customNoiseTex, texcoord).rgb\n"
+            "           + texture2D(layoutNoBindingTex, texcoord).rgb;\n"
+            "    gl_FragColor = vec4(c, 1.0);\n"
+            "}\n"
+        )
+        patched = patch_fragment_pass("composite", src, {}, {})
+        self.assertEqual(patched.errors, [])
+        self.assertIn("custom_sampler_autobound", patched.compatibility_tags)
+        # Ensure ZERO non-comment lines declare `uniform ... sampler*` without `binding =`.
+        for line in patched.glsl_source.splitlines():
+            s = line.lstrip()
+            if s.startswith("//") or s.startswith("/*"):
+                continue
+            if re.search(r"\buniform\b.*\bsampler\w*\b", s):
+                self.assertRegex(s, r"\bbinding\s*=", f"Unbound sampler left in patched GLSL: {s}")
+        self.assertIn("shadowtex0", patched.input_logical_names)
+        self.assertIn("noisetex", patched.input_logical_names)
+        self.assertIn("custom_customNoiseTex", patched.input_logical_names)
+        self.assertIn("custom_layoutNoBindingTex", patched.input_logical_names)
 
     def test_cli_invocation(self) -> None:
         out_dir = self.tmpdir / "cli_out"
@@ -459,7 +509,7 @@ class WebServerTests(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             health = json.loads(resp.read().decode("utf-8"))
             self.assertTrue(health["toolchain"]["ready"])
-            self.assertEqual(health["studio_version"], "0.3.0")
+            self.assertEqual(health["studio_version"], "0.3.1")
             self.assertIn("glslang_version", health["toolchain"])
             self.assertEqual(len(health["device_targets"]), 3)
 

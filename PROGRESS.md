@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 2 — `MetalRTX Studio v0.3` Universal Converter, Batch Web App & 5-Family Apple `xcrun metal -Werror` Gate + `MetalRTX v0.4.4` (ready for CI + review)
-- **Last updated:** 2026-12-23 (Prompt 013 — `MetalRTX Studio v0.3`: legacy GLSL 120/130/150 normalizer, directive sanitizer, `sampler3D` 2D fallback, `deferred_v05_compute`, device tiers, batch web UI + Dockerfile + 5-family CI Metal gate; Photon **`PASSED` 26/26 converted, `0` failed, `0` validator errors**)
+- **Active phase:** Phase 2 — `MetalRTX Studio v0.3.1` Universal Sampler Binding + 5-Family Apple `xcrun metal -Werror` Gate & `MetalRTX v0.4.4` (ready for CI + review)
+- **Last updated:** 2026-12-23 (Prompt 014 — `MetalRTX Studio v0.3.1`: universal sampler binding, legacy OptiFine aliases, multi-declarator & `sampler2DShadow`/`samplerCube`/custom sampler handling, catch-all zero-unbound guarantee; `12/12` tests OK, Photon `PASSED` `26` converted / `0` failed / `0` validator errors)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -204,6 +204,14 @@
   - [x] 5-shader-family fixture generator (`studio/tests/build_family_fixtures.py`) + CI stress test in `.github/workflows/build-runtime.yml` compiling 100% of every emitted `.metal` file via `xcrun -sdk iphoneos metal -std=ios-metal2.4 -Werror -c`
   - [x] Verified: **`11/11` `studio/tests` OK** (`13.825s`), **Photon Shaders `PASSED` (`26` converted, `1` `skipped_by_profile`, `9` `deferred_v05_compute`, `173` deferred, `0` failed; `spirv-opt -O`: `616,008 B → 420,040 B`, `-195,968 B`; `validator.py`: `PASSED`, `0` errors, `0` warnings; `121,405 B` zip)**, YAML & Dockerfile checks OK
   - [x] Write handoff log `docs/agent_logs/2026-12-23_013_studio_v03_universal_web_converter.md`
+- [x] **Prompt 014 — `MetalRTX Studio v0.3.1` (Universal Sampler Binding & Zero Unbound Samplers):**
+  - [x] Added missing legacy OptiFine aliases (`shadow`, `watershadow` → `shadowtex0`, `shadowcolor` → `shadowcolor0`) in `studio/converter/contract.py` alongside `gcolor`, `gdepth`, `gnormal`, `composite`, `gaux1`–`4`, `noisetex`, `depthtex1`–`2`, `shadowtex0`–`1`, `shadowcolor0`–`1`, `colortex8`–`15`
+  - [x] Upgraded `studio/converter/glsl_patcher.py` for multi-declarator lines (`uniform sampler2D colortex0, colortex1, depthtex0;`), `layout(...)` without `binding=`, precision qualifiers (`lowp`/`mediump`/`highp`), and sampler normalization (`sampler2DShadow`, `sampler2DRect`, `samplerCube`, `isampler2D`, `usampler2D` → `sampler2D`)
+  - [x] Added custom sampler auto-binding (`custom_sampler_autobound` → safe `colortex0` fallback slot) plus final catch-all sweep guaranteeing zero unbound `uniform sampler*` lines remain in any emitted `.frag`
+  - [x] Bumped version to `0.3.1` across `studio/__init__.py`, `studio/web/index.html`, `studio/server.py`, `studio/mclpack_convert.py`, `studio/converter/pipeline.py`, `studio/converter/glsl_patcher.py`, and fixed stale `Studio v0.2` text in `studio/converter/preprocessor.py`
+  - [x] Added regression coverage in `studio/tests/build_family_fixtures.py` (`MakeUp_SEUS_Renewed/composite1.fsh`) and `studio/tests/test_studio.py` (`test_universal_sampler_binding_and_zero_unbound_samplers`) — **`12/12` tests OK** (`15.848s`)
+  - [x] Re-converted Photon Shaders: **`PASSED`** (`26` converted, `1` `skipped_by_profile`, `9` `deferred_v05_compute`, `173` deferred, `0` failed; `spirv-opt -O`: `617,564 B → 420,040 B`, `-197,524 B`; `validator.py`: **`True`, `0` errors, `0` warnings**)
+  - [x] Write handoff log `docs/agent_logs/2026-12-23_014_studio_v031_universal_sampler_binding.md`
 - [ ] `MetalRTX v0.5` follow-ups: native `sampler3D` 3D LUTs (replacing 2D fallback), compute/`imageStore` support (`deferred4`, `composite`, `.csh`), `gbuffers_*` / `shadow` passes, multi-MRT color attachments, live `worldTime`/`rainStrength`/`modelView` uniforms, Nether (`world-1/`) & End (`world1/`) dimension packs
 
 ## Phase 3 — Custom Metal Frame Graph (Vibrant Visuals-free) (PLANNED)

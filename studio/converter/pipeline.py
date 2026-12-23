@@ -1,4 +1,4 @@
-"""End-to-end AOT conversion pipeline orchestrator (MetalRTX Studio v0.3)."""
+"""End-to-end AOT conversion pipeline orchestrator (MetalRTX Studio v0.3.1)."""
 
 from __future__ import annotations
 
@@ -376,7 +376,7 @@ def convert_pack(
     dialects = _detect_dialects(pass_reports, contents.overworld_mode)
 
     report: dict[str, Any] = {
-        "studio_version": "0.3.0",
+        "studio_version": "0.3.1",
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "source_path": str(in_path),
         "shaders_root_prefix": contents.shaders_root_prefix,
