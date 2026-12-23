@@ -1,5 +1,5 @@
 // MRTXPackManager.mm — Universal Native Metal `.mclpack` Loader, 8-Target MRT Ping-Pong Pool,
-// Native 2D/3D LUT Loader, Async Compiler & Bundled MetalRTX_Cinema v2.1.0 (v0.5.1).
+// Native 2D/3D LUT Loader, Async Compiler & Bundled MetalRTX_Cinema v2.1.0 (v0.5.2).
 //
 // Strictly ARC-safe, zero non-trivial C++ global constructors, zero UI-thread stalls,
 // sandbox-relative paths via NSSearchPathForDirectoriesInDomains only.
@@ -1890,6 +1890,8 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                 NSUInteger skippedPassCount = 0;
                 NSUInteger mrtPassCount = 0;
                 uint32_t referencedColortexMask = 0;
+                uint32_t writtenSoFarMask = 0;
+                uint32_t seedColorMask = 0;
                 BOOL needsSynthGBuffer = NO;
                 NSMutableArray<MRTXCompiledPass *> *compiledPasses = [NSMutableArray arrayWithCapacity:rawPasses.count];
 
@@ -1993,9 +1995,17 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                     }
 
                     // Track referenced colortex0..7 slots for lazy ping-pong allocation.
+                    // Any slot read before an earlier pass wrote it is marked in seedColorMask
+                    // so the runtime seeds it with live worldColor instead of black (0,0,0,1).
                     for (NSString *inName in inNames) {
                         NSInteger ci = parseColortexIndex(inName);
-                        if (ci >= 0 && ci < 8) referencedColortexMask |= (1u << (uint32_t)ci);
+                        if (ci >= 0 && ci < 8) {
+                            uint32_t bit = (1u << (uint32_t)ci);
+                            referencedColortexMask |= bit;
+                            if ((writtenSoFarMask & bit) == 0) {
+                                seedColorMask |= bit;
+                            }
+                        }
                         NSString *lowIn = inName.lowercaseString;
                         if ([lowIn isEqualToString:@"colortex1"] || [lowIn isEqualToString:@"colortex2"] ||
                             [lowIn isEqualToString:@"colortex3"] || [lowIn isEqualToString:@"gdepth"] ||
@@ -2005,13 +2015,24 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                     }
                     for (NSString *otName in outTargets) {
                         NSInteger ci = parseColortexIndex(otName);
-                        if (ci >= 0 && ci < 8) referencedColortexMask |= (1u << (uint32_t)ci);
+                        if (ci >= 0 && ci < 8) {
+                            uint32_t bit = (1u << (uint32_t)ci);
+                            referencedColortexMask |= bit;
+                            writtenSoFarMask |= bit;
+                        }
                     }
                     if (isMRT) {
                         mrtPassCount++;
+                        NSUInteger slotIdx = 0;
                         for (NSNumber *slNum in mrtSlots) {
                             NSInteger sl = [slNum integerValue];
-                            if (sl >= 0 && sl < 8) referencedColortexMask |= (1u << (uint32_t)sl);
+                            BOOL overridden = (slotIdx < outTargets.count && parseColortexIndex(outTargets[slotIdx]) >= 0);
+                            if (sl >= 0 && sl < 8 && !overridden) {
+                                uint32_t bit = (1u << (uint32_t)sl);
+                                referencedColortexMask |= bit;
+                                writtenSoFarMask |= bit;
+                            }
+                            slotIdx++;
                         }
                     }
 
@@ -2088,6 +2109,7 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                 compiled.info = info;
                 compiled.passes = compiledPasses;
                 compiled.referencedColortexMask = referencedColortexMask;
+                compiled.seedColorMask = seedColorMask;
                 compiled.needsSynthGBuffer = useSynth;
                 compiled.mrtPassCount = mrtPassCount;
                 compiled.skippedPassCount = skippedPassCount;
@@ -2135,7 +2157,7 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                                              (unsigned long)loadedLUTCount,
                                              (unsigned long)info.luts.count,
                                              (unsigned long)fallbackLUTCount]);
-                    MRTXPackManagerLogDebug([NSString stringWithFormat:@"pack_compiled id=%@ profile=%@ passes=%lu mrt=%lu luts=%lu(%lu loaded) skipped=%lu hasFinal=%d poolMask=0x%02x synth=%d ms=%.1f",
+                    MRTXPackManagerLogDebug([NSString stringWithFormat:@"pack_compiled id=%@ profile=%@ passes=%lu mrt=%lu luts=%lu(%lu loaded) skipped=%lu hasFinal=%d poolMask=0x%02x seedMask=0x%02x synth=%d ms=%.1f",
                                              info.packId, profLabel,
                                              (unsigned long)compiledPasses.count,
                                              (unsigned long)mrtPassCount,
@@ -2144,6 +2166,7 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                                              (unsigned long)skippedPassCount,
                                              hasFinal ? 1 : 0,
                                              referencedColortexMask,
+                                             seedColorMask,
                                              useSynth ? 1 : 0,
                                              elapsedMs]);
                     [self emitStatus:formatTelemetryStatus(compiled, profLabel) compiling:NO hasError:NO];

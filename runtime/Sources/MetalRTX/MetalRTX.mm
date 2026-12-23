@@ -1,4 +1,4 @@
-// MetalRTX.mm — Phase 1+2 Custom Metal Runtime, 8-Target MRT Pool, LUT Loader & Live Lighting/Weather (v0.5.1)
+// MetalRTX.mm — Phase 1+2 Custom Metal Runtime, 8-Target MRT Pool, LUT Loader & Live Lighting/Weather (v0.5.2)
 //
 // Features:
 //   - Zero Vibrant Visuals dependency.
@@ -66,6 +66,7 @@
 @property (nonatomic, strong) id<MTLRenderPipelineState> kawaseUpPSO;
 @property (nonatomic, strong) id<MTLRenderPipelineState> compositePSO;
 @property (nonatomic, strong) id<MTLRenderPipelineState> quadCopyPSO;
+@property (nonatomic, strong) id<MTLRenderPipelineState> rgba16fCopyPSO;
 @property (nonatomic, strong) id<MTLRenderPipelineState> depthCopyPSO;
 @property (nonatomic, strong) id<MTLRenderPipelineState> normalWaterPSO;
 @property (nonatomic, strong) id<MTLRenderPipelineState> synthGBufferPSO;
@@ -77,6 +78,8 @@
 @property (nonatomic, strong) id<MTLTexture> worldDepth;
 @property (nonatomic, strong) id<MTLTexture> opaqueDepthTex;     // depthtex1 (R32Float pre-water)
 @property (nonatomic, strong) id<MTLTexture> gbufNormalWaterTex; // colortex1 (RGBA16Float normal + water mask)
+@property (nonatomic, strong) id<MTLTexture> shadowWhiteTex;     // 1x1 RGBA16Float (1.0,1.0,1.0,1.0) unshadowed daylight
+@property (nonatomic, strong) id<MTLTexture> depthWhiteTex;      // 1x1 R32Float (1.0) far-plane fallback
 @property (nonatomic, strong) id<MTLTexture> bloomA; // half res (RGBA16Float)
 @property (nonatomic, strong) id<MTLTexture> bloomB; // quarter res (RGBA16Float)
 @property (nonatomic, strong) id<MTLTexture> bloomC; // eighth res (RGBA16Float)
@@ -258,7 +261,7 @@ struct ActiveWorldFrame {
     float liveCamBasis[9] = {};
     MTLPixelFormat colorFormat = MTLPixelFormatBGRA8Unorm;
     MTLPixelFormat depthFormat = MTLPixelFormatDepth32Float_Stencil8;
-    MetalRTXSettingsSnapshot settings = {YES, 0.35f, 0.35f, 1.05f, 0.20f, 1.0f, YES, NO, 0, 0};
+    MetalRTXSettingsSnapshot settings = {YES, 0.35f, 0.35f, 1.05f, 0.20f, 1.0f, YES, NO, 0, 0, 1.00f, YES};
 };
 
 struct LiveEnvTracker {
@@ -817,9 +820,43 @@ BOOL ensurePostProcessPipelines(id<MTLDevice> device, MTLPixelFormat outputColor
         if (res.kawaseDownPSO && !res.kawaseUpPSO) {
             res.kawaseUpPSO = buildFullscreenPSO(res, vs, @"mrtx_kawase_up_fs", MTLPixelFormatRGBA16Float, @"MRTX_KawaseUp", &addedToArchive, &psoErr);
         }
-        if (res.kawaseUpPSO && (!res.compositePSO || !res.quadCopyPSO || !res.depthCopyPSO || !res.normalWaterPSO || !res.synthGBufferPSO || res.psoColorFormat != outputColorFormat)) {
+        if (!res.shadowWhiteTex) {
+            MTLTextureDescriptor *swd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                           width:1
+                                                                                          height:1
+                                                                                       mipmapped:NO];
+            swd.storageMode = MTLStorageModeShared;
+            swd.usage = MTLTextureUsageShaderRead;
+            id<MTLTexture> sw = [device newTextureWithDescriptor:swd];
+            if (sw) {
+                static const uint16_t kHalfOneRGBA[4] = {0x3C00, 0x3C00, 0x3C00, 0x3C00};
+                [sw replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:kHalfOneRGBA bytesPerRow:sizeof(kHalfOneRGBA)];
+                sw.label = @"MRTX_ShadowWhite1x1";
+                res.shadowWhiteTex = sw;
+            }
+        }
+        if (!res.depthWhiteTex) {
+            MTLTextureDescriptor *dwd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
+                                                                                           width:1
+                                                                                          height:1
+                                                                                       mipmapped:NO];
+            dwd.storageMode = MTLStorageModeShared;
+            dwd.usage = MTLTextureUsageShaderRead;
+            id<MTLTexture> dw = [device newTextureWithDescriptor:dwd];
+            if (dw) {
+                static const float kFloatOne = 1.0f;
+                [dw replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&kFloatOne bytesPerRow:sizeof(kFloatOne)];
+                dw.label = @"MRTX_DepthWhite1x1";
+                res.depthWhiteTex = dw;
+            }
+        }
+
+        if (res.kawaseUpPSO && (!res.compositePSO || !res.quadCopyPSO || !res.rgba16fCopyPSO || !res.depthCopyPSO || !res.normalWaterPSO || !res.synthGBufferPSO || res.psoColorFormat != outputColorFormat)) {
             res.compositePSO = buildFullscreenPSO(res, vs, @"mrtx_composite_fs", outputColorFormat, @"MRTX_Composite", &addedToArchive, &psoErr);
             res.quadCopyPSO = buildFullscreenPSO(res, vs, @"mrtx_copy_fs", outputColorFormat, @"MRTX_Copy", &addedToArchive, &psoErr);
+            if (!res.rgba16fCopyPSO) {
+                res.rgba16fCopyPSO = buildFullscreenPSO(res, vs, @"mrtx_copy_fs", MTLPixelFormatRGBA16Float, @"MRTX_CopyRGBA16F", &addedToArchive, &psoErr);
+            }
             res.depthCopyPSO = buildFullscreenPSO(res, vs, @"mrtx_depth_copy_fs", MTLPixelFormatR32Float, @"MRTX_DepthCopy", &addedToArchive, &psoErr);
             res.normalWaterPSO = buildFullscreenPSO(res, vs, @"mrtx_gbuf_normal_water_fs", MTLPixelFormatRGBA16Float, @"MRTX_GbufNormalWater", &addedToArchive, &psoErr);
             if (!res.synthGBufferPSO) {
@@ -846,7 +883,7 @@ BOOL ensurePostProcessPipelines(id<MTLDevice> device, MTLPixelFormat outputColor
         }
 
         if (!res.bloomExtractPSO || !res.kawaseDownPSO || !res.kawaseUpPSO || !res.compositePSO ||
-            !res.quadCopyPSO || !res.depthCopyPSO || !res.normalWaterPSO || !res.synthGBufferPSO) {
+            !res.quadCopyPSO || !res.rgba16fCopyPSO || !res.depthCopyPSO || !res.normalWaterPSO || !res.synthGBufferPSO) {
             res.compileFailed = YES;
             writeErrorLogAsync([NSString stringWithFormat:@"Pipeline creation failed: %@", psoErr.localizedDescription ?: @"unknown"]);
             return NO;
@@ -1528,13 +1565,27 @@ id<MTLTexture> resolvePackInputTexture(NSString *inputName,
         NSString *sname = [inputName substringFromIndex:7];
         return [[MRTXPackManager shared] resolveLUTForCompiledPack:pack samplerName:sname prefer3D:NO] ?: res.worldColor;
     }
-    if ([inputName isEqualToString:@"noisetex"]) {
+    NSString *lowIn = inputName.lowercaseString;
+    if ([lowIn isEqualToString:@"noisetex"]) {
         id<MTLTexture> lut = [[MRTXPackManager shared] resolveLUTForCompiledPack:pack samplerName:@"noisetex" prefer3D:NO];
         if (lut && lut != pack.fallbackLUT2D) return lut;
-        return res.worldColor;
+        return res.shadowWhiteTex ?: res.worldColor;
     }
-    if ([inputName isEqualToString:@"depthtex0"]) return res.worldDepth;
-    if ([inputName isEqualToString:@"depthtex1"] || [inputName isEqualToString:@"depthtex2"]) return res.opaqueDepthTex;
+    // Unshadowed daylight (1.0) fallback for shadow maps & shadowcolor (NEVER bind 0.0 black!).
+    if ([lowIn isEqualToString:@"shadowtex0"] || [lowIn isEqualToString:@"shadowtex1"] ||
+        [lowIn isEqualToString:@"shadow"] || [lowIn isEqualToString:@"watershadow"] ||
+        [lowIn isEqualToString:@"shadowtex0hw"] || [lowIn isEqualToString:@"shadowtex1hw"] ||
+        [lowIn isEqualToString:@"shadowcolor0"] || [lowIn isEqualToString:@"shadowcolor1"] ||
+        [lowIn isEqualToString:@"watershadowcolor"]) {
+        return res.shadowWhiteTex ?: res.worldColor;
+    }
+    if ([lowIn isEqualToString:@"depthtex0"]) return res.worldDepth;
+    // Always bind R32Float texture2d (opaqueDepthTex or 1x1 depthWhiteTex) — never depth2d worldDepth — to texture2d slots.
+    if ([lowIn isEqualToString:@"depthtex1"] || [lowIn isEqualToString:@"depthtex2"] ||
+        [lowIn isEqualToString:@"dhdepthtex"] || [lowIn isEqualToString:@"dhdepthtex0"] ||
+        [lowIn isEqualToString:@"dhdepthtex1"]) {
+        return res.opaqueDepthTex ?: res.depthWhiteTex ?: res.worldColor;
+    }
 
     id<MTLTexture> direct = passOutputs[inputName];
     if (direct) return direct;
@@ -1546,10 +1597,10 @@ id<MTLTexture> resolvePackInputTexture(NSString *inputName,
     }
 
     // Native Metal fallback when slot wasn't seeded by synth G-buffer.
-    if ([inputName isEqualToString:@"colortex0"]) return res.worldColor;
-    if ([inputName isEqualToString:@"colortex1"]) return res.gbufNormalWaterTex ?: res.worldColor;
-    if ([inputName hasPrefix:@"colortex1"]) return res.gbufNormalWaterTex ?: res.worldColor;
-    if ([inputName hasPrefix:@"depthtex"])  return res.opaqueDepthTex ?: res.worldDepth;
+    if ([lowIn isEqualToString:@"colortex0"]) return res.worldColor;
+    if ([lowIn isEqualToString:@"colortex1"]) return res.gbufNormalWaterTex ?: res.worldColor;
+    if ([lowIn hasPrefix:@"colortex1"]) return res.gbufNormalWaterTex ?: res.worldColor;
+    if ([lowIn hasPrefix:@"depthtex"])  return res.opaqueDepthTex ?: res.depthWhiteTex ?: res.worldColor;
     return res.worldColor;
 }
 
@@ -1608,14 +1659,16 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
         return NO;
     }
 
-    // Initialize 8-target ping-pong read state; clear unseeded secondary slots to finite (0,0,0,1)
-    // so converted shaders never sample undefined GPU memory or NaN garbage.
+    // Initialize 8-target ping-pong read state.
+    // Seed colortex0..2 via synth G-buffer (with daylight/AO baseline = 1.0), and seed any
+    // colortexN (N >= 3) read BEFORE any active pass writes it with live worldColor (NOT black 0,0,0,1!).
     id<MTLTexture> activeColortex[8] = {nil, nil, nil, nil, nil, nil, nil, nil};
     bool pingFlip[8] = {false, false, false, false, false, false, false, false};
     for (int i = 0; i < 8; ++i) {
         activeColortex[i] = getPoolSlotTex(pack.colortexPingA, i);
     }
 
+    const BOOL isNativePack = [pack.info.packType isEqualToString:@"native_metal"];
     if (pack.needsSynthGBuffer) {
         id<MTLTexture> c0 = getPoolSlotTex(pack.colortexPingA, 0);
         id<MTLTexture> c1 = getPoolSlotTex(pack.colortexPingA, 1);
@@ -1629,17 +1682,32 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
             pingFlip[1] = true;
             pingFlip[2] = true;
         }
-        for (int i = 3; i < 8; ++i) {
-            if ((pack.referencedColortexMask & (1u << (uint32_t)i)) == 0) continue;
-            id<MTLTexture> ctA = getPoolSlotTex(pack.colortexPingA, i);
-            if (ctA) encodeClearColorTexture(cmdBuf, ctA, 0.0, 0.0, 0.0, 1.0,
-                                             [NSString stringWithFormat:@"MRTX_Clear_C%d", i]);
-        }
     } else {
         // Preserve MetalRTX_Cinema v2.1.0 normal+water layout in colortex1.
         encodeGbufNormalWater(cmdBuf, frame);
         activeColortex[0] = res.worldColor;
         activeColortex[1] = res.gbufNormalWaterTex;
+    }
+
+    if (!isNativePack) {
+        metalrtx::PostProcessUniforms rawSeedU{};
+        for (int i = 3; i < 8; ++i) {
+            uint32_t bit = (1u << (uint32_t)i);
+            if ((pack.referencedColortexMask & bit) == 0) continue;
+            id<MTLTexture> ctA = getPoolSlotTex(pack.colortexPingA, i);
+            if (!ctA) continue;
+            if ((pack.seedColorMask & bit) != 0 && res.rgba16fCopyPSO && res.worldColor) {
+                encodeFullscreenPass(cmdBuf, ctA, res.rgba16fCopyPSO,
+                                     res.worldColor, nil, nil,
+                                     res.linearSampler, nil, rawSeedU,
+                                     [NSString stringWithFormat:@"MRTX_SeedLive_C%d", i]);
+                activeColortex[i] = ctA;
+                pingFlip[i] = true;
+            } else {
+                encodeClearColorTexture(cmdBuf, ctA, 0.0, 0.0, 0.0, 1.0,
+                                        [NSString stringWithFormat:@"MRTX_Clear_C%d", i]);
+            }
+        }
     }
 
     // Populate [[buffer(0)]] MRTXFrameUniforms (368 B) and [[buffer(1)]] MRTXExtendedUniforms (576 B).
@@ -1754,16 +1822,26 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
         finalSourceTex = pack.passes.lastObject.renderTargetTex ?: activeColortex[0] ?: res.worldColor;
     }
 
+    // Apply global Pack Exposure & optional Reinhard soft tonemap ONLY on final presentation
+    // of converted .mclpack packs (never double-tonemap native_metal packs or raw copies).
+    metalrtx::PostProcessUniforms presentU{};
+    if (!isNativePack) {
+        presentU.fogIntensity = 1.0f;
+        presentU.exposure = frame.settings.packExposureGain;
+        presentU.vignetteSharpen = frame.settings.packSoftTonemap ? 1.0f : 0.0f;
+    }
+
     if (useMetalFX && finalSourceTex) {
 #if MRTX_HAS_METALFX_HEADERS
         if (@available(iOS 16.0, *)) {
             id<MTLFXSpatialScaler> scaler = res.spatialScaler;
             if (scaler && res.quadCopyPSO) {
+                BOOL appliedToPostOut = NO;
                 if (finalSourceTex != res.postOut) {
-                    metalrtx::PostProcessUniforms copyU{};
                     encodeFullscreenPass(cmdBuf, res.postOut, res.quadCopyPSO,
                                          finalSourceTex, nil, nil,
-                                         res.linearSampler, nil, copyU, @"MRTX_PackToPostOut");
+                                         res.linearSampler, nil, presentU, @"MRTX_PackToPostOut");
+                    appliedToPostOut = YES;
                 }
                 if (!res.upscaleOut || res.upscaleOut.width != realDrawableColor.width ||
                     res.upscaleOut.height != realDrawableColor.height ||
@@ -1786,20 +1864,21 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                     scaler.inputContentHeight = res.renderH;
                     [scaler encodeToCommandBuffer:cmdBuf];
 
-                    metalrtx::PostProcessUniforms copyU{};
+                    metalrtx::PostProcessUniforms rawCopyU{};
                     encodeFullscreenPass(cmdBuf, realDrawableColor, res.quadCopyPSO,
                                          res.upscaleOut, nil, nil,
-                                         res.linearSampler, nil, copyU, @"MRTX_UpscaleCopy");
+                                         res.linearSampler, nil,
+                                         appliedToPostOut ? rawCopyU : presentU,
+                                         @"MRTX_UpscaleCopy");
                 }
             }
         }
 #endif
     } else if (finalSourceTex && res.quadCopyPSO) {
-        // Final presentation ALWAYS routes through mrtx_copy_fs (safeFinalRGB NaN/Inf clamp).
-        metalrtx::PostProcessUniforms copyU{};
+        // Final presentation ALWAYS routes through mrtx_copy_fs (safeFinalRGB NaN/Inf clamp + optional pack gain/tonemap).
         encodeFullscreenPass(cmdBuf, realDrawableColor, res.quadCopyPSO,
                              finalSourceTex, nil, nil,
-                             res.linearSampler, nil, copyU, @"MRTX_PackFinalPresent");
+                             res.linearSampler, nil, presentU, @"MRTX_PackFinalPresent");
     }
 
     return YES;
@@ -3013,7 +3092,7 @@ static void MetalRTXInit(void) {
                 }
             };
             int rc = rebind_symbols(rebs, 1);
-            NSLog(@"[MetalRTX v0.5.1] initialized (fishhook rc=%d)", rc);
+            NSLog(@"[MetalRTX v0.5.2] initialized (fishhook rc=%d)", rc);
 
             MetalRTXMenuInstallWithRetry(15, MetalRTXRequestFrameDump, getActiveMetalDevice);
         }

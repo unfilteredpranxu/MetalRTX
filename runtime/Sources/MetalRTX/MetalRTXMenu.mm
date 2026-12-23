@@ -1,4 +1,4 @@
-// MetalRTXMenu.mm — Lightweight v0.5.1 iOS/iPadOS UI for MetalRTX.
+// MetalRTXMenu.mm — Lightweight v0.5.2 iOS/iPadOS UI for MetalRTX.
 // Plain UIKit controls only (zero blur views, zero system popup menus),
 // draggable "MRTX · FPS" capsule pill, inline collapsible pack switcher,
 // horizontally scrollable profile bar, live v0.5 telemetry footer,
@@ -12,8 +12,8 @@
 #import <UIKit/UIKit.h>
 #import <os/lock.h>
 
-static NSString *const kMRTXVersionBanner = @"MetalRTX v0.5.1";
-static NSString *const kMRTXVersionBadge  = @"v0.5.1";
+static NSString *const kMRTXVersionBanner = @"MetalRTX v0.5.2";
+static NSString *const kMRTXVersionBadge  = @"v0.5.2";
 
 static os_unfair_lock g_settingsLock = OS_UNFAIR_LOCK_INIT;
 static MetalRTXSettingsSnapshot g_settings = {
@@ -26,7 +26,9 @@ static MetalRTXSettingsSnapshot g_settings = {
     YES,   // vignetteSharpen
     NO,    // useMetalFXSpatial (default OFF on iPadOS 27.4 Beta)
     0,     // weatherOverride (Auto)
-    0      // timeOverride (Auto)
+    0,     // timeOverride (Auto)
+    1.00f, // packExposureGain
+    YES    // packSoftTonemap
 };
 static BOOL g_settingsLoaded = NO;
 static MetalRTXDumpCallback g_dumpCallback = nullptr;
@@ -48,6 +50,8 @@ static NSString *const kKeyVignetteSharpen   = @"com.metalrtx.vignetteSharpen";
 static NSString *const kKeyUseMetalFXSpatial = @"com.metalrtx.useMetalFXSpatial";
 static NSString *const kKeyWeatherOverride   = @"com.metalrtx.weatherOverride";
 static NSString *const kKeyTimeOverride      = @"com.metalrtx.timeOverride";
+static NSString *const kKeyPackExposureGain  = @"com.metalrtx.packExposureGain";
+static NSString *const kKeyPackSoftTonemap   = @"com.metalrtx.packSoftTonemap";
 
 static inline float clampf(float v, float lo, float hi) {
     if (v < lo) return lo;
@@ -95,6 +99,8 @@ static void saveSettingsLocked(const MetalRTXSettingsSnapshot *s) {
     [ud setBool:s->useMetalFXSpatial forKey:kKeyUseMetalFXSpatial];
     [ud setInteger:s->weatherOverride forKey:kKeyWeatherOverride];
     [ud setInteger:s->timeOverride forKey:kKeyTimeOverride];
+    [ud setFloat:s->packExposureGain forKey:kKeyPackExposureGain];
+    [ud setBool:s->packSoftTonemap forKey:kKeyPackSoftTonemap];
 }
 
 static MetalRTXSettingsSnapshot defaultSettingsSnapshot(void) {
@@ -108,7 +114,9 @@ static MetalRTXSettingsSnapshot defaultSettingsSnapshot(void) {
         YES,   // vignetteSharpen
         NO,    // useMetalFXSpatial
         0,     // weatherOverride (Auto)
-        0      // timeOverride (Auto)
+        0,     // timeOverride (Auto)
+        1.00f, // packExposureGain
+        YES    // packSoftTonemap
     };
     return d;
 }
@@ -143,6 +151,12 @@ extern "C" void MetalRTXMenuLoadSettings(void) {
                 if ([ud objectForKey:kKeyTimeOverride]) {
                     NSInteger to = [ud integerForKey:kKeyTimeOverride];
                     g_settings.timeOverride = (to >= 0 && to <= 3) ? (int)to : 0;
+                }
+                if ([ud objectForKey:kKeyPackExposureGain]) {
+                    g_settings.packExposureGain = clampf([ud floatForKey:kKeyPackExposureGain], 0.10f, 2.50f);
+                }
+                if ([ud objectForKey:kKeyPackSoftTonemap]) {
+                    g_settings.packSoftTonemap = [ud boolForKey:kKeyPackSoftTonemap];
                 }
             }
         }
@@ -202,6 +216,9 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
 @property (nonatomic, weak) UISegmentedControl *weatherControl;
 @property (nonatomic, weak) UISegmentedControl *timeControl;
 @property (nonatomic, weak) UISwitch *metalFXSwitch;
+@property (nonatomic, weak) UISlider *packExposureSlider;
+@property (nonatomic, weak) UILabel *packExposureValueLabel;
+@property (nonatomic, weak) UISwitch *packSoftTonemapSwitch;
 @property (nonatomic, weak) UIButton *dumpButton;
 
 @property (nonatomic, weak) UILabel *bloomValueLabel;
@@ -1147,7 +1164,7 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     perfTab.userInteractionEnabled = YES;
     perfTab.axis = UILayoutConstraintAxisVertical;
     perfTab.distribution = UIStackViewDistributionFill;
-    perfTab.spacing = 10.0;
+    perfTab.spacing = 8.0;
     perfTab.hidden = YES;
     self.perfTabStack = perfTab;
 
@@ -1193,6 +1210,31 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
                                                          tag:0
                                                    outSwitch:&fxSw]];
     self.metalFXSwitch = fxSw;
+
+    // Global exposure/gain & soft tonemap for converted HDR .mclpack packs (e.g. SEUS v11).
+    UILabel *packExpVal = nil;
+    UIView *packExpRow = [self makeSliderRowWithTitle:@"Pack Exposure"
+                                                  min:0.10f max:2.50f value:s.packExposureGain isInt:NO
+                                               action:@selector(onPackExposureChanged:) tag:0
+                                           outValueLb:&packExpVal];
+    self.packExposureValueLabel = packExpVal;
+    for (UIView *sub in packExpRow.subviews) {
+        if ([sub isKindOfClass:[UISlider class]]) {
+            self.packExposureSlider = (UISlider *)sub;
+            break;
+        }
+    }
+    [perfTab addArrangedSubview:packExpRow];
+
+    UISwitch *tmSw = nil;
+    [perfTab addArrangedSubview:[self makeSwitchRowWithTitle:@"Soft Tonemap"
+                                                    subtitle:@"Reinhard rolloff for HDR packs"
+                                                        isOn:s.packSoftTonemap
+                                                       scale:0.80
+                                                      action:@selector(onPackSoftTonemapChanged:)
+                                                         tag:0
+                                                   outSwitch:&tmSw]];
+    self.packSoftTonemapSwitch = tmSw;
 
     // Live Environment overrides (Weather & Time) for testing v0.5 lighting/wetness on-device.
     UIView *weatherSection = [[UIView alloc] init];
@@ -1531,6 +1573,22 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     os_unfair_lock_unlock(&g_settingsLock);
 }
 
+- (void)onPackExposureChanged:(UISlider *)sender {
+    float v = clampf(sender.value, 0.10f, 2.50f);
+    os_unfair_lock_lock(&g_settingsLock);
+    g_settings.packExposureGain = v;
+    saveSettingsLocked(&g_settings);
+    os_unfair_lock_unlock(&g_settingsLock);
+    if (self.packExposureValueLabel) self.packExposureValueLabel.text = [NSString stringWithFormat:@"%.2f", v];
+}
+
+- (void)onPackSoftTonemapChanged:(UISwitch *)sender {
+    os_unfair_lock_lock(&g_settingsLock);
+    g_settings.packSoftTonemap = sender.on;
+    saveSettingsLocked(&g_settings);
+    os_unfair_lock_unlock(&g_settingsLock);
+}
+
 - (void)onWeatherChanged:(UISegmentedControl *)sender {
     int wo = (sender.selectedSegmentIndex >= 0 && sender.selectedSegmentIndex <= 3) ? (int)sender.selectedSegmentIndex : 0;
     os_unfair_lock_lock(&g_settingsLock);
@@ -1566,6 +1624,9 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     if (self.weatherControl) self.weatherControl.selectedSegmentIndex = 0;
     if (self.timeControl) self.timeControl.selectedSegmentIndex = 0;
     if (self.metalFXSwitch) self.metalFXSwitch.on = defs.useMetalFXSpatial;
+    if (self.packExposureSlider) self.packExposureSlider.value = defs.packExposureGain;
+    if (self.packExposureValueLabel) self.packExposureValueLabel.text = [NSString stringWithFormat:@"%.2f", defs.packExposureGain];
+    if (self.packSoftTonemapSwitch) self.packSoftTonemapSwitch.on = defs.packSoftTonemap;
 
     [[MRTXPackManager shared] resetActivePackDefaultsWithDevice:[self currentDevice]];
     [self rebuildInlinePackList];

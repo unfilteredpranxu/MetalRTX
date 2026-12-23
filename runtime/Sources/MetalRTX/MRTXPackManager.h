@@ -15,7 +15,7 @@ void MRTXPackManagerLogDebug(NSString *line);
 }
 #endif
 
-// Universal Native Metal `.mclpack` Loader, MRT Ping-Pong Pool, LUT Loader & Async Compiler (v0.5.1).
+// Universal Native Metal `.mclpack` Loader, MRT Ping-Pong Pool, LUT Loader & Async Compiler (v0.5.2).
 // ARC-safety rule: NO @property names starting with copy/new/alloc/mutableCopy + [A-Z].
 
 @interface MRTXLUTInfo : NSObject
@@ -83,6 +83,7 @@ void MRTXPackManagerLogDebug(NSString *line);
 @property (nonatomic, strong) MRTXPackInfo *info;
 @property (nonatomic, strong) NSArray<MRTXCompiledPass *> *passes;
 @property (nonatomic, assign) uint32_t referencedColortexMask; // bits 0..7 for colortex0..colortex7
+@property (nonatomic, assign) uint32_t seedColorMask;          // bits 0..7 read before any active pass writes them
 @property (nonatomic, assign) BOOL needsSynthGBuffer;
 @property (nonatomic, assign) NSUInteger mrtPassCount;
 @property (nonatomic, assign) NSUInteger skippedPassCount;

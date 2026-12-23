@@ -3,7 +3,7 @@
 
 #include <cstdint>
 
-// Embedded Metal Shading Language (MSL) pipelines for MetalRTX v0.5.0.
+// Embedded Metal Shading Language (MSL) pipelines for MetalRTX v0.5.2.
 // Compiled once on-device via newLibraryWithSource: and cached in MTLBinaryArchive.
 // Strictly TBDR-friendly: full-screen triangle, zero ShaderWrite compute barriers,
 // zero raw blit-to-drawable, all working textures are Private (RenderTarget | ShaderRead).
@@ -48,7 +48,7 @@ struct MRTXFrameUniforms {
 static_assert(sizeof(MRTXFrameUniforms) == 368, "MRTXFrameUniforms must stay 368 bytes");
 
 // Extended live lighting, weather, and camera matrix block bound at [[buffer(1)]]
-// for MetalRTX v0.5.0 shaders (leaves [[buffer(0)]] 368-byte ABI untouched).
+// for MetalRTX v0.5.2 shaders (leaves [[buffer(0)]] 368-byte ABI untouched).
 struct MRTXExtendedUniforms {
     float gbufferProjection[16];
     float gbufferProjectionInverse[16];
@@ -226,19 +226,35 @@ static inline float3 safeFinalRGB(float3 c) {
     return clamp(float3(r, g, b), 0.0, 1.0);
 }
 
-// Simple upright fullscreen copy pass with NaN/Inf guard clamp (MetalFX / .mclpack output -> drawable).
+// Fullscreen copy / final presentation pass with NaN/Inf guard clamp.
+// When u.fogIntensity > 0.5, applies global Pack Exposure (u.exposure) and optional
+// Reinhard soft tonemap (u.vignetteSharpen > 0.5) for converted HDR .mclpack packs.
+// All raw copies (native_metal, MetalFX intermediates, colortex seeding) keep fogIntensity == 0.
 fragment float4 mrtx_copy_fs(
     FullscreenOut in [[stage_in]],
     texture2d<float> srcTex [[texture(0)]],
-    sampler samp [[sampler(0)]]
+    sampler samp [[sampler(0)]],
+    constant PostProcessUniforms &u [[buffer(0)]]
 ) {
-    return float4(safeFinalRGB(srcTex.sample(samp, in.uv).rgb), 1.0);
+    float3 c = srcTex.sample(samp, in.uv).rgb;
+    c = float3(
+        isfinite(c.r) ? max(c.r, 0.0) : 0.0,
+        isfinite(c.g) ? max(c.g, 0.0) : 0.0,
+        isfinite(c.b) ? max(c.b, 0.0) : 0.0
+    );
+    if (u.fogIntensity > 0.5) {
+        c *= max(u.exposure, 0.01);
+        if (u.vignetteSharpen > 0.5) {
+            c = c / (1.0 + c);
+        }
+    }
+    return float4(safeFinalRGB(c), 1.0);
 }
 
 struct SynthGBufferOut {
-    float4 colortex0 [[color(0)]]; // sanitized scene color (NaN/Inf clamped)
-    float4 colortex1 [[color(1)]]; // gdepth: (linearNormDepth, emissiveMask, waterMask, skyMask)
-    float4 colortex2 [[color(2)]]; // gnormal: unit-length view-space normal * 0.5 + 0.5
+    float4 colortex0 [[color(0)]]; // sanitized live scene color (NaN/Inf clamped, alpha = 1.0)
+    float4 colortex1 [[color(1)]]; // gdepth: (linearDepthNorm, emissiveMask, skyMask, daylightAO = 1.0)
+    float4 colortex2 [[color(2)]]; // gnormal: unit-length view-space normal * 0.5 + 0.5 (alpha = 1.0)
 };
 
 // Built-in synthetic G-buffer pre-pass for converted Java packs reading colortex1/colortex2/colortex3.
@@ -280,8 +296,9 @@ fragment SynthGBufferOut mrtx_synth_gbuffer_frag(
     float lum = luminance(linCol);
     float warmth = clamp((linCol.r - linCol.b) * 1.4, 0.0, 1.0);
     float emissive = isSky ? 0.0 : clamp(smoothstep(0.62, 1.15, lum) * (0.45 + 0.55 * warmth), 0.0, 1.0);
-    float waterMask = (!isSky && nOpaque > nC && (zOpaque - zC) > 0.04) ? 1.0 : 0.0;
     float skyMask = isSky ? 1.0 : 0.0;
+    (void)nOpaque;
+    (void)zOpaque;
 
     // 4-tap closer-derivative view-space normal with strict zero-length NaN guard.
     float3 pC = reconstructViewPos(uvC, dC, u.isDepthReversed, u.nearPlane, u.farPlane, t);
@@ -300,7 +317,8 @@ fragment SynthGBufferOut mrtx_synth_gbuffer_frag(
 
     SynthGBufferOut out;
     out.colortex0 = float4(cleanCol, 1.0);
-    out.colortex1 = float4(linearNorm, emissive, waterMask, skyMask);
+    // .w = 1.0 provides a valid non-zero daylight/AO baseline so Java deferred lighting never multiplies albedo by 0.0.
+    out.colortex1 = float4(linearNorm, emissive, skyMask, 1.0);
     out.colortex2 = float4(safeN * 0.5 + 0.5, 1.0);
     return out;
 }

@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 3 — `MetalRTX v0.5.1` + `MetalRTX Studio v0.4.1` (fixed `in.texCoord`, `varying vec4 texcoord`, `DRAWBUFFERS`, real LUT bundling, scrollable profile bar, tight `Performance` tab, fast Ubuntu CI)
-- **Last updated:** 2026-12-23 (Prompt 017 — `Studio v0.4.1` + `MetalRTX v0.5.1`: `15/15` tests OK; 5-pack sweep `0` failed / `0` validator errors / `0` `in.texCoord` / `luts` bundled `3/3` Comp, `3/3` SEUS-R, `5/5` MakeUp, `6/7` Photon; runtime static audit `0` errors)
+- **Active phase:** Phase 3 — `MetalRTX v0.5.2` + `MetalRTX Studio v0.4.1` (live-scene `colortex3..7` seeding via `seedColorMask`, `1x1` `shadowWhiteTex`/`depthWhiteTex` fallbacks, `.w = 1.0` synth G-buffer baseline, global `Pack Exposure` + `Soft Tonemap`)
+- **Last updated:** 2026-12-23 (Prompt 018 — `MetalRTX v0.5.2`: runtime static audit `PASSED (6 files, 0 errors)`, `clang++` `48/368/592 B`, `studio/tests` `15/15` OK in `16.688s`)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -263,7 +263,18 @@
   - [x] Runtime static audit **PASSED** (`0` errors, `0` banned tokens, `0` global `std::` ctors, balanced delimiters, `clang++` `48/368/592 B`)
 - [x] **CI Workflow:** `verify-studio-tests` runs on `ubuntu-latest` (~20s); `verify-studio-metal` (`macos-15` `xcrun metal`) is `workflow_dispatch`-only so macOS capacity outages never block `build-runtime`
 - [x] Write handoff log `docs/agent_logs/2026-12-23_017_fix_texcoord_luts_seus_and_ui.md`
-- [ ] Push `main`, inject `build/MetalRTX-v0.5.1.ipa`, re-convert packs with `Studio v0.4.1`, and retest on A16 (`iPad15,7`)
+- [x] Push `main`, inject `build/MetalRTX-v0.5.1.ipa`, re-convert packs with `Studio v0.4.1`, and retest on A16 (`iPad15,7`): **0 compile errors across ALL 5 packs** (`photon-src` 26/26 @ 57 FPS, `SEUS-Renewed` 8/8 @ 41 FPS, `ComplementaryReimagined` 5/5 @ 57 FPS, `SEUS-v11` 3/3 rendering 3D world @ 53 FPS); revealed black-screen/overexposure runtime seeding bugs fixed in Prompt 018 (`v0.5.2`)
+
+### Prompt 018 — `MetalRTX v0.5.2` (Live-Scene Seeding, Shadow-White Defaults, Lit Synth G-Buffer & Exposure/Soft Tonemap)
+
+- [x] **`seedColorMask` & Live-Scene `colortex3..7` Seeding (`MRTXPackManager.h/.mm`, `MetalRTX.mm`):** tracks `writtenSoFarMask` across compiled passes in order (respecting `outputTargets` overrides), logs `seedMask=0x%02x`, and seeds any pre-read `colortex3..7` with Bedrock's live `res.worldColor` via `rgba16fCopyPSO` (`MRTX_SeedLive_C%d`, `pingFlip[i] = true`) instead of black `(0,0,0,1)`
+- [x] **Shadow-White & R32Float Depth Fallbacks (`MetalRTX.mm`):** added `1x1` `MTLStorageModeShared` `shadowWhiteTex` (`RGBA16Float` `1.0`) for `shadowtex*`/`shadow`/`watershadow`/`shadowcolor*` (and fallback `noisetex`), plus `depthWhiteTex` (`R32Float` `1.0`) alongside `res.opaqueDepthTex` for `depthtex1`/`depthtex2`/`dhdepthtex*` (never binding `depth2d` `worldDepth` to `texture2d`)
+- [x] **Lit Synth G-Buffer (`MetalRTXShaders.h`):** `colortex0` = `(cleanCol, 1.0)`, `colortex1` = `(linearNorm, emissive, skyMask, 1.0)` (non-zero daylight/AO baseline), `colortex2` = `(safeN * 0.5 + 0.5, 1.0)`
+- [x] **Pack Exposure & Soft Tonemap (`MetalRTXShaders.h`, `MetalRTX.mm`, `MetalRTXMenu.h/.mm`):** `mrtx_copy_fs` applies `c * gain / (1.0 + c * gain)` when `u.fogIntensity > 0.5` (converted `.mclpack` final presentation only — `MetalRTX_Cinema` & raw copies untouched); compact `Pack Exposure` (`0.10..2.50`, default `1.00`) + `Soft Tonemap` (default `ON`) controls in `Performance` tab persisted in `NSUserDefaults`; bumped `"MetalRTX v0.5.2"` / `"v0.5.2"` / `[MetalRTX v0.5.2]`
+- [x] Caught and fixed ARC-banned `@property copyRGBA16F_PSO` → `rgba16fCopyPSO` during static audit
+- [x] Runtime static audit **PASSED** (`6 files, 0 errors`, `clang++` `48/368/592 B`, `mrtx_copy_fs` `buffer(0)` OK, `0` banned tokens, `0` stale `v0.5.1`, balanced delimiters) + `studio/tests` **`15/15` OK** (`16.688s`)
+- [x] Write handoff log `docs/agent_logs/2026-12-23_018_v052_seed_live_scene_shadow_white_and_tonemap.md`
+- [ ] Push `main`, inject `build/MetalRTX-v0.5.2.ipa`, and retest all 5 packs on iPad A16 (`iPad15,7`)
 
 - [ ] Frame graph core with strict memoryless (`MTLStorageModeMemoryless`) vs private (`MTLStorageModePrivate`) texture policy
 - [ ] G-buffer pass
@@ -298,6 +309,6 @@
 
 ## Exact Next Step
 
-**Review & push `main` to build `MetalRTX v0.5.1` and run fast `ubuntu-latest` Studio CI:**
-1. After review, run `git push origin main` — `build-runtime` builds `MetalRTX.dylib` **`v0.5.1`** and `verify-studio-tests` runs `studio/tests` + 5-family conversions on `ubuntu-latest` (`verify-studio-metal` is `workflow_dispatch`-only).
-2. Re-convert packs with **`Studio v0.4.1`** (bundles real LUTs, fixes `in.texCoord`, `varying vec4 texcoord`, and `DRAWBUFFERS`), inject `build/MetalRTX-v0.5.1.ipa`, and retest on iPad A16 (`iPad15,7`).
+**Review & push `main` to build `MetalRTX v0.5.2` and retest on iPad A16:**
+1. After review, run `git push origin main` — `build-runtime` builds `MetalRTX.dylib` **`v0.5.2`** and `verify-studio-tests` runs `studio/tests` + 5-family conversions on `ubuntu-latest` (`verify-studio-metal` is `workflow_dispatch`-only).
+2. Inject `build/MetalRTX-v0.5.2.ipa` via `scripts/inject_dylib.py`, transfer via **LocalSend → LiveContainer**, and retest `ComplementaryReimagined`, `SEUS-Renewed`, `photon-src`, `SEUS-v11.0`, and `MetalRTX_Cinema v2.1.0` (checking `seedMask=0x..` in `Documents/metalrtx_debug.txt` and adjusting `Pack Exposure` + `Soft Tonemap`).
