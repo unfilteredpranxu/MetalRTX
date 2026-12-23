@@ -114,6 +114,14 @@ See the auto-generated **Material detail** table below. Full defaults and types 
 
 ### 3.3 Uniform buffer binding decisions
 
+- Observed restored MSL signatures (MCPE 26.70 `0.Metal.*.metal`):
+  - `RenderChunk/Opaque` Vertex: `constant _Global& _mtl_u [[buffer(0)]]` (`~992 B`, 20 fields); attributes `a_color0 [[attribute(0)]]`, `a_position [[attribute(1)]]`, `a_texcoord0 [[attribute(2)]]`, `a_texcoord1 [[attribute(3)]]`.
+  - `RenderChunk/Opaque` Fragment: `constant _Global& _mtl_u [[buffer(0)]]` (`~960 B`, 18 fields); `s_LightMapTexture [[texture(0)]]`, `s_MatTexture [[texture(1)]]`, `sampler(0)`, `sampler(1)`.
+  - `UISprite/Transparent` Vertex: `constant _Global& _mtl_u [[buffer(0)]]` (`~896 B`, 14 fields); `a_color0 [[attribute(0)]]`, `a_position [[attribute(1)]]`, `a_texcoord0 [[attribute(2)]]`.
+  - `UISprite/Transparent` Fragment: `constant _Global& _mtl_u [[buffer(0)]]` (`~928 B`, 16 fields); `s_MatTexture [[texture(0)]]`, `sampler(0)`.
+  - `UIText/Transparent` Fragment: `constant _Global& _mtl_u [[buffer(0)]]` (`~928 B`, 16 fields); `s_GlyphTexture [[texture(0)]]`, `sampler(0)`.
+  - `Sky/Opaque` Vertex: `constant _Global& _mtl_u [[buffer(0)]]` (`~928 B`, 16 fields); `a_color0 [[attribute(0)]]`, `a_position [[attribute(1)]]`, `a_texcoord0 [[attribute(2)]]`.
+- Runtime verification target (Prompt 002 `MetalRTXLogger`): confirm live `vertexBuffers[0]` / `fragmentBuffers[0]` byte lengths (~896–992 B) and `fragmentTextures[0..1]` bindings on iPad.
 - TODO: decide MetalRTX binding indices (argument buffer vs explicit slots) and document here.
 - TODO: note overlap between RenderDragon material uniforms and custom frame-graph parameters (which are preserved, which are replaced).
 

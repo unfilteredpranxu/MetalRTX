@@ -30,6 +30,9 @@ All AI agents and human contributors MUST follow the rules below. Do not violate
    - Write a log at `docs/agent_logs/YYYY-MM-DD_NNN_<model>_<task>.md` recording the prompt, exact model name, result, files changed, verification output, blockers, and next step.
    - Update `PROGRESS.md` before finishing.
 
+7. **Local `.ipa` Delivery Only (LocalSend → LiveContainer).**
+   Do NOT auto-install builds onto an iPad/iPhone via USB (`xtool dev` / `usbmuxd`). Always output versioned `.ipa` files directly on Pond OS inside `build/` (e.g., `build/MetalRTXLogger-v0.1.ipa`) so the user can transfer them via **LocalSend** and test multiple versions side-by-side in **LiveContainer**.
+
 ## Repository Conventions
 
 - **Never commit game assets or build artifacts.** Source IPAs, unpacked materials, `.dylib`, `.metallib`, `build/`, `.build/`, and temporary dumps stay out of git via `.gitignore` and `.antigravityignore`.

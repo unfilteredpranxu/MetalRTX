@@ -1,10 +1,11 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
 - **Active phase:** Phase 0 — RE & Mapping
-- **Last updated:** 2026-12-23 (Prompt 001 — Full Automated Bootstrap + Phase 0 Material Inspection)
+- **Last updated:** 2026-12-23 (Prompt 002 — `xtool` Check + 1-Frame Metal Logger `.dylib` + Local IPA Injector)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
-- **Hard rules:** see [`AGENTS.md`](AGENTS.md) — never violate the 6 architecture rules.
+- **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
+- **Hard rules:** see [`AGENTS.md`](AGENTS.md) — never violate the 7 architecture rules.
 
 ## Phase 0 — RE & Mapping (ACTIVE)
 
@@ -17,9 +18,19 @@
 - [x] Syntax-check and run `scripts/unpack_materials.py` against real MCPE 26.70 materials into `~/mc_re/unpacked/` — result: **40/40 selected materials unpacked, 0 failed** (`286 MB`, `13,038` files)
 - [x] Populate `docs/renderdragon_metal_map.md` auto-generated summary (material names, pass names, shader flags, uniform buffers, vertex inputs) — 40 materials, 5,515 variants, format version `26` / iteration `2`
 - [x] Write handoff log `docs/agent_logs/2026-12-23_001_deepseek-v4.1-flash-free_bootstrap_and_unpack.md`
-- [ ] Complete manual Phase 0 mapping notes in `docs/renderdragon_metal_map.md` (pass ordering, uniform buffer layout/bindings, vertex format details, world-vs-HUD draw-call boundaries)
-- [ ] Prompt 002: set up `xtool` on Pond OS + build Phase 0 1-frame Metal logger `.dylib` (swizzle `CAMetalLayer` / `MTLCommandQueue` / `MTLCommandBuffer` / `MTLRenderCommandEncoder` + `fishhook` `MTLCreateSystemDefaultDevice`; log draw calls/render passes; no RenderDragon hooks yet)
-- [ ] Use captured draw-call boundaries to finalize world-vs-HUD separation plan and `mc_Entity` material-hash tagging plan
+
+### Prompt 002 — Toolchain check + 1-frame Metal logger + local IPA injector
+
+- [x] Add Rule #7 (Local `.ipa` Delivery Only: LocalSend → LiveContainer) to `AGENTS.md`
+- [x] Audit Pond OS toolchain & disk (`df -h ~`: **83G available**; `clang 23.1.7`, `lld`/`ld64.lld`, `python3 3.14.10` present; `swift`, `xtool`, `iPhoneOS.sdk`, `insert_dylib`, `zsign`, `lief` **missing**)
+- [x] Inspect unpacked `RenderChunk`, `UISprite`, `UIText`, and `Sky` Metal shader metadata; recorded `_Global` byte sizes (~896–992 B at `[[buffer(0)]]`) and texture/attribute slots in `docs/renderdragon_metal_map.md`
+- [x] Scaffold `runtime/` (`Package.swift`, `MetalRTXLogger.h`, vendored `fishhook.{c,h}`, `MetalRTXLogger.mm`) — non-jailbroken ObjC swizzling + `fishhook` only, auto-trigger > 15 passes + top-right UIKit `Dump Frame` button, writes `<Documents>/metal_frame_dump.json`, caps 250 draws/pass, zero Metal object retention
+- [x] Create `scripts/inject_dylib.py` (versioned `build/MetalRTXLogger-<version>.ipa`, warns on third-party dylibs like Hynis/CydiaSubstrate without modifying them, never USB-installs); verified `py_compile`, `--help`, and clean missing-`lief` exit
+- [x] Add `.github/workflows/build-logger.yml` (`macos-latest`, artifact upload only — no USB install) because `xtool` / `iPhoneOS.sdk` are not installed yet on Pond OS
+- [x] Write handoff log `docs/agent_logs/2026-12-23_002_gemini-helium-high_metal_logger.md`
+- [ ] Compile `MetalRTXLogger.dylib` (`arm64-apple-ios`) via GitHub Actions artifact download OR after installing `xtool` + `iPhoneOS.sdk` on Pond OS
+- [ ] Install `lief` on Pond OS and run `scripts/inject_dylib.py --ipa <clean.ipa> --dylib MetalRTXLogger.dylib --version v0.1`
+- [ ] Transfer `build/MetalRTXLogger-v0.1.ipa` via LocalSend → LiveContainer, capture `Documents/metal_frame_dump.json`, and finalize manual Phase 0 mapping notes in `docs/renderdragon_metal_map.md` (pass ordering, uniform buffer layout/bindings, vertex formats, world-vs-HUD boundaries, `mc_Entity` tagging plan)
 
 ## Phase 1 — Runtime Containment & Instrumentation (PLANNED)
 
@@ -63,12 +74,16 @@
 
 ## Blockers & Notes
 
-- **No blocking issues found in Prompt 001.**
+- **Build toolchain not installed yet on Pond OS (Prompt 002):** `swift`, `xtool`, `iPhoneOS.sdk`, `insert_dylib`, `zsign`, and Python `lief` are missing (disk is healthy: `83G` available on `/home`). No large SDKs were downloaded automatically. `.github/workflows/build-logger.yml` provides an immediate `macos-latest` artifact build path until `xtool` + `iPhoneOS.sdk` are set up locally.
+- **Python `lief` required to run `scripts/inject_dylib.py`:** `pip` is absent on Pond OS Python 3.14 (PEP 668). Install `lief` using the same temporary-venv `--user --break-system-packages` pattern used for `lazurite`.
+- **Host syntax check limit:** `fishhook.c` fails on Linux host clang as expected (`fatal error: 'mach/mach.h' file not found`) because Darwin/iOS SDK headers are not installed. Both C headers passed `clang -fsyntax-only`, `scripts/inject_dylib.py` passed `py_compile`, `.github/workflows/build-logger.yml` passed `yaml.safe_load`, and `MetalRTXLogger.mm` passed delimiter/forbidden-token checks. Full `arm64-apple-ios` compilation awaits CI or `xtool` + `iPhoneOS.sdk`.
 - `Terrain*` pattern matches **0** materials in MCPE 26.70 — terrain chunk materials are named `RenderChunk*` (selected). `UI*`: 6, `Water*`: 3, `Sky*`: 2, `Clouds*`: 2, `Actor*`: 22, `RenderChunk*`: 5; 40 selected of 158 total `.material.bin` files.
 - `pip` is not installed on Pond OS Python 3.14 and `ensurepip` is blocked by PEP 668; `lazurite` was installed into `~/.local` via a temporary venv pip. `~/.local/bin` is not on default PATH; the script resolves `lazurite` automatically.
-- Unpack details, errors (if any), and command outputs are recorded in `docs/agent_logs/2026-12-23_001_deepseek-v4.1-flash-free_bootstrap_and_unpack.md`.
-- Device-side validation (Phase 1) requires access to the target iOS/iPadOS hardware; just noting it as a practical constraint.
+- Device-side validation requires transferring the versioned `.ipa` from `build/` via LocalSend to LiveContainer on the target iPad/iPhone.
 
 ## Exact Next Step
 
-**Prompt 002 — Set up `xtool` + build the Phase 0 1-frame Metal Logger `.dylib`**: install/configure `xtool` + SwiftPM dynamic library on Pond OS, swizzle `CAMetalLayer` / `MTLCommandQueue` / `MTLCommandBuffer` / `MTLRenderCommandEncoder` and `fishhook` `MTLCreateSystemDefaultDevice` to record one frame's render passes, draw calls, textures, and world-vs-HUD boundary. Do **not** add speculative RenderDragon/Vibrant Visuals hooks.
+**Prompt 003 — Compile `MetalRTXLogger.dylib`, inject `v0.1` IPA, and analyze first `metal_frame_dump.json`:**
+1. Push `main` and run `.github/workflows/build-logger.yml` (or install `xtool` + `iPhoneOS.sdk` on Pond OS) to obtain `MetalRTXLogger.dylib` (`arm64`).
+2. Install `lief` on Pond OS and run `python3 scripts/inject_dylib.py --ipa <input.ipa> --dylib <MetalRTXLogger.dylib> --version v0.1` to produce `build/MetalRTXLogger-v0.1.ipa`.
+3. Transfer via **LocalSend → LiveContainer**, retrieve `Documents/metal_frame_dump.json`, and complete `docs/renderdragon_metal_map.md` Sections 2–6. Do **not** add speculative RenderDragon/Vibrant Visuals hooks.
