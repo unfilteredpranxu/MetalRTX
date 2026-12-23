@@ -239,6 +239,7 @@ struct ActiveWorldFrame {
     bool opaqueDepthCaptured = false;
     bool pass3MatrixDone = false;
     bool hasLiveMatrices = false;
+    bool hasLiveCamBasis = false;
     bool hasLiveFrameTime = false;
     uint32_t worldPassIndex = 0;
     const void *origColorPtr = nullptr;
@@ -253,6 +254,7 @@ struct ActiveWorldFrame {
     float liveFrameTime = 0.0f;
     float liveViewProj[16] = {};
     float liveInvViewProj[16] = {};
+    float liveCamBasis[9] = {};
     MTLPixelFormat colorFormat = MTLPixelFormatBGRA8Unorm;
     MTLPixelFormat depthFormat = MTLPixelFormatDepth32Float_Stencil8;
     MetalRTXSettingsSnapshot settings = {YES, 0.35f, 0.35f, 1.05f, 0.20f, 1.0f, YES, NO};
@@ -1007,7 +1009,7 @@ void encodeGbufNormalWater(id<MTLCommandBuffer> cmdBuf, const ActiveWorldFrame &
     u.texelSizeX = 1.0f / static_cast<float>(std::max<NSUInteger>(res.worldDepth.width, 1));
     u.texelSizeY = 1.0f / static_cast<float>(std::max<NSUInteger>(res.worldDepth.height, 1));
     u.isDepthReversed = frame.isDepthReversed ? 1.0f : 0.0f;
-    u.nearPlane = 0.05f;
+    u.nearPlane = 0.025f;
     u.farPlane = 512.0f;
     encodeFullscreenPass(cmdBuf, res.gbufNormalWaterTex, res.normalWaterPSO,
                          res.worldDepth, res.opaqueDepthTex, nil,
@@ -1116,8 +1118,23 @@ void tryCapturePass3LiveMatrices(id encoder, NSUInteger index, id<MTLBuffer> buf
     float tmp[64];
     std::memcpy(tmp, static_cast<const uint8_t *>(contents) + offset, sizeof(tmp));
 
-    // Validate live MCPE 26.70 Pass-3 layout flexibly:
-    // accept (drawableW, drawableH) at either [38..39] (classic chunk CB) or [42..43] (shifted draw).
+    // Verified MCPE 26.70 Pass-3 RenderChunk vertex buffer(0) layout (v0.4.2 dump):
+    //   ViewProj 4x4 matrix sits at buf[44..59] (col3.w - col3.z ~= 0.02477 -> near = 0.025).
+    //   Camera rotation basis rows sit at buf[12..14], buf[16..18], buf[20..22].
+    const float *vp = &tmp[44];
+    for (int i = 0; i < 16; ++i) {
+        if (!std::isfinite(vp[i])) return;
+    }
+    float invTmp[16];
+    if (!invertMatrix4x4(vp, invTmp)) {
+        return;
+    }
+
+    // Optional light structural sanity check: accept if near-plane signature matches (~0.025)
+    // or if drawable dimensions match [38..39] / [42..43].
+    const float col3Delta = vp[15] - vp[14];
+    const bool nearSigOk = std::isfinite(col3Delta) && col3Delta > 0.005f && col3Delta < 0.25f;
+
     std::lock_guard<std::mutex> lock(renderMutex());
     ActiveWorldFrame &wf = worldFrame();
     if (!wf.inWorld) return;
@@ -1127,18 +1144,26 @@ void tryCapturePass3LiveMatrices(id encoder, NSUInteger index, id<MTLBuffer> buf
                         std::fabs(tmp[38] - fw) <= 2.0f && std::fabs(tmp[39] - fh) <= 2.0f;
     const bool matchB = !matchA && std::isfinite(tmp[42]) && std::isfinite(tmp[43]) &&
                         std::fabs(tmp[42] - fw) <= 2.0f && std::fabs(tmp[43] - fh) <= 2.0f;
-    if (!matchA && !matchB) return;
+    if (!nearSigOk && !matchA && !matchB) return;
 
-    for (int i = 0; i < 16; ++i) {
-        if (!std::isfinite(tmp[i])) return;
-    }
-    float invTmp[16];
-    if (!invertMatrix4x4(tmp, invTmp)) {
-        return;
-    }
-    std::memcpy(wf.liveViewProj, tmp, sizeof(wf.liveViewProj));
+    std::memcpy(wf.liveViewProj, vp, sizeof(wf.liveViewProj));
     std::memcpy(wf.liveInvViewProj, invTmp, sizeof(wf.liveInvViewProj));
     wf.hasLiveMatrices = true;
+
+    const float basis[9] = {
+        tmp[12], tmp[13], tmp[14],
+        tmp[16], tmp[17], tmp[18],
+        tmp[20], tmp[21], tmp[22]
+    };
+    bool basisFinite = true;
+    for (int i = 0; i < 9; ++i) {
+        if (!std::isfinite(basis[i])) { basisFinite = false; break; }
+    }
+    if (basisFinite) {
+        std::memcpy(wf.liveCamBasis, basis, sizeof(wf.liveCamBasis));
+        wf.hasLiveCamBasis = true;
+    }
+
     // Only trust tmp[43] as frameTimeCounter when layout A matched (in layout B, tmp[43] is height).
     if (matchA && std::isfinite(tmp[43]) && tmp[43] > 0.0f) {
         wf.liveFrameTime = tmp[43];
@@ -1191,7 +1216,7 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
     fu.renderScale = frame.settings.renderScale;
     fu.frameTimeCounter = resolveGuaranteedFrameTime(frame);
     fu.frameIndex = frameCounter().fetch_add(1, std::memory_order_relaxed);
-    fu.nearPlane = 0.05f;
+    fu.nearPlane = 0.025f;
     fu.farPlane = 512.0f;
     fu.isReversedZ = frame.isDepthReversed ? 1.0f : 0.0f;
     fu.skyColor[0] = 0.42f; fu.skyColor[1] = 0.66f; fu.skyColor[2] = 0.96f; fu.skyColor[3] = 1.0f;
@@ -1356,7 +1381,7 @@ void executePostProcessOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
     u.isDepthReversed = frame.isDepthReversed ? 1.0f : 0.0f;
     u.encodeSRGB = isSRGBPixelFormat(compositeTarget.pixelFormat) ? 0.0f : 1.0f;
     u.vignetteSharpen = s.vignetteSharpen ? 1.0f : 0.0f;
-    u.nearPlane = 0.05f;
+    u.nearPlane = 0.025f;
     u.farPlane = 512.0f;
     u.timeSec = static_cast<float>(std::fmod(CACurrentMediaTime(), 3600.0));
 
@@ -2181,6 +2206,7 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
                         wf.opaqueDepthCaptured = false;
                         wf.pass3MatrixDone = false;
                         wf.hasLiveMatrices = false;
+                        wf.hasLiveCamBasis = false;
                         wf.hasLiveFrameTime = false;
                         wf.worldPassIndex = 0; // Pass 1 (Clear+Clear)
                         wf.origColorPtr = colorPtr;
@@ -2521,7 +2547,7 @@ static void MetalRTXInit(void) {
                 }
             };
             int rc = rebind_symbols(rebs, 1);
-            NSLog(@"[MetalRTX v0.4.2] initialized (fishhook rc=%d)", rc);
+            NSLog(@"[MetalRTX v0.4.3] initialized (fishhook rc=%d)", rc);
 
             MetalRTXMenuInstallWithRetry(15, MetalRTXRequestFrameDump, getActiveMetalDevice);
         }

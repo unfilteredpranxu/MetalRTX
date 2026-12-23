@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 2 — Universal Sideload IPA, Lightweight UI, Inline Pack Picker & `MetalRTX_Cinema` v2.0.0 (`v0.4.2` ready for CI + sideload/LiveContainer test)
-- **Last updated:** 2026-12-23 (Prompt 008 — `MetalRTX v0.4.2`: universal `Frameworks/` IPA compatibility + `Info.plist` Files sharing, lightweight zero-blur UI with inline collapsible picker, auto-enabled `MetalRTX_Cinema v2.0.0`, guaranteed live uniforms & perspective fallback)
+- **Active phase:** Phase 2 — Accurate RenderDragon Depth (`near=0.025`), `MetalRTX_Cinema v2.1.0` & Tight UI Layout (`v0.4.3` ready for CI + device test)
+- **Last updated:** 2026-12-23 (Prompt 009 — `MetalRTX v0.4.3`: fix `nearPlane = 0.025`, Pass-3 `ViewProj` at `buf[44..59]`, sky mask `0.999995`, SSAO grazing bias, tightened god rays, zero-fog guard, UI tab heights)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -136,8 +136,30 @@
   - [x] Updated `farPlane` consistently to `512.0f` and banner log to `[MetalRTX v0.4.2]`
 - [x] Full static verification & synthetic XML/binary IPA `lief` self-check passed (`0` errors, `0` dynamic global ctors, `MRTXFrameUniforms` `368 B` C++/MSL match, `inject_dylib.py` XML+binary PASS)
 - [x] Write handoff log `docs/agent_logs/2026-12-23_008_gemini-helium-max_universal_ipa_ui_and_cinema_v2.md`
-- [ ] Push `main` so `.github/workflows/build-runtime.yml` compiles `MetalRTX v0.4.2` (`@executable_path/Frameworks/MetalRTX.dylib`) on `macos-15-intel`
-- [ ] Inject `build/MetalRTX-v0.4.2.ipa` via `~/mc_re/venv/bin/python scripts/inject_dylib.py --ipa <input.ipa> --dylib <MetalRTX.dylib> --version v0.4.2` and test in LiveContainer + standalone sideloader (AltStore/SideStore/ESign/Sideloadly/iLoader)
+- [x] Push `main` so `.github/workflows/build-runtime.yml` compiles `MetalRTX v0.4.2` (`@executable_path/Frameworks/MetalRTX.dylib`) on `macos-15-intel`
+- [x] Inject `build/MetalRTX-v0.4.2.ipa` and test on A16 (`iPad15,7`): confirmed sleek zero-blur UI, inline pack picker, `Low/Med/High/Ultra` profile switching (5.5–13.2 ms cached), 54–60 FPS, and volumetric god rays. Frame dump (`Pass 3` vertex `buffer(0)`) revealed RenderDragon standard-Z `[0,1]` with `near = 0.025` and `ViewProj` at `buf[44..59]` (`col3.w - col3.z = 0.02477`), explaining the `0.9995` distant-ocean sky-strip artifact fixed in `v0.4.3`
+
+### Prompt 009 — `MetalRTX v0.4.3` (Depth Math, Live `ViewProj` Sniffer, `Cinema v2.1.0` & UI Height Fixes)
+
+- [x] **Runtime Depth & Pass-3 Matrix Sniffer (`MetalRTX.mm`, `MetalRTXShaders.h`):**
+  - [x] Set `nearPlane = 0.025f`, `farPlane = 512.0f` consistently across `encodeGbufNormalWater`, `executePackOnCommandBuffer`, and `executePostProcessOnCommandBuffer`
+  - [x] Fixed Pass-3 (`worldPassIndex == 2`) vertex `buffer(0)` sniffer to read `ViewProj` from `buf[44..59]` (validating finiteness, `|det| > 1e-8`, and `col3.w - col3.z` near signature or `[38..39]`/`[42..43]` drawable dims) plus camera rotation basis rows (`buf[12..14]`, `buf[16..18]`, `buf[20..22]`)
+  - [x] Preserved 70° FOV perspective fallback (`near = 0.025f, far = 512.0f`) and monotonic `CACurrentMediaTime()` `frameTimeCounter` fallback
+  - [x] Updated `mrtx_gbuf_normal_water_fs` water mask to linear depth gap (`> 0.04`) matching `near = 0.025`
+- [x] **`MetalRTX_Cinema v2.1.0` (`MRTXPackManager.mm`):**
+  - [x] Bumped bundled version to `2.1.0` (auto-upgrades existing `2.0.0` installs on launch)
+  - [x] Replaced every `0.9995` sky mask with `kSkyDepthThreshold = 0.999995` across all depth-reading passes (`bloom_extract`, `ssao_godrays`, `cinema_composite`); switched `linearDepth` to `clamp(safeNear / max(1.0 - nd, 1e-6), safeNear, safeFar)`
+  - [x] Fixed water shading to use strict depth-split `(depthtex1 - depthtex0)` / linear thickness gap with `nd0 < 0.999995` guard and `smoothstep(220.0, 28.0, viewZ)` distance fade (eliminates vertical sky/ocean strips)
+  - [x] Added SSAO grazing-angle normal bias (`max(0.05, 0.02 * viewZ)`) + smooth depth-discontinuity `rangeCheck` (eliminates dark triangular artifacts on sand/grass)
+  - [x] Tightened god-ray radial falloff (`exp(-pow(sunDist * 3.6, 2.1))`, `deltaUV *= 0.68`, `decay *= 0.87`) and enforced exact zero-fog skip when `fogDensity <= 0.0005`
+- [x] **UI Panel Height & Slider Clipping (`MetalRTXMenu.mm`):**
+  - [x] Updated badge, banner, and exact literal to `"MetalRTX v0.4.3"`
+  - [x] Dynamically toggles `scrollHeightConstraint.active = !showPerf` and triggers `layoutIfNeeded` so the `Performance` tab hugs its content tightly with zero empty vertical gap
+  - [x] Sized `Shaders` tab scroll height dynamically (`308pt` for 6 sliders with `14pt` bottom `contentLayoutGuide` inset and compact `21pt` slider tracks) so `Atmospheric Fog` / last slider & thumb are 100% visible with comfortable padding
+- [x] Static checks passed (`0` errors: exact `"MetalRTX v0.4.3"` literal, `0` `0.9995` in `MRTXPackManager.mm`, `7` `kSkyDepthThreshold` refs, `0` banned UIKit/ARC/typeof/global-ctor issues, `32` unique `mrx_` hooks, C++17 syntax + depth/SSAO numeric checks OK)
+- [x] Write handoff log `docs/agent_logs/2026-12-23_009_gemini-helium-high_fix_depth_math_and_ui.md`
+- [ ] Push `main` so `.github/workflows/build-runtime.yml` compiles `MetalRTX v0.4.3` on `macos-15-intel`
+- [ ] Inject `build/MetalRTX-v0.4.3.ipa` via `~/mc_re/venv/bin/python scripts/inject_dylib.py --ipa <input.ipa> --dylib <MetalRTX.dylib> --version v0.4.3` and retest on A16 (`iPad15,7`)
 
 ## Phase 1 — Runtime Containment & Instrumentation (CORE DONE IN `v0.3`)
 
@@ -191,7 +213,7 @@
 
 ## Exact Next Step
 
-**Build & device-test `MetalRTX v0.4.2`:**
-1. Push `main` (`git push origin main`) so `.github/workflows/build-runtime.yml` builds `MetalRTX-arm64-dylib` (`v0.4.2`, install name `@executable_path/Frameworks/MetalRTX.dylib`) on `macos-15-intel`; download `MetalRTX.dylib`.
-2. Run `~/mc_re/venv/bin/python scripts/inject_dylib.py --ipa <input.ipa> --dylib <MetalRTX.dylib> --version v0.4.2` to create `build/MetalRTX-v0.4.2.ipa` (auto-verified with `lief`, `plistlib`, and `zipfile`).
-3. Transfer via **LocalSend** to **LiveContainer** (and optionally **SideStore / AltStore / Sideloadly / iLoader / ESign**), confirm `MetalRTX_Cinema` v2.0.0 auto-activates on launch with SSAO, warm/cool lighting, reflective water, god rays, draggable `MRTX · FPS` pill, reliable inline pack & profile switching, and `Documents/metalrtx_debug.txt` logs.
+**Build & device-test `MetalRTX v0.4.3`:**
+1. Push `main` (`git push origin main`) so `.github/workflows/build-runtime.yml` builds `MetalRTX-arm64-dylib` (`v0.4.3`) on `macos-15-intel`; download `MetalRTX.dylib`.
+2. Run `~/mc_re/venv/bin/python scripts/inject_dylib.py --ipa <input.ipa> --dylib <MetalRTX.dylib> --version v0.4.3` to create `build/MetalRTX-v0.4.3.ipa`.
+3. Transfer via **LocalSend → LiveContainer** and confirm: zero vertical sky/ocean strips on distant water, zero sand-block dark triangles, tightly focused god rays, crisp distant terrain at `Atmospheric Fog = 0.00`, tight `Performance` tab height, and unclipped bottom slider on `Shaders` tab.

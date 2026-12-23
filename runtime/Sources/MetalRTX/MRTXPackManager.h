@@ -15,7 +15,7 @@ void MRTXPackManagerLogDebug(NSString *line);
 }
 #endif
 
-// Universal Native Metal `.mclpack` Loader & Async Compiler (v0.4.2).
+// Universal Native Metal `.mclpack` Loader & Async Compiler (v0.4.3).
 // ARC-safety rule: NO @property names starting with copy/new/alloc/mutableCopy + [A-Z].
 
 @interface MRTXPackOption : NSObject

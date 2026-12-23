@@ -1,5 +1,5 @@
 // MRTXPackManager.mm — Universal Native Metal `.mclpack` Loader, Async Compiler,
-// MTLBinaryArchive Caching & Bundled MetalRTX_Cinema v2.0.0 Reference Pack (v0.4.2).
+// MTLBinaryArchive Caching & Bundled MetalRTX_Cinema v2.1.0 Reference Pack (v0.4.3).
 //
 // Strictly ARC-safe, zero non-trivial C++ global constructors, zero UI-thread stalls,
 // sandbox-relative paths via NSSearchPathForDirectoriesInDomains only.
@@ -25,17 +25,17 @@
 @end
 
 // ---------------------------------------------------------------------------
-// Reference Native Pack: MetalRTX_Cinema.mclpack v2.0.0
+// Reference Native Pack: MetalRTX_Cinema.mclpack v2.1.0
 // ---------------------------------------------------------------------------
 
 static NSString *const kRefPackId         = @"MetalRTX_Cinema";
 static NSString *const kRefPackFolderName = @"MetalRTX_Cinema.mclpack";
-static NSString *const kRefPackVersion    = @"2.0.0";
+static NSString *const kRefPackVersion    = @"2.1.0";
 
 static const char *const kRefCinemaManifestJSON = R"JSON({
   "name": "MetalRTX Cinema",
   "author": "MetalRTX",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "format_version": 1,
   "type": "native_metal",
   "profiles": {
@@ -337,11 +337,14 @@ static inline float normDepth(float rawD, float isRev) {
 }
 
 static inline float linearDepth(float nd, float nearP, float farP) {
-    float safeNear = max(nearP, 0.01);
+    float safeNear = max(nearP, 0.005);
     float safeFar = max(farP, safeNear + 1.0);
-    float denom = max(safeFar - nd * (safeFar - safeNear), 1e-4);
-    return clamp((safeNear * safeFar) / denom, safeNear, safeFar);
+    // Standard-Z [0,1] perspective depth matching RenderDragon (near = 0.025).
+    return clamp(safeNear / max(1.0 - nd, 1e-6), safeNear, safeFar);
 }
+
+// True sky in Depth32Float is 1.0 (at near = 0.025, 50 blocks is already much closer to 1.0).
+constant float kSkyDepthThreshold = 0.999995;
 
 static inline float3 reconstructViewPos(float2 uv, float rawD, constant MRTXFrameUniforms &u) {
     float nd = normDepth(rawD, u.isReversedZ);
@@ -446,7 +449,7 @@ fragment float4 cinema_bloom_extract_fs(
     ) * 0.25;
 
     float d = normDepth(depthtex0.sample(nearSamp, in.uv), u.isReversedZ);
-    bool isSky = (d >= 0.9995);
+    bool isSky = (d >= kSkyDepthThreshold);
     float thr = isSky ? 0.78 : 0.60;
     float knee = 0.26;
     float br = max(c.r, max(c.g, c.b));
@@ -490,7 +493,7 @@ fragment float4 cinema_ssao_godrays_fs(
 ) {
     float rawD = depthtex0.sample(nearSamp, in.uv);
     float nd = normDepth(rawD, u.isReversedZ);
-    bool isSky = (nd >= 0.9995);
+    bool isSky = (nd >= kSkyDepthThreshold);
 
     float ao = 1.0;
     int ssaoN = max(kSSAOTaps, 4);
@@ -505,7 +508,10 @@ fragment float4 cinema_ssao_godrays_fs(
         float sa = sin(angle);
         float2x2 rot = float2x2(ca, -sa, sa, ca);
 
-        float radiusPx = clamp(28.0 / max(viewZ * 0.22, 0.45), 3.0, 22.0);
+        float radiusPx = clamp(28.0 / max(viewZ * 0.22, 0.45), 3.0, 20.0);
+        float radiusWorld = clamp(0.45 + viewZ * 0.025, 0.45, 2.2);
+        // Grazing-angle normal bias eliminates Depth32Float self-occlusion triangles on flat/sloped sand.
+        float bias = max(0.05, 0.02 * viewZ);
         float occ = 0.0;
         float invN = 1.0 / max(float(ssaoN), 1.0);
         for (int i = 0; i < ssaoN; ++i) {
@@ -516,7 +522,7 @@ fragment float4 cinema_ssao_godrays_fs(
             float2 suv = clamp(in.uv + dir * radiusPx * max(u.invResolution, float2(1e-5)), 0.0, 1.0);
             float sd = depthtex0.sample(nearSamp, suv);
             float snd = normDepth(sd, u.isReversedZ);
-            if (snd >= 0.9995) continue;
+            if (snd >= kSkyDepthThreshold) continue;
 
             float3 pS = reconstructViewPos(suv, sd, u);
             float3 delta = pS - pC;
@@ -524,13 +530,17 @@ fragment float4 cinema_ssao_godrays_fs(
             if (dist < 1e-4) continue;
 
             float dz = pC.z - pS.z;
-            // Bilateral depth falloff keeps creases crisp without dark silhouette halos.
-            float rangeFalloff = smoothstep(3.4, 0.18, abs(dz));
-            float hemi = clamp(dot(nC, delta / max(dist, 1e-4)) - 0.12, 0.0, 1.0);
-            float contact = smoothstep(0.02, 0.45, dz);
-            occ += max(hemi * 0.85, contact * 0.65) * rangeFalloff;
+            float sampleDepthDiff = dz - bias;
+            if (sampleDepthDiff <= 0.0) continue;
+
+            // Smooth depth-discontinuity range check avoids dark halos and flat-surface triangles.
+            float rangeCheck = smoothstep(0.0, 1.0, radiusWorld / max(abs(dz), radiusWorld * 0.25)) *
+                               smoothstep(3.2, 0.25, abs(dz));
+            float ndotd = dot(nC, delta / max(dist, 1e-4));
+            float hemi = smoothstep(0.14, 0.72, ndotd);
+            occ += hemi * rangeCheck;
         }
-        ao = clamp(1.0 - (occ * invN) * 1.45, 0.22, 1.0);
+        ao = clamp(1.0 - (occ * invN) * 1.40, 0.26, 1.0);
         // Smooth distance fade toward horizon so distant terrain stays clean.
         ao = mix(1.0, ao, smoothstep(140.0, 18.0, viewZ));
     }
@@ -541,7 +551,7 @@ fragment float4 cinema_ssao_godrays_fs(
         // Warm elevated sun position anchored cleanly in upper sky quadrant.
         float2 sunUV = float2(0.72, 0.22);
         float2 deltaUV = (sunUV - in.uv) / max(float(kGodRayTaps), 1.0);
-        deltaUV *= 0.82;
+        deltaUV *= 0.68;
         float jitter = interleavedGradientNoise(in.uv * max(u.resolution, float2(1.0)) + 17.3);
         float2 sUV = in.uv + deltaUV * jitter;
 
@@ -551,18 +561,19 @@ fragment float4 cinema_ssao_godrays_fs(
             sUV += deltaUV;
             float2 cuv = clamp(sUV, 0.0, 1.0);
             float sd = normDepth(depthtex0.sample(nearSamp, cuv), u.isReversedZ);
-            if (sd >= 0.9995) {
+            if (sd >= kSkyDepthThreshold) {
                 float3 skyC = srgbToLinear(colortex0.sample(linSamp, cuv).rgb);
                 float lum = clamp(luma(skyC), 0.0, 1.5);
                 accum += lum * decay;
             }
-            decay *= 0.90;
+            decay *= 0.87;
         }
         accum /= max(float(kGodRayTaps), 1.0);
         float sunDist = length(in.uv - sunUV);
-        float radial = exp(-pow(max(sunDist * 1.55, 0.0), 1.7));
-        float3 shaftTint = float3(1.0, 0.83, 0.56);
-        rays = shaftTint * clamp(accum * radial * 1.55, 0.0, 1.25);
+        // Tightened sun-disc radial falloff keeps shafts focused around the sun without forest haze wash.
+        float radial = exp(-pow(max(sunDist * 3.6, 0.0), 2.1));
+        float3 shaftTint = float3(1.0, 0.85, 0.58);
+        rays = shaftTint * clamp(accum * radial * 1.15, 0.0, 0.90);
     }
 
     return float4(ao, rays.r, rays.g, rays.b);
@@ -597,7 +608,7 @@ fragment float4 cinema_composite_fs(
     float rawD1 = depthtex1.sample(nearSamp, in.uv).r;
     float nd0 = normDepth(rawD0, u.isReversedZ);
     float nd1 = normDepth(rawD1, u.isReversedZ);
-    bool isSky = (nd0 >= 0.9995);
+    bool isSky = (nd0 >= kSkyDepthThreshold);
 
     float viewZ = linearDepth(nd0, u.nearPlane, u.farPlane);
     float opaqueZ = linearDepth(nd1, u.nearPlane, u.farPlane);
@@ -650,15 +661,12 @@ fragment float4 cinema_composite_fs(
         float cloudKeep = smoothstep(0.65, 0.98, max(src.r, max(src.g, src.b)));
         src = mix(mix(src, atmoSky, 0.48), src * float3(1.04, 1.00, 0.95), cloudKeep * 0.72);
     } else {
-        // 2. Robust dual-path water detection (pre-water depth diff + upward chroma fallback).
-        bool depthWater = (nw.w > 0.5) || ((nd1 - nd0) > 0.00010);
-        bool chromaWater = (!depthWater) &&
-                           (in.uv.y > 0.28) &&
-                           (abs(normal.y) > 0.42) &&
-                           (src.b > src.r * 1.15) &&
-                           (src.b > 0.05) &&
-                           ((src.b - src.r) > 0.035);
-        bool isWater = (depthWater || chromaWater);
+        // 2. Depth-split water detection guarded by true sky threshold (nd0 < 0.999995)
+        //    with smooth distance fade to eliminate jagged vertical sky/ocean strips.
+        float waterDepthGap = opaqueZ - viewZ;
+        bool isWater = (nd0 < kSkyDepthThreshold) &&
+                       ((nw.w > 0.5) || ((nd1 - nd0) > 0.0 && waterDepthGap > 0.03));
+        float waterDistFade = smoothstep(220.0, 28.0, viewZ);
 
         // 3. BSL/Complementary warm sunlight & cool ambient split + SSAO contact shadows.
         float3 sunDir = safeNormalize(float3(0.46, 0.68, -0.56), float3(0.0, 0.8, 0.6));
@@ -675,46 +683,47 @@ fragment float4 cinema_composite_fs(
         }
 
         // 4. Animated reflective water with dual-octave FBM waves & Beer-Lambert absorption.
-        if (kWaterFXEnabled && isWater && waterReflect > 0.01) {
-            float thickness = depthWater ? clamp((opaqueZ - viewZ) * 0.18, 0.08, 1.0) : 0.45;
+        float effectiveWaterFX = waterReflect * waterDistFade;
+        if (kWaterFXEnabled && isWater && effectiveWaterFX > 0.01) {
+            float thickness = clamp(max(waterDepthGap, 0.0) * 0.16, 0.06, 1.0);
             float t = u.frameTimeCounter;
-            float2 waveCoord = in.uv * float2(20.0, 13.0) + float2(0.0, viewZ * 0.06);
+            float2 waveCoord = in.uv * float2(18.0, 12.0) + float2(0.0, min(viewZ, 96.0) * 0.05);
             float hC = waterHeightFBM(waveCoord, t);
             float hX = waterHeightFBM(waveCoord + float2(0.14, 0.0), t);
             float hY = waterHeightFBM(waveCoord + float2(0.0, 0.14), t);
-            float2 grad = float2(hX - hC, hY - hC) * (2.6 + 1.8 * thickness);
+            float2 grad = float2(hX - hC, hY - hC) * (2.2 + 1.4 * thickness) * waterDistFade;
 
             // Beer-Lambert depth absorption: clear turquoise shallows -> rich sapphire deep.
-            float3 absorption = exp(-float3(0.78, 0.30, 0.14) * (thickness * 1.8));
+            float3 absorption = exp(-float3(0.72, 0.28, 0.12) * (thickness * 1.65));
             float3 shallowTint = float3(0.18, 0.58, 0.66) * sceneLight;
             float3 deepTint = float3(0.03, 0.15, 0.30) * sceneLight;
-            src = mix(src * absorption, mix(shallowTint, deepTint, thickness), thickness * 0.36);
+            float3 waterBody = mix(src * absorption, mix(shallowTint, deepTint, thickness), thickness * 0.32);
 
-            // Schlick Fresnel reflection of sky/horizon + screen-space flipped scene.
-            float3 waveN = safeNormalize(normal + float3(grad.x * 0.45, grad.y * 0.45, 0.0), normal);
+            // Subtle Schlick Fresnel reflection of sky/horizon + screen-space flipped scene.
+            float3 waveN = safeNormalize(normal + float3(grad.x * 0.40, grad.y * 0.40, 0.0), normal);
             float3 viewDir = safeNormalize(float3(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0, 1.6), float3(0.0, 0.0, 1.0));
             float ndotv = clamp(abs(dot(waveN, viewDir)), 0.0, 1.0);
-            float fresnel = 0.08 + 0.92 * pow(max(1.0 - ndotv, 0.0), 4.0);
+            float fresnel = 0.06 + 0.68 * pow(max(1.0 - ndotv, 0.0), 4.0);
 
-            float2 reflUV = clamp(float2(in.uv.x, 1.0 - in.uv.y) + grad * 0.012, 0.0, 1.0);
+            float2 reflUV = clamp(float2(in.uv.x, 1.0 - in.uv.y) + grad * 0.010, 0.0, 1.0);
             float3 screenRefl = srgbToLinear(colortex0.sample(linSamp, reflUV).rgb);
-            float3 reflCol = mix(atmoSky, screenRefl, 0.42);
-            src = mix(src, reflCol, clamp(fresnel * waterReflect * 0.78, 0.0, 0.72));
+            float3 reflCol = mix(atmoSky, screenRefl, 0.36);
+            waterBody = mix(waterBody, reflCol, clamp(fresnel * effectiveWaterFX * 0.68, 0.0, 0.62));
 
             // Crisp animated sun specular glints on wave crests.
             float3 halfVec = safeNormalize(sunDir - viewDir, sunDir);
-            float spec = pow(max(dot(waveN, halfVec), 0.0), 56.0);
-            src += float3(1.0, 0.90, 0.68) * (spec * waterReflect * 0.95 * sceneLight);
+            float spec = pow(max(dot(waveN, halfVec), 0.0), 64.0);
+            waterBody += float3(1.0, 0.90, 0.68) * (spec * effectiveWaterFX * 0.85 * sceneLight);
 
             // Subtle shoreline highlight where water meets opaque blocks.
-            if (depthWater) {
-                float foam = smoothstep(0.18, 0.015, thickness) * 0.22;
-                src = mix(src, float3(0.88, 0.95, 1.0) * sceneLight, foam);
-            }
+            float foam = smoothstep(0.16, 0.015, thickness) * 0.18 * waterDistFade;
+            waterBody = mix(waterBody, float3(0.88, 0.95, 1.0) * sceneLight, foam);
+
+            src = mix(src, waterBody, waterDistFade);
         }
 
-        // 5. Distance-based atmospheric haze blending terrain seamlessly into horizon glow.
-        if (fogDensity > 0.001) {
+        // 5. Distance-based atmospheric haze (exact 0.0 blend when fogDensity == 0.00).
+        if (fogDensity > 0.0005) {
             float dNorm = max(viewZ - 16.0, 0.0);
             float fogAmt = 1.0 - exp(-pow(max(dNorm * 0.0052, 0.0), 1.30) * fogDensity);
             fogAmt = clamp(fogAmt, 0.0, 0.72);
@@ -723,9 +732,9 @@ fragment float4 cinema_composite_fs(
         }
     }
 
-    // 6. Volumetric golden sun shafts (god rays).
+    // 6. Volumetric golden sun shafts (focused around sun disc).
     if (kGodRayTaps > 0 && godRaysAmt > 0.001) {
-        src += godRays * (godRaysAmt * 0.78 * sceneLight);
+        src += godRays * (godRaysAmt * 0.62 * sceneLight);
     }
 
     // 7. Soft half-res highlight bloom.

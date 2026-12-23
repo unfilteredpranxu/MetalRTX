@@ -232,8 +232,10 @@ fragment float4 mrtx_gbuf_normal_water_fs(
     // cross(dX, dY) yields upward normals on ground (+Y) and camera-facing normals on walls (-Z).
     float3 normal = isSky ? float3(0.0, 0.0, -1.0) : normalize(cross(dX, dY));
 
-    // Transparent/water mask: depthtex0 is noticeably closer than pre-water depthtex1.
-    float waterMask = (!isSky && (nOpaque - nC) > 0.00012) ? 1.0 : 0.0;
+    // Transparent/water mask using linear depth gap (standard-Z near = 0.025).
+    float zC = linearizeDepth(nC, u.nearPlane, u.farPlane);
+    float zOpaque = linearizeDepth(nOpaque, u.nearPlane, u.farPlane);
+    float waterMask = (!isSky && nOpaque > nC && (zOpaque - zC) > 0.04) ? 1.0 : 0.0;
     return float4(normal, waterMask);
 }
 
