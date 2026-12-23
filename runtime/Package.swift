@@ -27,6 +27,7 @@ let package = Package(
             path: "Sources/MetalRTX",
             sources: [
                 "Vendor/fishhook.c",
+                "MRTXPackManager.mm",
                 "MetalRTXMenu.mm",
                 "MetalRTX.mm"
             ],

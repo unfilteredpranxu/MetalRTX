@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 1+2 — Custom Metal Frame Interception, Native Post-Process Shaders, CAS/MetalFX Upscaling, & Menu (`v0.3.1` ready for CI + LiveContainer test)
-- **Last updated:** 2026-12-23 (Prompt 005 — `MetalRTX v0.3.1`: fix `75%`/`65%` rotation/corruption, linear sRGB shadow-preserving tonemapper, merged `MRTX · FPS` pill)
+- **Active phase:** Phase 2 — Native `.mclpack` Loader, Dynamic Pack UI, Pre-Water Buffer Split & Pass-3 Uniform Sniffer (`v0.4` ready for CI + LiveContainer test)
+- **Last updated:** 2026-12-23 (Prompt 006 — `MetalRTX v0.4`: universal `.mclpack` loader, `MetalRTX_Cinema.mclpack`, `depthtex1`/`colortex1`, `MRTXFrameUniforms`, Pass-3 uniform sniffer)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -76,8 +76,27 @@
 - [x] **Bug 3 (HUD Overlap & Menu Polish):** Merged `MRTX` button + live FPS readout into a single compact `MRTX · 60` pill (`88×26 pt`, green ≥ 50, yellow 35–49, red < 35) positioned below the hunger bar (`safe.topAnchor + 48pt`, `trailingAnchor - 12pt`); added `MetalFX Spatial (Beta)` switch; updated panel header to `MetalRTX v0.3.1`
 - [x] Static verification suite passed (zero raw blits, C/C++ header syntax, `PostProcessUniforms` 48-byte layout, balanced delimiters + embedded MSL, 0 bad C++ globals, 0 dynamic global constructors, 32 unique `mrx_` hooks, tonemap math curve check)
 - [x] Write handoff log `docs/agent_logs/2026-12-23_005_gemini-helium-high_fix_metalfx_colorspace_hud.md`
-- [ ] Push `main` so `.github/workflows/build-runtime.yml` compiles `MetalRTX v0.3.1` on `macos-15-intel`
-- [ ] Inject `build/MetalRTX-v0.3.1.ipa` via `scripts/inject_dylib.py --version v0.3.1` and test on A16 (`iPad15,7`): verify `75%`/`65%` upright CAS upscaling, natural dirt/grass/shadow tones, clear hunger icons, and optional `MetalFX Spatial (Beta)` toggle + `Documents/metalrtx_debug.txt`
+- [x] Push `main` so `.github/workflows/build-runtime.yml` compiles `MetalRTX v0.3.1` on `macos-15-intel` (including `7ca591b` ARC rename `copyPSO` → `quadCopyPSO`)
+- [ ] Inject `build/MetalRTX-v0.3.1.ipa` (or proceed straight to `v0.4`) via `scripts/inject_dylib.py` and test on A16 (`iPad15,7`)
+
+### Prompt 006 — `MetalRTX v0.4` (Universal `.mclpack` Loader, Pre-Water Buffers & Uniform Sniffer)
+
+- [x] Created `runtime/Sources/MetalRTX/MRTXPackManager.{h,mm}`:
+  - [x] Scans `Documents/MetalRTX/packs/` (auto-creates if missing) and parses `manifest.json` (`format_version`, `type`, `profiles`, typed `options` with `"uniform"` / `"constant"` bindings, ordered `passes`)
+  - [x] Async compilation on background serial GCD queue with `MTLFunctionConstantValues` + `MTLBinaryArchive` caching (`Library/Caches/metalrtx_pack_<hash>.metallib`); atomic swap keeps Minecraft stall-free; errors write `Documents/metalrtx_error.txt` and keep active/built-in pipeline
+  - [x] Auto-installs reference native pack `MetalRTX_Cinema.mclpack` (`Low / Medium / High / Ultra` profiles, `[[function_constant(0)]]` GTAO contact shadows, `[[function_constant(1)]]` `depthtex1` animated water Fresnel & ripples, bloom, fog, shadow-preserving filmic tonemap)
+- [x] Upgraded `MetalRTXShaders.h` & `MetalRTX.mm`:
+  - [x] Added `MRTXFrameUniforms` (`368` B, `[[buffer(0)]]`, verified offsets via `static_assert`)
+  - [x] Added pre-water `opaqueDepthTex` (`depthtex1`, `R32Float`, `Private`) fullscreen depth-copy snapshot before Pass 10 (with fallback before Pass 11) and `gbufNormalWaterTex` (`colortex1`, `RGBA16Float`: `.xyz` view-space normal, `.w` water/transparent mask)
+  - [x] Runs active `.mclpack` pass graph at Pass 11 feeding into existing `75%`/`65%` CAS or `MTLFXSpatialScaler` + `quadCopyPSO` pipeline (Pass 12..13 Hand/HUD native)
+  - [x] Added zero-overhead **Pass-3 `RenderChunk` uniform sniffer** gated strictly behind `Dump Frame` (first 3 draw calls, up to 64 finite floats per CPU-readable buffer/bytes slot → `"renderChunkUniformSamples"` in `Documents/metal_frame_dump.json`, `NaN`/`Inf` safely serialized as `null`)
+  - [x] Fixed `@R"..."` ObjC++ raw string syntax trap (converted to `const char *const` + `stringWithUTF8String:`) and matched pack final RT format to `cp.outputPixelFormat`
+- [x] Upgraded `MetalRTXMenu.{h,mm}` to `MetalRTX v0.4`: native iOS 16 `UIMenu` Shader Pack picker (`Built-in` + discovered `.mclpack` + `↻` Reload), status line, scrollable dynamic `Profile` + manifest options UI persisted per-pack in `NSUserDefaults`, global controls always visible
+- [x] Updated `runtime/Package.swift` and `.github/workflows/build-runtime.yml` to compile `MRTXPackManager.mm`
+- [x] Static verification suite passed (zero `@R"` errors, zero raw blits, zero ARC-banned properties, valid CI YAML, `PostProcessUniforms=48B`, `MRTXFrameUniforms=368B`, valid `MetalRTX_Cinema` `manifest.json`, balanced C++/ObjC++/MSL delimiters, `bad_globals=0`, `0` dynamic global constructors, `32` unique `mrx_` hooks)
+- [x] Write handoff log `docs/agent_logs/2026-12-23_006_gemini-helium-high_mclpack_loader_and_sniffer.md`
+- [ ] Push `main` so `.github/workflows/build-runtime.yml` compiles `MetalRTX v0.4` on `macos-15-intel`
+- [ ] Inject `build/MetalRTX-v0.4.ipa` via `scripts/inject_dylib.py --version v0.4` and test on A16 (`iPad15,7`): verify `Built-in` ↔ `MetalRTX_Cinema`, `Low/Medium/High/Ultra` profiles, water Fresnel/GTAO, `75%`/`65%` CAS, and pull `Documents/metal_frame_dump.json` (`renderChunkUniformSamples`) for `v0.5` shadow maps
 
 ## Phase 1 — Runtime Containment & Instrumentation (CORE DONE IN `v0.3`)
 
@@ -131,7 +150,7 @@
 
 ## Exact Next Step
 
-**Build & device-test `MetalRTX v0.3.1` on A16 (`iPad15,7`):**
-1. Push `main` so `.github/workflows/build-runtime.yml` builds `MetalRTX-arm64-dylib` (`v0.3.1`) on `macos-15-intel`; download `MetalRTX.dylib`.
-2. Run `python3 scripts/inject_dylib.py --ipa <input.ipa> --dylib <MetalRTX.dylib> --version v0.3.1` to create `build/MetalRTX-v0.3.1.ipa`.
-3. Transfer via **LocalSend → LiveContainer**, verify `75%`/`65%` CAS upscaling (upright, zero corruption), shadow/dirt/grass tones, `MRTX · FPS` pill clearance below hunger bar, and optionally toggle **MetalFX Spatial (Beta)** while inspecting `Documents/metalrtx_debug.txt`.
+**Build & device-test `MetalRTX v0.4` on A16 (`iPad15,7`):**
+1. Push `main` so `.github/workflows/build-runtime.yml` builds `MetalRTX-arm64-dylib` (`v0.4`) on `macos-15-intel`; download `MetalRTX.dylib`.
+2. Run `python3 scripts/inject_dylib.py --ipa <input.ipa> --dylib <MetalRTX.dylib> --version v0.4` to create `build/MetalRTX-v0.4.ipa`.
+3. Transfer via **LocalSend → LiveContainer**, test switching `Built-in` ↔ `MetalRTX Cinema`, toggle `Low / Medium / High / Ultra` profiles, tap **Dump Frame** while looking at opaque terrain, and pull `Documents/metal_frame_dump.json` (`renderChunkUniformSamples`) for `v0.5` dynamic shadow maps.

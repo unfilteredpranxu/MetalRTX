@@ -43,6 +43,19 @@ jobs:
             -Iruntime/Sources/MetalRTX \
             -Wall -Wextra -Wno-unused-parameter \
             -O2 -fPIC -c \
+            runtime/Sources/MetalRTX/MRTXPackManager.mm \
+            -o build/MRTXPackManager.o
+
+          xcrun --sdk iphoneos clang++ \
+            -arch arm64 \
+            -isysroot "$SDK_PATH" \
+            -miphoneos-version-min=16.0 \
+            -std=c++17 -fobjc-arc \
+            -Iruntime/Sources/MetalRTX/Vendor \
+            -Iruntime/Sources/MetalRTX/include \
+            -Iruntime/Sources/MetalRTX \
+            -Wall -Wextra -Wno-unused-parameter \
+            -O2 -fPIC -c \
             runtime/Sources/MetalRTX/MetalRTXMenu.mm \
             -o build/MetalRTXMenu.o
 
@@ -65,7 +78,7 @@ jobs:
             -miphoneos-version-min=16.0 \
             -dynamiclib \
             -install_name @executable_path/MetalRTX.dylib \
-            build/fishhook.o build/MetalRTXMenu.o build/MetalRTX.o \
+            build/fishhook.o build/MRTXPackManager.o build/MetalRTXMenu.o build/MetalRTX.o \
             -framework Foundation \
             -framework UIKit \
             -framework QuartzCore \

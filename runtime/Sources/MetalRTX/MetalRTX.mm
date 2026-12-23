@@ -1,4 +1,4 @@
-// MetalRTX.mm — Phase 1+2 Custom Metal Runtime (v0.3.1)
+// MetalRTX.mm — Phase 1+2 Custom Metal Runtime & Universal .mclpack Loader (v0.4)
 //
 // Features:
 //   - Zero Vibrant Visuals dependency.
@@ -17,6 +17,7 @@
 
 #import "MetalRTX.h"
 #import "MetalRTXMenu.h"
+#import "MRTXPackManager.h"
 #import "MetalRTXShaders.h"
 #include "Vendor/fishhook.h"
 
@@ -64,12 +65,16 @@
 @property (nonatomic, strong) id<MTLRenderPipelineState> kawaseUpPSO;
 @property (nonatomic, strong) id<MTLRenderPipelineState> compositePSO;
 @property (nonatomic, strong) id<MTLRenderPipelineState> quadCopyPSO;
+@property (nonatomic, strong) id<MTLRenderPipelineState> depthCopyPSO;
+@property (nonatomic, strong) id<MTLRenderPipelineState> normalWaterPSO;
 @property (nonatomic, assign) MTLPixelFormat psoColorFormat;
 @property (nonatomic, assign) BOOL pipelinesReady;
 @property (nonatomic, assign) BOOL compileFailed;
 
 @property (nonatomic, strong) id<MTLTexture> worldColor;
 @property (nonatomic, strong) id<MTLTexture> worldDepth;
+@property (nonatomic, strong) id<MTLTexture> opaqueDepthTex;     // depthtex1 (R32Float pre-water)
+@property (nonatomic, strong) id<MTLTexture> gbufNormalWaterTex; // colortex1 (RGBA16Float normal + water mask)
 @property (nonatomic, strong) id<MTLTexture> bloomA; // half res (RGBA16Float)
 @property (nonatomic, strong) id<MTLTexture> bloomB; // quarter res (RGBA16Float)
 @property (nonatomic, strong) id<MTLTexture> bloomC; // eighth res (RGBA16Float)
@@ -201,6 +206,19 @@ struct DeviceMetadata {
     bool metalFXTemporal = false;
 };
 
+struct UniformSample {
+    uint32_t passIndex = 0;
+    uint32_t drawIndex = 0;
+    std::string stage;
+    uint32_t index = 0;
+    uint64_t length = 0;
+    uint64_t offset = 0;
+    NSUInteger storageMode = 0;
+    bool isBytes = false;
+    uint32_t nonFiniteCount = 0;
+    std::vector<float> floats;
+};
+
 struct FrameDump {
     bool complete = false;
     std::string triggerReason;
@@ -210,12 +228,15 @@ struct FrameDump {
     uint64_t totalDrawCalls = 0;
     DeviceMetadata device;
     std::vector<PassSnapshot> passes;
+    std::vector<UniformSample> uniformSamples;
 };
 
 struct ActiveWorldFrame {
     bool inWorld = false;
     bool isScaledDown = false;
     bool isDepthReversed = false;
+    bool opaqueDepthCaptured = false;
+    uint32_t worldPassIndex = 0;
     const void *origColorPtr = nullptr;
     const void *origDepthPtr = nullptr;
     NSUInteger fullW = 0;
@@ -296,6 +317,7 @@ std::atomic<bool> &hasScaledEncoders() { static auto *v = new std::atomic<bool>(
 std::atomic<double> &drawableWidth() { static auto *v = new std::atomic<double>(0.0); return *v; }
 std::atomic<double> &drawableHeight() { static auto *v = new std::atomic<double>(0.0); return *v; }
 std::atomic<uintptr_t> &lastDrawableTexPtr() { static auto *v = new std::atomic<uintptr_t>(0); return *v; }
+std::atomic<uint32_t> &frameCounter() { static auto *v = new std::atomic<uint32_t>(0); return *v; }
 
 // Trivially initialized globals ONLY.
 static bool g_cametalLayerSwizzled = false;
@@ -769,13 +791,16 @@ BOOL ensurePostProcessPipelines(id<MTLDevice> device, MTLPixelFormat outputColor
         if (res.kawaseDownPSO && !res.kawaseUpPSO) {
             res.kawaseUpPSO = buildFullscreenPSO(res, vs, @"mrtx_kawase_up_fs", MTLPixelFormatRGBA16Float, @"MRTX_KawaseUp", &addedToArchive, &psoErr);
         }
-        if (res.kawaseUpPSO && (!res.compositePSO || !res.quadCopyPSO || res.psoColorFormat != outputColorFormat)) {
+        if (res.kawaseUpPSO && (!res.compositePSO || !res.quadCopyPSO || !res.depthCopyPSO || !res.normalWaterPSO || res.psoColorFormat != outputColorFormat)) {
             res.compositePSO = buildFullscreenPSO(res, vs, @"mrtx_composite_fs", outputColorFormat, @"MRTX_Composite", &addedToArchive, &psoErr);
             res.quadCopyPSO = buildFullscreenPSO(res, vs, @"mrtx_copy_fs", outputColorFormat, @"MRTX_Copy", &addedToArchive, &psoErr);
+            res.depthCopyPSO = buildFullscreenPSO(res, vs, @"mrtx_depth_copy_fs", MTLPixelFormatR32Float, @"MRTX_DepthCopy", &addedToArchive, &psoErr);
+            res.normalWaterPSO = buildFullscreenPSO(res, vs, @"mrtx_gbuf_normal_water_fs", MTLPixelFormatRGBA16Float, @"MRTX_GbufNormalWater", &addedToArchive, &psoErr);
             res.psoColorFormat = outputColorFormat;
         }
 
-        if (!res.bloomExtractPSO || !res.kawaseDownPSO || !res.kawaseUpPSO || !res.compositePSO || !res.quadCopyPSO) {
+        if (!res.bloomExtractPSO || !res.kawaseDownPSO || !res.kawaseUpPSO || !res.compositePSO ||
+            !res.quadCopyPSO || !res.depthCopyPSO || !res.normalWaterPSO) {
             res.compileFailed = YES;
             writeErrorLogAsync([NSString stringWithFormat:@"Pipeline creation failed: %@", psoErr.localizedDescription ?: @"unknown"]);
             return NO;
@@ -843,6 +868,8 @@ BOOL ensureOffscreenTextures(id<MTLDevice> device,
         // Match drawable pixelFormat (BGRA8Unorm on A16) so MCPE's immutable PSOs never fail validation.
         res.worldColor = makePrivateTexture(device, renderW, renderH, colorFormat, rtRead, @"MRTX_WorldColor");
         res.worldDepth = makePrivateTexture(device, renderW, renderH, depthFormat, rtRead, @"MRTX_WorldDepth");
+        res.opaqueDepthTex = makePrivateTexture(device, renderW, renderH, MTLPixelFormatR32Float, rtRead, @"MRTX_OpaqueDepth");
+        res.gbufNormalWaterTex = makePrivateTexture(device, renderW, renderH, MTLPixelFormatRGBA16Float, rtRead, @"MRTX_GbufNormalWater");
 
         NSUInteger hw = std::max<NSUInteger>(renderW / 2, 1);
         NSUInteger hh = std::max<NSUInteger>(renderH / 2, 1);
@@ -910,7 +937,8 @@ BOOL ensureOffscreenTextures(id<MTLDevice> device,
 #endif
     }
 
-    return (res.worldColor && res.worldDepth && res.bloomA && res.bloomB && res.bloomC);
+    return (res.worldColor && res.worldDepth && res.opaqueDepthTex && res.gbufNormalWaterTex &&
+            res.bloomA && res.bloomB && res.bloomC);
 }
 
 // ---------------------------------------------------------------------------
@@ -954,6 +982,184 @@ void encodeFullscreenPass(id<MTLCommandBuffer> cmdBuf,
     [enc endEncoding];
 }
 
+void encodeOpaqueDepthSnapshot(id<MTLCommandBuffer> cmdBuf) {
+    MRTXRenderResources *res = g_res;
+    if (!cmdBuf || !res || !res.depthCopyPSO || !res.worldDepth || !res.opaqueDepthTex) return;
+    metalrtx::PostProcessUniforms dummy{};
+    encodeFullscreenPass(cmdBuf, res.opaqueDepthTex, res.depthCopyPSO,
+                         res.worldDepth, nil, nil,
+                         res.linearSampler, res.nearestSampler, dummy, @"MRTX_OpaqueDepthSnapshot");
+}
+
+void encodeGbufNormalWater(id<MTLCommandBuffer> cmdBuf, const ActiveWorldFrame &frame) {
+    MRTXRenderResources *res = g_res;
+    if (!cmdBuf || !res || !res.normalWaterPSO || !res.worldDepth || !res.opaqueDepthTex || !res.gbufNormalWaterTex) return;
+    metalrtx::PostProcessUniforms u{};
+    u.texelSizeX = 1.0f / static_cast<float>(std::max<NSUInteger>(res.worldDepth.width, 1));
+    u.texelSizeY = 1.0f / static_cast<float>(std::max<NSUInteger>(res.worldDepth.height, 1));
+    u.isDepthReversed = frame.isDepthReversed ? 1.0f : 0.0f;
+    u.nearPlane = 0.05f;
+    u.farPlane = 200.0f;
+    encodeFullscreenPass(cmdBuf, res.gbufNormalWaterTex, res.normalWaterPSO,
+                         res.worldDepth, res.opaqueDepthTex, nil,
+                         res.linearSampler, res.nearestSampler, u, @"MRTX_GbufNormalWater");
+}
+
+void setIdentity4x4(float m[16]) {
+    for (int i = 0; i < 16; ++i) m[i] = (i % 5 == 0) ? 1.0f : 0.0f;
+}
+
+id<MTLTexture> resolvePackInputTexture(NSString *inputName,
+                                       MRTXRenderResources *res,
+                                       NSDictionary<NSString *, id<MTLTexture>> *passOutputs) {
+    if (!inputName.length) return nil;
+    if ([inputName isEqualToString:@"colortex0"]) return res.worldColor;
+    if ([inputName isEqualToString:@"colortex1"]) return res.gbufNormalWaterTex;
+    if ([inputName isEqualToString:@"depthtex0"]) return res.worldDepth;
+    if ([inputName isEqualToString:@"depthtex1"]) return res.opaqueDepthTex;
+    return passOutputs[inputName];
+}
+
+BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
+                                id<MTLTexture> realDrawableColor,
+                                const ActiveWorldFrame &frame,
+                                MRTXCompiledPack *pack) {
+    MRTXRenderResources *res = g_res;
+    if (!cmdBuf || !realDrawableColor || !res || !pack || !pack.ready) return NO;
+
+    if (![[MRTXPackManager shared] ensureTargetsForCompiledPack:pack
+                                                       device:res.device
+                                                        baseW:res.worldColor.width
+                                                        baseH:res.worldColor.height
+                                                  finalFormat:realDrawableColor.pixelFormat]) {
+        return NO;
+    }
+
+    // Generate colortex1 (normals + water mask) from worldDepth & pre-water depthtex1.
+    encodeGbufNormalWater(cmdBuf, frame);
+
+    // Build standard native MRTXFrameUniforms contract at [[buffer(0)]].
+    metalrtx::MRTXFrameUniforms fu{};
+    fu.resolution[0] = static_cast<float>(res.worldColor.width);
+    fu.resolution[1] = static_cast<float>(res.worldColor.height);
+    fu.invResolution[0] = 1.0f / std::max(fu.resolution[0], 1.0f);
+    fu.invResolution[1] = 1.0f / std::max(fu.resolution[1], 1.0f);
+    fu.renderScale = frame.settings.renderScale;
+    fu.frameTimeCounter = static_cast<float>(CACurrentMediaTime());
+    fu.frameIndex = frameCounter().fetch_add(1, std::memory_order_relaxed);
+    fu.nearPlane = 0.05f;
+    fu.farPlane = 200.0f;
+    fu.isReversedZ = frame.isDepthReversed ? 1.0f : 0.0f;
+    fu.skyColor[0] = 0.42f; fu.skyColor[1] = 0.66f; fu.skyColor[2] = 0.96f; fu.skyColor[3] = 1.0f;
+    fu.fogColor[0] = 0.56f; fu.fogColor[1] = 0.72f; fu.fogColor[2] = 0.92f; fu.fogColor[3] = 1.0f;
+    setIdentity4x4(fu.viewProj);
+    setIdentity4x4(fu.invViewProj);
+    fu.cameraPosition[0] = 0.0f; fu.cameraPosition[1] = 64.0f; fu.cameraPosition[2] = 0.0f; fu.cameraPosition[3] = 1.0f;
+    fu.sunDirection[0] = 0.38f; fu.sunDirection[1] = 0.80f; fu.sunDirection[2] = 0.46f; fu.sunDirection[3] = 0.0f;
+    [[MRTXPackManager shared] fillCustomUniformParams:fu.customParams];
+
+    const BOOL useMetalFX = (frame.isScaledDown && frame.settings.useMetalFXSpatial &&
+                             res.spatialScaler != nil && res.postOut != nil);
+
+    NSMutableDictionary<NSString *, id<MTLTexture>> *outputs = [NSMutableDictionary dictionary];
+    SEL encSel = @selector(renderCommandEncoderWithDescriptor:);
+    IMP origEncImp = getOrigImp(cmdBuf, encSel);
+    if (!origEncImp) return NO;
+
+    id<MTLTexture> finalSourceTex = nil;
+    for (MRTXCompiledPass *cp in pack.passes) {
+        if (!cp.pipelineState) return NO;
+
+        BOOL directToDrawable = (cp.isFinal && !useMetalFX && cp.outputPixelFormat == realDrawableColor.pixelFormat);
+        BOOL directToPostOut  = (cp.isFinal && useMetalFX && cp.outputPixelFormat == res.postOut.pixelFormat);
+        id<MTLTexture> target = directToDrawable ? realDrawableColor
+                              : directToPostOut  ? res.postOut
+                              : cp.renderTargetTex;
+        if (!target) return NO;
+
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = target;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+        id<MTLRenderCommandEncoder> enc =
+            reinterpret_cast<id<MTLRenderCommandEncoder> (*)(id, SEL, MTLRenderPassDescriptor *)>(origEncImp)(cmdBuf, encSel, rpd);
+        if (!enc) return NO;
+        enc.label = [NSString stringWithFormat:@"MRTX_Pack_%@", cp.name];
+        [enc setRenderPipelineState:cp.pipelineState];
+
+        NSUInteger texIdx = 0;
+        for (NSString *inName in cp.inputNames) {
+            id<MTLTexture> inTex = resolvePackInputTexture(inName, res, outputs);
+            if (inTex) [enc setFragmentTexture:inTex atIndex:texIdx];
+            texIdx++;
+        }
+        if (res.linearSampler)  [enc setFragmentSamplerState:res.linearSampler atIndex:0];
+        if (res.nearestSampler) [enc setFragmentSamplerState:res.nearestSampler atIndex:1];
+        [enc setFragmentBytes:&fu length:sizeof(fu) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+
+        outputs[cp.outputName] = target;
+        if (cp.isFinal) {
+            finalSourceTex = target;
+        }
+    }
+
+    if (!finalSourceTex) {
+        finalSourceTex = pack.passes.lastObject.renderTargetTex;
+    }
+
+    if (useMetalFX && finalSourceTex) {
+#if MRTX_HAS_METALFX_HEADERS
+        if (@available(iOS 16.0, *)) {
+            id<MTLFXSpatialScaler> scaler = res.spatialScaler;
+            if (scaler && res.quadCopyPSO) {
+                if (finalSourceTex != res.postOut) {
+                    metalrtx::PostProcessUniforms copyU{};
+                    encodeFullscreenPass(cmdBuf, res.postOut, res.quadCopyPSO,
+                                         finalSourceTex, nil, nil,
+                                         res.linearSampler, nil, copyU, @"MRTX_PackToPostOut");
+                }
+                if (!res.upscaleOut || res.upscaleOut.width != realDrawableColor.width ||
+                    res.upscaleOut.height != realDrawableColor.height ||
+                    res.upscaleOut.pixelFormat != realDrawableColor.pixelFormat) {
+                    MTLTextureUsage upUsage = scaler.outputTextureUsage |
+                                              MTLTextureUsageShaderWrite |
+                                              MTLTextureUsageShaderRead |
+                                              MTLTextureUsageRenderTarget;
+                    res.upscaleOut = makePrivateTexture(res.device,
+                                                        realDrawableColor.width,
+                                                        realDrawableColor.height,
+                                                        realDrawableColor.pixelFormat,
+                                                        upUsage,
+                                                        @"MRTX_UpscaleOut");
+                }
+                if (res.upscaleOut) {
+                    scaler.colorTexture = res.postOut;
+                    scaler.outputTexture = res.upscaleOut;
+                    scaler.inputContentWidth = res.renderW;
+                    scaler.inputContentHeight = res.renderH;
+                    [scaler encodeToCommandBuffer:cmdBuf];
+
+                    metalrtx::PostProcessUniforms copyU{};
+                    encodeFullscreenPass(cmdBuf, realDrawableColor, res.quadCopyPSO,
+                                         res.upscaleOut, nil, nil,
+                                         res.linearSampler, nil, copyU, @"MRTX_UpscaleCopy");
+                }
+            }
+        }
+#endif
+    } else if (finalSourceTex && finalSourceTex != realDrawableColor && res.quadCopyPSO) {
+        metalrtx::PostProcessUniforms copyU{};
+        encodeFullscreenPass(cmdBuf, realDrawableColor, res.quadCopyPSO,
+                             finalSourceTex, nil, nil,
+                             res.linearSampler, nil, copyU, @"MRTX_PackFinalCopy");
+    }
+
+    return YES;
+}
+
 void executePostProcessOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                                        id<MTLTexture> realDrawableColor,
                                        const ActiveWorldFrame &frame) {
@@ -961,10 +1167,8 @@ void executePostProcessOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
     if (!cmdBuf || !realDrawableColor || !res || !res.pipelinesReady || res.compileFailed) return;
 
     const MetalRTXSettingsSnapshot &s = frame.settings;
+    MRTXCompiledPack *activePack = [[MRTXPackManager shared] currentCompiledPack];
     const BOOL useMetalFX = (frame.isScaledDown && s.useMetalFXSpatial && res.spatialScaler != nil && res.postOut != nil);
-    // Default upscaler (when MetalFX Spatial toggle is OFF): composite directly to
-    // realDrawableColor via fullscreen triangle bilinear + CAS (never raw blit!).
-    id<MTLTexture> compositeTarget = useMetalFX ? res.postOut : realDrawableColor;
 
     if (frame.isScaledDown) {
         logScaleConfigOnce(realDrawableColor.width, realDrawableColor.height,
@@ -972,6 +1176,23 @@ void executePostProcessOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                            realDrawableColor.pixelFormat,
                            s.useMetalFXSpatial, useMetalFX);
     }
+
+    // Run active .mclpack pass graph if compiled and ready.
+    if (activePack && activePack.ready) {
+        if (!frame.opaqueDepthCaptured) {
+            encodeOpaqueDepthSnapshot(cmdBuf);
+        }
+        @try {
+            if (executePackOnCommandBuffer(cmdBuf, realDrawableColor, frame, activePack)) {
+                return;
+            }
+        } @catch (NSException *ex) {
+            writeErrorLogAsync([NSString stringWithFormat:@"Active pack execution exception (falling back to built-in): %@", ex]);
+        }
+    }
+
+    // Built-in default pipeline.
+    id<MTLTexture> compositeTarget = useMetalFX ? res.postOut : realDrawableColor;
 
     metalrtx::PostProcessUniforms u{};
     u.bloomIntensity = s.bloomIntensity;
@@ -1147,8 +1368,29 @@ void writeFrameDumpAsync(FrameDump &&dumpToWrite) {
             NSISO8601DateFormatter *iso = [[NSISO8601DateFormatter alloc] init];
             NSString *isoStr = [iso stringFromDate:[NSDate dateWithTimeIntervalSince1970:dump.timestampEpoch]] ?: @"";
             NSBundle *bundle = [NSBundle mainBundle];
+            NSMutableArray *samplesArr = [NSMutableArray arrayWithCapacity:dump.uniformSamples.size()];
+            for (const auto &us : dump.uniformSamples) {
+                NSMutableArray *flArr = [NSMutableArray arrayWithCapacity:us.floats.size()];
+                for (float f : us.floats) {
+                    if (std::isfinite(f)) [flArr addObject:@(f)];
+                    else [flArr addObject:[NSNull null]];
+                }
+                [samplesArr addObject:@{
+                    @"passIndex": @(us.passIndex),
+                    @"drawIndex": @(us.drawIndex),
+                    @"stage": toNSString(us.stage),
+                    @"index": @(us.index),
+                    @"length": @(us.length),
+                    @"offset": @(us.offset),
+                    @"storageMode": storageModeName(us.storageMode),
+                    @"isBytes": @(us.isBytes),
+                    @"nonFiniteCount": @(us.nonFiniteCount),
+                    @"floats": flArr
+                }];
+            }
+
             NSDictionary *root = @{
-                @"schemaVersion": @1,
+                @"schemaVersion": @2,
                 @"deviceName": toNSString(dump.device.name),
                 @"gpuFamilies": @{
                     @"Apple7": @(dump.device.apple7), @"Apple8": @(dump.device.apple8),
@@ -1168,6 +1410,7 @@ void writeFrameDumpAsync(FrameDump &&dumpToWrite) {
                 @"triggerReason": toNSString(dump.triggerReason),
                 @"frameCaptureComplete": @(dump.complete),
                 @"maxRecordedDrawsPerPass": @(kMaxRecordedDrawsPerPass),
+                @"renderChunkUniformSamples": samplesArr,
                 @"renderPasses": passesArr
             };
 
@@ -1396,7 +1639,44 @@ void mrx_setRenderPipelineState(id self, SEL _cmd, id<MTLRenderPipelineState> st
     if (orig) reinterpret_cast<void (*)(id, SEL, id<MTLRenderPipelineState>)>(orig)(self, _cmd, state);
 }
 
-void trackBufferSlot(id self, bool isVertex, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger index, bool isBytes, NSUInteger bytesLen) {
+void sniffPass3UniformLocked(ActiveEncoderState &enc,
+                             bool isVertex,
+                             NSUInteger index,
+                             const void *rawPtr,
+                             NSUInteger byteLen,
+                             NSUInteger offset,
+                             NSUInteger storageMode,
+                             bool isBytes) {
+    FrameDump &cur = currentFrame();
+    if (enc.passVectorIndex >= cur.passes.size()) return;
+    PassSnapshot &pass = cur.passes[enc.passVectorIndex];
+    // Pass 3 (Opaque Terrain / RenderChunk), first 3 draw calls only, capped at 48 samples.
+    if (pass.passIndex != 3 || pass.totalDrawCalls >= 3 || cur.uniformSamples.size() >= 48) return;
+
+    UniformSample us;
+    us.passIndex = pass.passIndex;
+    us.drawIndex = static_cast<uint32_t>(pass.totalDrawCalls);
+    us.stage = isVertex ? "vertex" : "fragment";
+    us.index = static_cast<uint32_t>(index);
+    us.length = static_cast<uint64_t>(byteLen);
+    us.offset = static_cast<uint64_t>(offset);
+    us.storageMode = storageMode;
+    us.isBytes = isBytes;
+
+    if (rawPtr && byteLen >= 4) {
+        size_t floatCount = std::min<size_t>(static_cast<size_t>(byteLen / 4), 64);
+        const auto *fp = static_cast<const float *>(rawPtr);
+        us.floats.reserve(floatCount);
+        for (size_t i = 0; i < floatCount; ++i) {
+            float v = fp[i];
+            if (!std::isfinite(v)) us.nonFiniteCount++;
+            us.floats.push_back(v);
+        }
+    }
+    cur.uniformSamples.push_back(std::move(us));
+}
+
+void trackBufferSlot(id self, bool isVertex, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger index, bool isBytes, NSUInteger bytesLen, const void *bytesPtr = nullptr) {
     if (!isCapturingFrame().load(std::memory_order_acquire) || index >= kMaxTrackedSlots) return;
     uint64_t len = isBytes ? static_cast<uint64_t>(bytesLen) : (buffer ? static_cast<uint64_t>(buffer.length) : 0);
     bool bound = isBytes ? (bytesLen > 0) : (buffer != nil);
@@ -1405,6 +1685,17 @@ void trackBufferSlot(id self, bool isVertex, id<MTLBuffer> buffer, NSUInteger of
     if (it == activeEncoders().end()) return;
     BufferBinding &slot = isVertex ? it->second.vertexBuffers[index] : it->second.fragmentBuffers[index];
     slot = BufferBinding{static_cast<uint32_t>(index), len, static_cast<uint64_t>(offset), isBytes, bound};
+
+    if (isBytes && bytesPtr && bytesLen > 0) {
+        sniffPass3UniformLocked(it->second, isVertex, index, bytesPtr, bytesLen, 0, MTLStorageModeShared, true);
+    } else if (!isBytes && buffer && buffer.storageMode != MTLStorageModePrivate && offset < buffer.length) {
+        const void *contents = buffer.contents;
+        if (contents) {
+            const uint8_t *base = static_cast<const uint8_t *>(contents) + offset;
+            sniffPass3UniformLocked(it->second, isVertex, index, base, buffer.length - offset, offset,
+                                    static_cast<NSUInteger>(buffer.storageMode), false);
+        }
+    }
 }
 
 void mrx_setVertexBuffer(id self, SEL _cmd, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger index) {
@@ -1434,7 +1725,7 @@ void mrx_setVertexBufferOffset(id self, SEL _cmd, NSUInteger offset, NSUInteger 
 }
 
 void mrx_setVertexBytes(id self, SEL _cmd, const void *bytes, NSUInteger length, NSUInteger index) {
-    trackBufferSlot(self, true, nil, 0, index, true, length);
+    trackBufferSlot(self, true, nil, 0, index, true, length, bytes);
     IMP orig = getOrigImp(self, _cmd);
     if (orig) reinterpret_cast<void (*)(id, SEL, const void *, NSUInteger, NSUInteger)>(orig)(self, _cmd, bytes, length, index);
 }
@@ -1466,7 +1757,7 @@ void mrx_setFragmentBufferOffset(id self, SEL _cmd, NSUInteger offset, NSUIntege
 }
 
 void mrx_setFragmentBytes(id self, SEL _cmd, const void *bytes, NSUInteger length, NSUInteger index) {
-    trackBufferSlot(self, false, nil, 0, index, true, length);
+    trackBufferSlot(self, false, nil, 0, index, true, length, bytes);
     IMP orig = getOrigImp(self, _cmd);
     if (orig) reinterpret_cast<void (*)(id, SEL, const void *, NSUInteger, NSUInteger)>(orig)(self, _cmd, bytes, length, index);
 }
@@ -1651,6 +1942,7 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
     BOOL redirectThisPass = NO;
     RedirectedEncoderInfo scaleInfo{};
     BOOL hasPostProcessToRun = NO;
+    BOOL capturePreWaterDepthNow = NO;
     ActiveWorldFrame finishedFrame{};
     id<MTLTexture> realDrawableColorForPost = nil;
 
@@ -1710,9 +2002,12 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
                     BOOL wantFX = (wantScale && settings.useMetalFXSpatial);
                     if (ensureOffscreenTextures(cmdBuf.device, rw, rh, fw, fh,
                                                 colorTex.pixelFormat, depthTex.pixelFormat, wantFX)) {
+                        [[MRTXPackManager shared] ensureDeviceInitialized:cmdBuf.device];
                         wf.inWorld = true;
                         wf.isScaledDown = wantScale;
                         wf.isDepthReversed = (da.clearDepth < 0.5);
+                        wf.opaqueDepthCaptured = false;
+                        wf.worldPassIndex = 0; // Pass 1 (Clear+Clear)
                         wf.origColorPtr = colorPtr;
                         wf.origDepthPtr = (__bridge const void *)depthTex;
                         wf.fullW = fw;
@@ -1730,9 +2025,21 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
                     }
                 }
             } else if (wf.inWorld && colorPtr == wf.origColorPtr) {
+                wf.worldPassIndex++;
+                // Verified 14-pass A16 frame graph: worldPassIndex == 9 is Pass 10 (Water/Transparent).
+                // Snapshot opaque pre-water depth (depthtex1) right before Pass 10 opens when a .mclpack is active.
+                if (wf.worldPassIndex == 9 && !wf.opaqueDepthCaptured &&
+                    [[MRTXPackManager shared] currentCompiledPack] != nil) {
+                    wf.opaqueDepthCaptured = true;
+                    capturePreWaterDepthNow = YES;
+                }
                 redirectThisPass = YES;
                 scaleInfo = RedirectedEncoderInfo{wf.renderW, wf.renderH, wf.scaleX, wf.scaleY};
             }
+        }
+
+        if (capturePreWaterDepthNow) {
+            encodeOpaqueDepthSnapshot(cmdBuf);
         }
 
         if (hasPostProcessToRun && realDrawableColorForPost) {
@@ -1898,6 +2205,7 @@ void registerCAMetalLayer() {
 void registerDeviceClass(id<MTLDevice> device) {
     if (!device) return;
     captureDeviceMetadata(device);
+    [[MRTXPackManager shared] ensureDeviceInitialized:device];
     Class cls = object_getClass(device);
     if (!cls) return;
     uintptr_t ptr = reinterpret_cast<uintptr_t>(cls);
@@ -1993,6 +2301,10 @@ static id<MTLDevice> mrx_MTLCreateSystemDefaultDevice(void) {
 // Public C API & Constructor Entrypoint
 // ---------------------------------------------------------------------------
 
+static id<MTLDevice> getActiveMetalDevice(void) {
+    return g_res ? g_res.device : nil;
+}
+
 extern "C" void MetalRTXRequestFrameDump(void) {
     manualCaptureRequested().store(true, std::memory_order_release);
     MetalRTXMenuSetDumpStatus(@"Armed...");
@@ -2008,6 +2320,15 @@ static void MetalRTXInit(void) {
             MetalRTXMenuLoadSettings();
             registerCAMetalLayer();
 
+            // Bootstrap Documents/MetalRTX/packs/ and auto-install reference pack off the dyld constructor thread.
+            dispatch_async(g_ioQueue, ^{
+                @autoreleasepool {
+                    [[MRTXPackManager shared] bootstrapAndScan];
+                    id<MTLDevice> d = getActiveMetalDevice();
+                    if (d) [[MRTXPackManager shared] ensureDeviceInitialized:d];
+                }
+            });
+
             struct rebinding rebs[1] = {
                 {
                     "MTLCreateSystemDefaultDevice",
@@ -2016,9 +2337,9 @@ static void MetalRTXInit(void) {
                 }
             };
             int rc = rebind_symbols(rebs, 1);
-            NSLog(@"[MetalRTX] v0.3.1 initialized (fishhook rc=%d)", rc);
+            NSLog(@"[MetalRTX] v0.4 initialized (fishhook rc=%d)", rc);
 
-            MetalRTXMenuInstallWithRetry(15, MetalRTXRequestFrameDump);
+            MetalRTXMenuInstallWithRetry(15, MetalRTXRequestFrameDump, getActiveMetalDevice);
         }
     });
 }

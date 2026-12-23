@@ -1,7 +1,9 @@
 #ifndef METALRTX_SHADERS_H
 #define METALRTX_SHADERS_H
 
-// Embedded Metal Shading Language (MSL) post-processing pipeline for MetalRTX v0.3.1.
+#include <cstdint>
+
+// Embedded Metal Shading Language (MSL) pipelines for MetalRTX v0.4.
 // Compiled once on-device via newLibraryWithSource: and cached in MTLBinaryArchive.
 // Strictly TBDR-friendly: full-screen triangle, zero ShaderWrite compute barriers,
 // zero raw blit-to-drawable, all working textures are Private (RenderTarget | ShaderRead).
@@ -23,6 +25,27 @@ struct PostProcessUniforms {
     float timeSec;
 };
 static_assert(sizeof(PostProcessUniforms) == 48, "PostProcessUniforms must stay 48 bytes");
+
+// Standard native uniform contract passed to every .mclpack pass at [[buffer(0)]].
+struct MRTXFrameUniforms {
+    float resolution[2];        // offset 0
+    float invResolution[2];     // offset 8
+    float renderScale;          // offset 16
+    float frameTimeCounter;     // offset 20
+    uint32_t frameIndex;        // offset 24
+    float nearPlane;            // offset 28
+    float farPlane;             // offset 32
+    float isReversedZ;          // offset 36
+    float _pad0[2];             // offset 40 (16B alignment for float4)
+    float skyColor[4];          // offset 48
+    float fogColor[4];          // offset 64
+    float viewProj[16];         // offset 80
+    float invViewProj[16];      // offset 144
+    float cameraPosition[4];    // offset 208
+    float sunDirection[4];      // offset 224
+    float customParams[32];     // offset 240 (128 bytes)
+};
+static_assert(sizeof(MRTXFrameUniforms) == 368, "MRTXFrameUniforms must stay 368 bytes");
 
 static const char *const kPostProcessMSL = R"MSL(
 #include <metal_stdlib>
@@ -89,18 +112,24 @@ static inline float linearizeDepth(float normDepth, float nearP, float farP) {
     return (nearP * farP) / denom;
 }
 
+static inline float3 reconstructViewPos(float2 uv, float rawDepth, float isReversed, float nearP, float farP, float2 texelSize) {
+    float nd = normalizeDepth(rawDepth, isReversed);
+    float z = linearizeDepth(nd, nearP, farP);
+    float aspect = max(texelSize.y, 1e-6) / max(texelSize.x, 1e-6);
+    float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    const float tanHalfFov = 0.7002075; // ~70 deg vertical FOV
+    return float3(ndc.x * tanHalfFov * aspect * z, ndc.y * tanHalfFov * z, z);
+}
+
 // Soft shadow-preserving filmic tonemapper (AgX-like highlight roll-off, neutral toe).
-// Preserves shadow detail in dark dirt/tree foliage without crushing blacks or clipping reds.
 static inline float3 softFilmicTonemap(float3 x) {
     x = max(x, 0.0);
     const float knee = 0.72;
     const float headroom = 1.0 - knee;
     float3 excess = max(x - knee, 0.0);
-    // Exact C1 identity for [0..knee], smooth asymptotic highlight roll-off above knee.
     float3 rolled = knee + headroom * (excess / (excess + headroom));
     float3 mapped = select(rolled, x, x <= knee);
 
-    // Subtle AgX-inspired highlight desaturation prevents neon grass and red clipping.
     float peak = max(mapped.r, max(mapped.g, mapped.b));
     float desat = smoothstep(0.68, 1.02, peak) * 0.16;
     float luma = luminance(mapped);
@@ -108,13 +137,11 @@ static inline float3 softFilmicTonemap(float3 x) {
     return clamp(mapped, 0.0, 1.0);
 }
 
-// Gentle luma-preserving vibrance in linear space (protects already-saturated browns/reds/greens).
 static inline float3 applyVibranceLinear(float3 color, float amount) {
     float luma = max(luminance(color), 1e-5);
     float maxC = max(color.r, max(color.g, color.b));
     float minC = min(color.r, min(color.g, color.b));
     float sat = clamp((maxC - minC) / max(maxC, 1e-4), 0.0, 1.0);
-    // Attenuate boost in very dark shadows so dirt/bark never shifts toward blood-red.
     float shadowGuard = smoothstep(0.02, 0.18, luma);
     float boost = amount * (1.0 - sat * sat) * shadowGuard;
     return max(mix(float3(luma), color, 1.0 + boost), 0.0);
@@ -128,7 +155,6 @@ static inline float3 softThreshold(float3 c, float threshold, float knee) {
     return c * contrib;
 }
 
-// Lightweight AMD-CAS-style 5-tap adaptive sharpening & upscale reconstruction in linear space.
 static inline float3 sampleColorCAS(
     texture2d<float> colorTex,
     sampler samp,
@@ -154,9 +180,7 @@ static inline float3 sampleColorCAS(
     return clamp(out, minRGB, maxRGB);
 }
 
-// Simple upright fullscreen copy pass (used after optional MTLFXSpatialScaler -> drawable).
-// Replaces raw MTLBlitCommandEncoder copyFromTexture which triggered 90-degree rotation
-// and tile corruption on iPadOS 27.4 Beta CAMetalDrawable.
+// Simple upright fullscreen copy pass (used for MetalFX / .mclpack output -> drawable).
 fragment float4 mrtx_copy_fs(
     FullscreenOut in [[stage_in]],
     texture2d<float> srcTex [[texture(0)]],
@@ -165,8 +189,53 @@ fragment float4 mrtx_copy_fs(
     return float4(srcTex.sample(samp, in.uv).rgb, 1.0);
 }
 
-// Pass 1: Extract bright HDR highlights (emissives, lava, torches, sun, clouds)
-// into half-res RGBA16Float target with gentle sky attenuation so daylight stays crisp.
+// Pre-water opaque depth snapshot pass: worldDepth (Depth32Float_Stencil8) -> opaqueDepthTex (R32Float).
+fragment float4 mrtx_depth_copy_fs(
+    FullscreenOut in [[stage_in]],
+    depth2d<float> depthTex [[texture(0)]],
+    sampler depthSamp [[sampler(1)]]
+) {
+    float d = depthTex.sample(depthSamp, in.uv);
+    return float4(d, d, d, 1.0);
+}
+
+// colortex1 generator: .xyz = view-space normal reconstructed from worldDepth,
+// .w = water/transparent mask (1.0 where depthtex0 differs from pre-water depthtex1).
+fragment float4 mrtx_gbuf_normal_water_fs(
+    FullscreenOut in [[stage_in]],
+    depth2d<float> depthTex0 [[texture(0)]],
+    texture2d<float> depthTex1 [[texture(1)]],
+    sampler depthSamp [[sampler(1)]],
+    constant PostProcessUniforms &u [[buffer(0)]]
+) {
+    float2 t = u.texelSize;
+    float dC = depthTex0.sample(depthSamp, in.uv);
+    float dL = depthTex0.sample(depthSamp, in.uv + float2(-t.x, 0.0));
+    float dR = depthTex0.sample(depthSamp, in.uv + float2( t.x, 0.0));
+    float dU = depthTex0.sample(depthSamp, in.uv + float2(0.0, -t.y));
+    float dD = depthTex0.sample(depthSamp, in.uv + float2(0.0,  t.y));
+
+    float nC = normalizeDepth(dC, u.isDepthReversed);
+    float nOpaque = normalizeDepth(depthTex1.sample(depthSamp, in.uv).r, u.isDepthReversed);
+    bool isSky = (nC >= 0.999995);
+
+    float3 pC = reconstructViewPos(in.uv, dC, u.isDepthReversed, u.nearPlane, u.farPlane, t);
+    float3 pL = reconstructViewPos(in.uv + float2(-t.x, 0.0), dL, u.isDepthReversed, u.nearPlane, u.farPlane, t);
+    float3 pR = reconstructViewPos(in.uv + float2( t.x, 0.0), dR, u.isDepthReversed, u.nearPlane, u.farPlane, t);
+    float3 pU = reconstructViewPos(in.uv + float2(0.0, -t.y), dU, u.isDepthReversed, u.nearPlane, u.farPlane, t);
+    float3 pD = reconstructViewPos(in.uv + float2(0.0,  t.y), dD, u.isDepthReversed, u.nearPlane, u.farPlane, t);
+
+    // Choose the neighbor side with the smaller depth discontinuity to keep block edges razor-sharp.
+    float3 dX = (abs(pR.z - pC.z) < abs(pC.z - pL.z)) ? (pR - pC) : (pC - pL);
+    float3 dY = (abs(pD.z - pC.z) < abs(pC.z - pU.z)) ? (pD - pC) : (pC - pU);
+    float3 normal = isSky ? float3(0.0, 0.0, 1.0) : normalize(cross(dY, dX));
+
+    // Transparent/water mask: depthtex0 is noticeably closer than pre-water depthtex1.
+    float waterMask = (!isSky && (nOpaque - nC) > 0.00012) ? 1.0 : 0.0;
+    return float4(normal, waterMask);
+}
+
+// Pass 1: Extract bright HDR highlights (emissives, lava, torches, sun, clouds).
 fragment float4 mrtx_bloom_extract_fs(
     FullscreenOut in [[stage_in]],
     texture2d<float> colorTex [[texture(0)]],
@@ -196,7 +265,7 @@ fragment float4 mrtx_bloom_extract_fs(
     return float4(bright, 1.0);
 }
 
-// Pass 2/3: Dual-Kawase 5-tap downsample (texelSize = source texel size).
+// Pass 2/3: Dual-Kawase 5-tap downsample.
 fragment float4 mrtx_kawase_down_fs(
     FullscreenOut in [[stage_in]],
     texture2d<float> srcTex [[texture(0)]],
@@ -212,7 +281,7 @@ fragment float4 mrtx_kawase_down_fs(
     return float4(sum * (1.0 / 8.0), 1.0);
 }
 
-// Pass 4/5: Dual-Kawase 8-tap tent upsample (texelSize = source texel size).
+// Pass 4/5: Dual-Kawase 8-tap tent upsample.
 fragment float4 mrtx_kawase_up_fs(
     FullscreenOut in [[stage_in]],
     texture2d<float> srcTex [[texture(0)]],
@@ -232,9 +301,7 @@ fragment float4 mrtx_kawase_up_fs(
     return float4(sum * (1.0 / 12.0), 1.0);
 }
 
-// Final composite: bilinear + CAS upscale/sharpen (linear) + atmospheric fog +
-// soft bloom + exposure + shadow-preserving filmic tonemap + gentle vibrance +
-// subtle vignette + single linear->sRGB encode.
+// Built-in final composite (CAS upscale/sharpen + fog + bloom + filmic + vibrance + vignette).
 fragment float4 mrtx_composite_fs(
     FullscreenOut in [[stage_in]],
     texture2d<float> colorTex [[texture(0)]],
@@ -248,11 +315,9 @@ fragment float4 mrtx_composite_fs(
     float normDepth = normalizeDepth(rawDepth, u.isDepthReversed);
     bool isSky = (normDepth >= 0.999995);
 
-    // 1. Sample worldColor once in Linear space (with optional CAS adaptive sharpening).
     float casStrength = (u.vignetteSharpen > 0.5 && !isSky) ? 0.65 : 0.0;
     float3 src = sampleColorCAS(colorTex, samp, in.uv, u.texelSize, casStrength);
 
-    // 2. Atmospheric distance fog blended toward natural upper-center sky tone in linear space.
     if (u.fogIntensity > 0.001) {
         float viewDist = linearizeDepth(normDepth, u.nearPlane, u.farPlane);
         float3 skyProbeTop = srgbToLinear(colorTex.sample(samp, float2(0.5, 0.14)).rgb);
@@ -263,7 +328,6 @@ fragment float4 mrtx_composite_fs(
         float3 fogColor = mix(softSkyTint, sampledSky, 0.55);
 
         if (!isSky) {
-            // Keep nearby terrain (< ~12 blocks) crisp.
             float dNorm = max(viewDist - 12.0, 0.0);
             float fogFactor = 1.0 - exp(-pow(dNorm * 0.0072, 1.25) * u.fogIntensity);
             fogFactor = clamp(fogFactor, 0.0, 0.72);
@@ -274,21 +338,17 @@ fragment float4 mrtx_composite_fs(
         }
     }
 
-    // 3. Soft bloom addition (already linear RGBA16Float).
     if (u.bloomIntensity > 0.001) {
         float3 bloom = bloomTex.sample(samp, in.uv).rgb;
         src += bloom * (u.bloomIntensity * 0.45);
     }
 
-    // 4. Exposure + soft shadow-preserving filmic tonemap (NO linear black-crush contrast subtraction).
     float3 mapped = softFilmicTonemap(src * u.exposure);
 
-    // 5. Gentle luma-preserving vibrance in linear space (keeps browns natural, avoids neon green).
     if (u.vibrance > 0.001) {
         mapped = clamp(applyVibranceLinear(mapped, u.vibrance), 0.0, 1.0);
     }
 
-    // 6. Very soft cinematic vignette.
     if (u.vignetteSharpen > 0.5) {
         float2 centered = in.uv * 2.0 - 1.0;
         float distSq = dot(centered, centered);
@@ -296,7 +356,6 @@ fragment float4 mrtx_composite_fs(
         mapped *= vig;
     }
 
-    // 7. Single Linear -> sRGB encode at output.
     float3 outColor = (u.encodeSRGB > 0.5) ? linearToSrgb(mapped) : mapped;
     return float4(outColor, 1.0);
 }
