@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
 - **Active phase:** Phase 2 — Accurate RenderDragon Depth (`near=0.025`), `MetalRTX_Cinema v2.1.0` & Tight UI Layout (`v0.4.3` ready for CI + device test)
-- **Last updated:** 2026-12-23 (Prompt 009 — `MetalRTX v0.4.3`: fix `nearPlane = 0.025`, Pass-3 `ViewProj` at `buf[44..59]`, sky mask `0.999995`, SSAO grazing bias, tightened god rays, zero-fog guard, UI tab heights)
+- **Last updated:** 2026-12-23 (Prompt 011 — `MetalRTX Studio v0.2`: Overworld `world0/` discovery, `deferred0..99`/`composite0..99`, recursive option scanning, Photon Shaders real-world test `23/29` passes compiled + `spirv-opt -O` `-53.6%`)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -170,13 +170,22 @@
 - [x] Verify no JIT / no W^X / no Dobby / no Cydia Substrate / no inline ARM64 patching
 - [x] On-device validation of 1-frame logger output and exact Pass 11 HUD vs world boundary capture
 
-## Phase 2 — Offline AOT Shader Converter (`.mclpack`) (PLANNED)
+## Phase 2 — Offline AOT Shader Converter (`MetalRTX Studio v0.1` + `v0.2`, `.mclpack`)
 
-- [ ] Java `.zip` resource-pack ingestion + `shaders.properties` JSON UI schema
-- [ ] AST GLSL patcher implementing OptiFine/Iris rules
-- [ ] `glslang` → `spirv-opt` (auto-FP16 lowering + same-pixel pass fusion) → `SPIRV-Cross`
-- [ ] Optimized `.metal` MSL emission with Metal Function Constants (`MTLFunctionConstantValues`)
-- [ ] `.mclpack` container format + single on-device compile + `MTLBinaryArchive` cache
+- [x] **Prompt 010 — `MetalRTX Studio v0.1` (`studio/`):**
+  - [x] Exact `MRTXPackManager` / `MetalRTXShaders.h` contract module (`contract.py`: 368-byte `MRTXFrameUniforms`, `[[buffer(0)]]`, positional `[[texture(N)]]`, `[[sampler(0|1)]]`, `depth2d<float>` for `depthtex0`, `mrtx_fullscreen_vs`)
+  - [x] Java `.zip` / folder ingestion + recursive `#include` expansion with cycle detection + `shaders.properties` / `en_US.lang` UI & profile inheritance parser
+  - [x] OptiFine/Iris GLSL 120–330 → Vulkan GLSL 450 patcher + `glslangValidator` → `spirv-opt -O` → `spirv-cross` (iOS Metal 2.4) + MSL post-processor + strict static validator (`validator.py`)
+  - [x] Offline obsidian drag-and-drop web UI (`studio/web/index.html`) + zero-dep stdlib HTTP server (`studio/server.py`, Python 3.14-safe multipart upload)
+  - [x] Verified on synthetic `MiniVibrant_Java.zip`: `2/2` passes converted, `2` deferred to v0.5, `spirv-opt -O` saved `2,300 B` (`9,248 B → 6,948 B`), `7/7` tests passing (`docs/agent_logs/2026-12-23_010_gemini-helium-max_studio_converter_v01.md`)
+- [x] **Prompt 011 — `MetalRTX Studio v0.2` (real-world pack support, tested on `sixthsurge/photon`):**
+  - [x] Overworld `shaders/world0/` primary pass discovery (`world0/<pass>` overrides root; `world-1/` Nether & `world1/` End tagged as deferred dimension packs) + arbitrary pass indices `deferred..deferred99`, `composite..composite99`, `final`
+  - [x] Recursive option scanning across ALL `.glsl`, `.fsh`, `.vsh`, `.inc` files (`settings.glsl`, `include/`, `lib/`, `program/`, `world0/`) with safe 32-uniform / 64-constant slot caps + `texture.<stage>.<sampler>[.<slot>]` parsing
+  - [x] Real-world GLSL 330/400 compatibility fixes: standard Iris built-in macros (`MC_HAND_DEPTH`, `MC_VERSION`, etc.), skip preprocessor lines in identifier replacement, exclude `top_level_option_macros` from statement-level `#ifdef` lowering, rename reserved `sampler` params, combined `sampler2D` in GLSL 450 collapsed onto shared MSL `[[sampler(0|1)]]` (fixing helper calls like `cas_filter`, `get_closest_fragment`, `texture_min_4x4`), `float3`/`float2`/`float` MSL output promotion, transitive `const` stripping, safe matrix `#define` RHS rewriting, fallback globals for custom Iris uniforms & struct varyings, `imageStore`/`SSBO` clean deferral
+  - [x] Extended `IRIS_UNIFORM_MAP` (`sunAngle`, `shadowAngle`, `moonPosition`, `upPosition`, `shadowLightPosition`, `skyColor`, `fogColor`, `eyeAltitude`, `heldItemId`, `heldBlockLightValue`, `biome_temperature`, `biome_humidity`, `frameTime`, `cameraPositionFract`/`Int`, `gbufferPreviousProjection`/`ModelView`, `shadowProjection`/`ModelView`, etc.)
+  - [x] Real Photon Shaders verification (`/home/ocean/Downloads/photon-src` → `build/converted/photon-src.mclpack.zip`, `54,776 B`): **`23/29` `world0/` passes converted + optimized** (`deferred2`, `deferred3`, `composite1`, `composite4`–`composite22`, `final`), **`2` cleanly deferred** (`deferred4`, `composite` — `imageStore`), **`4` failed with exact v0.5 checklist** (`deferred`, `deferred1` — `sampler3D` LUT; `composite2` — `#error` disabled `!DOF`; `composite3` — upstream `#endif` mismatch); `spirv-opt -O`: **`281,292 B → 130,624 B` (saved `150,668 B`, `-53.6%`)**; `46` mapped / `300` discovered options, `4` profiles (`Low/Medium/High/Ultra`), `validator.py`: **`PASSED` (`0` errors, `0` warnings)**
+  - [x] Bumped UI/CLI/server to `MetalRTX Studio v0.2`; **`8/8` unit & integration tests passing** (`docs/agent_logs/2026-12-23_011_gemini-helium-high_studio_v02_real_packs.md`)
+- [ ] `MetalRTX v0.5` follow-ups from Photon checklist: `sampler3D` 3D LUT support (`deferred`, `deferred1`), compute/`imageStore` support (`deferred4`, `composite`, `deferred4_a.csh`), `gbuffers_*` / `shadow` passes, multi-MRT color attachments, live `worldTime`/`rainStrength`/`modelView` uniforms, Nether (`world-1/`) & End (`world1/`) dimension packs
 
 ## Phase 3 — Custom Metal Frame Graph (Vibrant Visuals-free) (PLANNED)
 

@@ -1,0 +1,759 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MetalRTX Studio v0.2 — Java → Native Metal Converter</title>
+  <style>
+    :root {
+      --bg: #080a0f;
+      --bg-elevated: rgba(16, 20, 29, 0.88);
+      --bg-card: rgba(20, 25, 36, 0.82);
+      --border: rgba(148, 163, 184, 0.14);
+      --border-strong: rgba(52, 211, 153, 0.45);
+      --text: #e6edf7;
+      --muted: #8b98ae;
+      --accent: #34d399;
+      --accent-dim: rgba(52, 211, 153, 0.14);
+      --cyan: #38bdf8;
+      --amber: #fbbf24;
+      --amber-dim: rgba(251, 191, 36, 0.12);
+      --red: #f87171;
+      --red-dim: rgba(248, 113, 113, 0.12);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: var(--sans);
+      color: var(--text);
+      background:
+        radial-gradient(900px 520px at 15% -10%, rgba(52, 211, 153, 0.13), transparent 60%),
+        radial-gradient(800px 480px at 90% 5%, rgba(56, 189, 248, 0.11), transparent 58%),
+        var(--bg);
+      min-height: 100vh;
+      line-height: 1.48;
+      padding: 28px 20px 64px;
+    }
+
+    .container {
+      max-width: 1020px;
+      margin: 0 auto;
+    }
+
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 24px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .logo {
+      width: 44px;
+      height: 44px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, rgba(52, 211, 153, 0.25), rgba(56, 189, 248, 0.2));
+      border: 1px solid rgba(52, 211, 153, 0.45);
+      display: grid;
+      place-items: center;
+      box-shadow: 0 0 28px rgba(52, 211, 153, 0.16);
+      font-weight: 800;
+      font-size: 16px;
+      color: var(--accent);
+      letter-spacing: -0.04em;
+    }
+
+    h1 {
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .ver-pill {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--accent);
+      background: var(--accent-dim);
+      border: 1px solid rgba(52, 211, 153, 0.35);
+      padding: 2px 7px;
+      border-radius: 999px;
+    }
+
+    .subtitle {
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    .toolchain {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .tc-pill {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--muted);
+    }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--muted);
+    }
+    .tc-pill.ok { color: #c7f9e5; border-color: rgba(52, 211, 153, 0.32); }
+    .tc-pill.ok .dot { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+    .tc-pill.miss { color: #fde68a; border-color: rgba(251, 191, 36, 0.35); }
+    .tc-pill.miss .dot { background: var(--amber); }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 22px;
+      backdrop-filter: blur(12px);
+      box-shadow: 0 18px 45px rgba(0, 0, 0, 0.35);
+      margin-bottom: 18px;
+    }
+
+    .dropzone {
+      border: 1.5px dashed rgba(148, 163, 184, 0.28);
+      border-radius: 14px;
+      padding: 36px 24px;
+      text-align: center;
+      transition: border-color 160ms ease, background 160ms ease, transform 160ms ease;
+      cursor: pointer;
+      background: rgba(10, 13, 20, 0.45);
+    }
+
+    .dropzone:hover, .dropzone.dragover {
+      border-color: var(--accent);
+      background: rgba(52, 211, 153, 0.06);
+      transform: translateY(-1px);
+    }
+
+    .drop-icon {
+      width: 52px;
+      height: 52px;
+      border-radius: 14px;
+      margin: 0 auto 14px;
+      background: rgba(56, 189, 248, 0.11);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      display: grid;
+      place-items: center;
+      color: var(--cyan);
+      font-size: 22px;
+    }
+
+    .drop-title {
+      font-size: 16px;
+      font-weight: 600;
+      margin-bottom: 6px;
+    }
+
+    .drop-sub {
+      font-size: 13px;
+      color: var(--muted);
+      margin-bottom: 16px;
+    }
+
+    .btn {
+      font-family: var(--sans);
+      font-size: 13px;
+      font-weight: 600;
+      padding: 9px 18px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: rgba(30, 38, 54, 0.9);
+      color: var(--text);
+      cursor: pointer;
+      transition: all 140ms ease;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .btn:hover { border-color: rgba(148, 163, 184, 0.4); background: rgba(39, 49, 69, 0.95); }
+    .btn-primary {
+      background: linear-gradient(135deg, #10b981, #059669);
+      border-color: rgba(52, 211, 153, 0.5);
+      color: #032117;
+      box-shadow: 0 8px 22px rgba(16, 185, 129, 0.24);
+    }
+    .btn-primary:hover { filter: brightness(1.08); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .controls-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-top: 16px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+    }
+
+    .toggle-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    label.toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    input[type="checkbox"] {
+      accent-color: var(--accent);
+      width: 15px;
+      height: 15px;
+    }
+
+    .progress-bar-wrap {
+      display: none;
+      margin-top: 16px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      background: rgba(56, 189, 248, 0.08);
+      border: 1px solid rgba(56, 189, 248, 0.25);
+      font-size: 13px;
+      color: #bae6fd;
+      align-items: center;
+      gap: 10px;
+    }
+    .progress-bar-wrap.active { display: flex; }
+
+    .spinner {
+      width: 16px;
+      height: 16px;
+      border: 2px solid rgba(56, 189, 248, 0.25);
+      border-top-color: var(--cyan);
+      border-radius: 50%;
+      animation: spin 0.75s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .error-banner {
+      display: none;
+      margin-top: 16px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      background: var(--red-dim);
+      border: 1px solid rgba(248, 113, 113, 0.35);
+      color: #fecaca;
+      font-size: 13px;
+    }
+    .error-banner.active { display: block; }
+
+    #results { display: none; }
+    #results.active { display: block; }
+
+    .result-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+
+    .pack-title {
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .badge {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 700;
+      padding: 3px 9px;
+      border-radius: 999px;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+    }
+    .badge-pass { background: var(--accent-dim); color: var(--accent); border: 1px solid rgba(52, 211, 153, 0.45); }
+    .badge-fail { background: var(--red-dim); color: var(--red); border: 1px solid rgba(248, 113, 113, 0.45); }
+    .badge-warn { background: var(--amber-dim); color: var(--amber); border: 1px solid rgba(251, 191, 36, 0.4); }
+    .badge-info { background: rgba(56, 189, 248, 0.12); color: var(--cyan); border: 1px solid rgba(56, 189, 248, 0.35); }
+
+    .meta-line {
+      font-size: 12.5px;
+      color: var(--muted);
+      margin-top: 4px;
+      font-family: var(--mono);
+    }
+
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+
+    .stat-box {
+      padding: 13px 14px;
+      border-radius: 12px;
+      background: rgba(11, 15, 23, 0.72);
+      border: 1px solid var(--border);
+    }
+    .stat-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+    .stat-value { font-size: 18px; font-weight: 700; margin-top: 4px; font-family: var(--mono); }
+    .stat-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+    .section-title {
+      font-size: 13px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      margin: 18px 0 10px;
+    }
+
+    .pill-list { display: flex; flex-wrap: wrap; gap: 7px; }
+    .chip {
+      font-size: 12px;
+      padding: 5px 10px;
+      border-radius: 8px;
+      background: rgba(15, 20, 31, 0.9);
+      border: 1px solid var(--border);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .chip .kind {
+      font-family: var(--mono);
+      font-size: 10px;
+      color: var(--cyan);
+      opacity: 0.9;
+    }
+    .chip .kind.const { color: var(--amber); }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+      border-radius: 12px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+
+    thead th {
+      text-align: left;
+      padding: 10px 12px;
+      background: rgba(11, 15, 23, 0.9);
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      border-bottom: 1px solid var(--border);
+    }
+
+    tbody td {
+      padding: 10px 12px;
+      border-bottom: 1px solid rgba(148, 163, 184, 0.08);
+      vertical-align: top;
+    }
+    tbody tr:last-child td { border-bottom: none; }
+    code { font-family: var(--mono); font-size: 11.5px; color: #cbd5e1; }
+
+    .install-tip {
+      margin-top: 18px;
+      padding: 14px 16px;
+      border-radius: 12px;
+      background: rgba(52, 211, 153, 0.06);
+      border: 1px solid rgba(52, 211, 153, 0.24);
+      font-size: 13px;
+      color: #d1fae5;
+    }
+    .install-tip code {
+      background: rgba(0, 0, 0, 0.35);
+      padding: 2px 6px;
+      border-radius: 5px;
+      color: #a7f3d0;
+    }
+
+    details {
+      margin-top: 14px;
+      background: rgba(11, 15, 23, 0.6);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 14px;
+    }
+    summary { cursor: pointer; font-size: 12.5px; font-weight: 600; color: var(--muted); }
+    ul.diag-list { margin: 10px 0 2px 18px; font-size: 12px; color: #cbd5e1; }
+    ul.diag-list li { margin-bottom: 4px; font-family: var(--mono); }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <div class="logo">MRX</div>
+        <div>
+          <h1>MetalRTX Studio <span class="ver-pill">v0.2</span></h1>
+          <div class="subtitle">Lossless AOT converter &middot; Iris / OptiFine Java Packs (incl. <code>world0/</code>) &rarr; Apple Silicon Metal 2.4 <code>.mclpack</code></div>
+        </div>
+      </div>
+      <div class="toolchain" id="toolchain">
+        <span class="tc-pill"><span class="dot"></span>Checking toolchain&hellip;</span>
+      </div>
+    </header>
+
+    <div class="card">
+      <div class="dropzone" id="dropzone">
+        <div class="drop-icon">&#x2B06;</div>
+        <div class="drop-title" id="dropTitle">Drop any Java shader pack (.zip) here</div>
+        <div class="drop-sub">Converts <code>deferred*</code>, <code>composite*</code>, <code>final</code>, profiles &amp; sliders via <code>glslang &rarr; spirv-opt &rarr; spirv-cross</code></div>
+        <button type="button" class="btn" id="browseBtn">Browse .zip file</button>
+        <input type="file" id="fileInput" accept=".zip,application/zip" hidden>
+      </div>
+
+      <div class="controls-row">
+        <div class="toggle-group">
+          <label class="toggle">
+            <input type="checkbox" id="optToggle" checked>
+            Enable lossless <code>spirv-opt -O</code>
+          </label>
+          <label class="toggle">
+            <input type="checkbox" id="strictToggle">
+            Strict mode (fail on warnings)
+          </label>
+        </div>
+        <button type="button" class="btn btn-primary" id="convertBtn" disabled>Convert to .mclpack</button>
+      </div>
+
+      <div class="progress-bar-wrap" id="progress">
+        <div class="spinner"></div>
+        <span id="progressText">Compiling &amp; optimizing shaders for Apple Silicon MSL 2.4&hellip;</span>
+      </div>
+      <div class="error-banner" id="errorBanner"></div>
+    </div>
+
+    <div class="card" id="results">
+      <div class="result-head">
+        <div>
+          <div class="pack-title">
+            <span id="resPackName">Pack</span>
+            <span class="badge" id="resBadge">PASSED</span>
+          </div>
+          <div class="meta-line" id="resMeta"></div>
+        </div>
+        <a id="downloadBtn" class="btn btn-primary" href="#" download style="display:none">
+          &#x2B07; Download .mclpack.zip
+        </a>
+      </div>
+
+      <div class="stats-grid" id="statsGrid"></div>
+
+      <div class="section-title">Detected Profiles</div>
+      <div class="pill-list" id="profileList"></div>
+
+      <div class="section-title">Mapped Options &amp; Sliders</div>
+      <div class="pill-list" id="sliderList"></div>
+
+      <div class="section-title">Shader Passes</div>
+      <table>
+        <thead>
+          <tr>
+            <th>Pass</th>
+            <th>Status</th>
+            <th>GLSL &rarr; MSL</th>
+            <th>Format / I/O</th>
+            <th>Notes / Diagnostics</th>
+          </tr>
+        </thead>
+        <tbody id="passTableBody"></tbody>
+      </table>
+
+      <details id="diagDetails" style="display:none">
+        <summary id="diagSummary">Warnings &amp; Validation Diagnostics</summary>
+        <ul class="diag-list" id="diagList"></ul>
+      </details>
+
+      <div class="install-tip">
+        <strong>Install on iPad / iPhone:</strong> Send the downloaded <code>.mclpack.zip</code> via
+        <strong>LocalSend</strong>, unzip it, and place the <code>.mclpack</code> folder inside
+        <code>Files &rarr; On My iPad &rarr; Minecraft &rarr; MetalRTX/packs/</code>. Then pick it inside the MetalRTX in-game menu.
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const dropzone = document.getElementById("dropzone");
+    const dropTitle = document.getElementById("dropTitle");
+    const browseBtn = document.getElementById("browseBtn");
+    const fileInput = document.getElementById("fileInput");
+    const convertBtn = document.getElementById("convertBtn");
+    const optToggle = document.getElementById("optToggle");
+    const strictToggle = document.getElementById("strictToggle");
+    const progressEl = document.getElementById("progress");
+    const progressText = document.getElementById("progressText");
+    const errorBanner = document.getElementById("errorBanner");
+    const resultsEl = document.getElementById("results");
+
+    let selectedFile = null;
+
+    function fmtBytes(n) {
+      if (!n) return "0 B";
+      if (n < 1024) return `${n} B`;
+      if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+      return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+    }
+
+    function escapeHtml(s) {
+      return String(s ?? "")
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;");
+    }
+
+    async function loadHealth() {
+      const box = document.getElementById("toolchain");
+      try {
+        const res = await fetch("/api/health");
+        const data = await res.json();
+        const tc = data.toolchain || {};
+        const items = [
+          ["glslang", !!tc.glslang],
+          ["spirv-opt", !!tc.spirv_opt],
+          ["spirv-cross", !!tc.spirv_cross],
+        ];
+        box.innerHTML = items
+          .map(([name, ok]) =>
+            `<span class="tc-pill ${ok ? "ok" : "miss"}"><span class="dot"></span>${name}: ${ok ? "ready" : "missing"}</span>`
+          )
+          .join("");
+      } catch {
+        box.innerHTML = `<span class="tc-pill miss"><span class="dot"></span>server offline</span>`;
+      }
+    }
+
+    function setSelectedFile(file) {
+      selectedFile = file;
+      errorBanner.classList.remove("active");
+      if (file) {
+        dropTitle.textContent = `${file.name} (${fmtBytes(file.size)})`;
+        convertBtn.disabled = false;
+      } else {
+        dropTitle.textContent = "Drop any Java shader pack (.zip) here";
+        convertBtn.disabled = true;
+      }
+    }
+
+    browseBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      fileInput.click();
+    });
+    dropzone.addEventListener("click", () => fileInput.click());
+    fileInput.addEventListener("change", () => {
+      if (fileInput.files && fileInput.files[0]) {
+        setSelectedFile(fileInput.files[0]);
+      }
+    });
+
+    ["dragenter", "dragover"].forEach((ev) => {
+      dropzone.addEventListener(ev, (e) => {
+        e.preventDefault();
+        dropzone.classList.add("dragover");
+      });
+    });
+    ["dragleave", "drop"].forEach((ev) => {
+      dropzone.addEventListener(ev, (e) => {
+        e.preventDefault();
+        dropzone.classList.remove("dragover");
+      });
+    });
+    dropzone.addEventListener("drop", (e) => {
+      const f = e.dataTransfer?.files?.[0];
+      if (f) {
+        setSelectedFile(f);
+        runConvert();
+      }
+    });
+
+    convertBtn.addEventListener("click", runConvert);
+
+    async function runConvert() {
+      if (!selectedFile) return;
+      errorBanner.classList.remove("active");
+      resultsEl.classList.remove("active");
+      progressEl.classList.add("active");
+      progressText.textContent = `Converting ${selectedFile.name} → Apple Silicon MSL 2.4…`;
+      convertBtn.disabled = true;
+
+      try {
+        const fd = new FormData();
+        fd.append("file", selectedFile);
+        fd.append("no_opt", optToggle.checked ? "0" : "1");
+        fd.append("strict", strictToggle.checked ? "1" : "0");
+
+        const res = await fetch("/api/convert", { method: "POST", body: fd });
+        const data = await res.json();
+
+        if (!data.report) {
+          throw new Error(data.error || `Server returned HTTP ${res.status}`);
+        }
+        renderResults(data);
+      } catch (err) {
+        errorBanner.textContent = `Conversion failed: ${err.message || err}`;
+        errorBanner.classList.add("active");
+      } finally {
+        progressEl.classList.remove("active");
+        convertBtn.disabled = !selectedFile;
+      }
+    }
+
+    function renderResults(data) {
+      const rep = data.report;
+      const man = data.manifest || {};
+      const val = data.validation || {};
+      const passed = data.status === "PASSED";
+
+      document.getElementById("resPackName").textContent = data.pack_name || data.pack_id;
+      const badge = document.getElementById("resBadge");
+      badge.textContent = passed ? "PASSED" : "FAILED";
+      badge.className = `badge ${passed ? "badge-pass" : "badge-fail"}`;
+
+      document.getElementById("resMeta").textContent =
+        `id=${data.pack_id}  author="${man.author || "Unknown"}"  version=${man.version || "1.0.0"}  prefix="${rep.shaders_root_prefix || ""}"`;
+
+      const dl = document.getElementById("downloadBtn");
+      if (data.download_url) {
+        dl.href = data.download_url;
+        dl.download = data.zip_filename || `${data.pack_id}.mclpack.zip`;
+        dl.textContent = `⬇ Download ${data.zip_filename} (${fmtBytes(data.zip_size_bytes)})`;
+        dl.style.display = "inline-flex";
+      } else {
+        dl.style.display = "none";
+      }
+
+      const spv = rep.spirv_stats || {};
+      const savedPct = spv.raw_bytes > 0 ? Math.round((spv.saved_bytes / spv.raw_bytes) * 100) : 0;
+      const summ = rep.summary || {};
+
+      document.getElementById("statsGrid").innerHTML = [
+        ["Converted Passes", summ.converted ?? 0, `${summ.failed ?? 0} failed · ${summ.deferred ?? 0} deferred`],
+        ["Profiles", (rep.profile_order || []).length, (rep.profile_order || []).join(" / ") || "None"],
+        ["Mapped Options", `${rep.options_count ?? 0}/${rep.total_options_discovered ?? rep.options_count ?? 0}`, `${(rep.sliders_mapped || []).length} visible sliders`],
+        ["SPIR-V Opt", rep.toolchain?.spirv_opt_ran ? `-${savedPct}%` : "Off", `${fmtBytes(spv.raw_bytes)} → ${fmtBytes(spv.opt_bytes)}`],
+      ]
+        .map(([lbl, v, sub]) => `
+          <div class="stat-box">
+            <div class="stat-label">${escapeHtml(lbl)}</div>
+            <div class="stat-value">${escapeHtml(v)}</div>
+            <div class="stat-sub">${escapeHtml(sub)}</div>
+          </div>`)
+        .join("");
+
+      const profileList = document.getElementById("profileList");
+      profileList.innerHTML = (rep.profile_order || [])
+        .map((p) => `<span class="chip">${escapeHtml(p)}</span>`)
+        .join("") || `<span class="chip">None</span>`;
+
+      const sliderList = document.getElementById("sliderList");
+      const opts = man.options || [];
+      sliderList.innerHTML = opts
+        .map((o) => {
+          const isConst = o.binding === "constant";
+          return `<span class="chip">${escapeHtml(o.label)} <span class="kind ${isConst ? "const" : ""}">${isConst ? `fc(${o.slot})` : `u[${o.slot}]`}</span></span>`;
+        })
+        .join("") || `<span class="chip">No options detected</span>`;
+
+      const tbody = document.getElementById("passTableBody");
+      tbody.innerHTML = (rep.passes || [])
+        .map((p) => {
+          let bClass = "badge-info";
+          let label = p.status;
+          if (p.status === "converted") {
+            bClass = "badge-pass";
+            label = p.spirv_opt_used ? "Converted + Opt" : "Converted";
+          } else if (p.status === "deferred") {
+            bClass = "badge-warn";
+            label = "Deferred v0.5";
+          } else if (p.status === "failed") {
+            bClass = "badge-fail";
+            label = "Failed";
+          }
+          const stage = p.status === "converted"
+            ? `<code>GLSL ${escapeHtml(p.source_glsl_version || "?")} → MSL 2.4</code>`
+            : `<code>${escapeHtml(p.source_file)}</code>`;
+          const io = p.status === "converted"
+            ? `<code>${escapeHtml(p.pixel_format)}</code><br><code>[${escapeHtml((p.inputs || []).join(", "))}] → ${escapeHtml(p.output)}</code>`
+            : "&mdash;";
+          const notes = [];
+          if (p.reason) notes.push(p.reason);
+          if (p.error) notes.push(p.error);
+          if (p.includes?.length) notes.push(`includes: ${p.includes.join(", ")}`);
+          if (p.warnings?.length) notes.push(`${p.warnings.length} warning(s)`);
+          return `
+            <tr>
+              <td><strong>${escapeHtml(p.name)}</strong></td>
+              <td><span class="badge ${bClass}">${escapeHtml(label)}</span></td>
+              <td>${stage}</td>
+              <td>${io}</td>
+              <td>${escapeHtml(notes.join(" · ")) || "&mdash;"}</td>
+            </tr>`;
+        })
+        .join("");
+
+      const diags = [
+        ...(val.errors || []).map((e) => `[ERROR] ${e}`),
+        ...(val.warnings || []).map((w) => `[VAL WARN] ${w}`),
+        ...(rep.warnings || []).map((w) => `[WARN] ${w}`),
+        ...(rep.passes || []).flatMap((p) => (p.warnings || []).map((w) => `[${p.name}] ${w}`)),
+        ...(rep.passes || []).flatMap((p) => (p.fallback_uniforms || []).map((u) => `[${p.name} fallback] ${u}`)),
+      ];
+      const diagDetails = document.getElementById("diagDetails");
+      const diagList = document.getElementById("diagList");
+      if (diags.length) {
+        diagDetails.style.display = "block";
+        document.getElementById("diagSummary").textContent = `Diagnostics, Warnings & Fallbacks (${diags.length})`;
+        diagList.innerHTML = diags.map((d) => `<li>${escapeHtml(d)}</li>`).join("");
+      } else {
+        diagDetails.style.display = "none";
+      }
+
+      resultsEl.classList.add("active");
+    }
+
+    loadHealth();
+  </script>
+</body>
+</html>

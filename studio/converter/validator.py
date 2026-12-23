@@ -1,0 +1,342 @@
+"""Strict static validator for .mclpack bundles against the MRTXPackManager contract."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+import re
+from typing import Any
+
+from .contract import (
+    FORBIDDEN_GLSL_LEFTOVERS,
+    FORBIDDEN_MSL_PATTERNS,
+    FORMAT_VERSION,
+    FRAME_UNIFORMS_BUFFER_SLOT,
+    FRAME_UNIFORMS_STRUCT_FIELDS,
+    MAX_UNIFORM_SLOTS,
+    RUNTIME_TEXTURES,
+    SUPPORTED_OPTION_BINDINGS,
+    SUPPORTED_OPTION_TYPES,
+    SUPPORTED_PACK_TYPES,
+    SUPPORTED_PIXEL_FORMATS,
+)
+
+
+@dataclass
+class ValidationResult:
+    passed: bool
+    errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    checked_files: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "passed": self.passed,
+            "error_count": len(self.errors),
+            "warning_count": len(self.warnings),
+            "errors": list(self.errors),
+            "warnings": list(self.warnings),
+            "checked_files": list(self.checked_files),
+        }
+
+
+def _strip_comments_and_strings(src: str) -> str:
+    pat = re.compile(r"//.*?$|/\*.*?\*/|\"(?:\\.|[^\"\\])*\"", re.MULTILINE | re.DOTALL)
+    return pat.sub(lambda m: "".join("\n" if c == "\n" else " " for c in m.group(0)), src)
+
+
+def _check_balanced_delimiters(clean_src: str, file_label: str, errors: list[str]) -> None:
+    pairs = {"(": ")", "{": "}", "[": "]"}
+    closing = {v: k for k, v in pairs.items()}
+    stack: list[tuple[str, int]] = []
+    line_no = 1
+    for ch in clean_src:
+        if ch == "\n":
+            line_no += 1
+        elif ch in pairs:
+            stack.append((ch, line_no))
+        elif ch in closing:
+            if not stack or stack[-1][0] != closing[ch]:
+                errors.append(f"{file_label}:{line_no}: unbalanced delimiter '{ch}'.")
+                return
+            stack.pop()
+    if stack:
+        ch, ln = stack[-1]
+        errors.append(f"{file_label}:{ln}: unclosed delimiter '{ch}'.")
+
+
+def _validate_uniforms_struct(clean_src: str, file_label: str, errors: list[str]) -> None:
+    m = re.search(r"\bstruct\s+MRTXFrameUniforms\s*\{(.*?)\}\s*;", clean_src, re.DOTALL)
+    if not m:
+        errors.append(f"{file_label}: missing 'struct MRTXFrameUniforms' definition.")
+        return
+    body = m.group(1)
+    decls = [ln.strip().rstrip(";") for ln in body.split(";") if ln.strip()]
+    if len(decls) != len(FRAME_UNIFORMS_STRUCT_FIELDS):
+        errors.append(
+            f"{file_label}: MRTXFrameUniforms field count mismatch "
+            f"(got {len(decls)}, expected {len(FRAME_UNIFORMS_STRUCT_FIELDS)})."
+        )
+        return
+    for idx, (decl, (exp_name, exp_type, _off, _sz)) in enumerate(
+        zip(decls, FRAME_UNIFORMS_STRUCT_FIELDS)
+    ):
+        norm = re.sub(r"\s+", " ", decl)
+        if exp_name == "customParams":
+            expected = "float customParams[32]"
+        else:
+            expected = f"{exp_type} {exp_name}"
+        if norm != expected:
+            errors.append(
+                f"{file_label}: MRTXFrameUniforms field #{idx} mismatch "
+                f"(got '{norm}', expected '{expected}')."
+            )
+
+
+def _validate_manifest(manifest: Any, pack_dir: Path, errors: list[str], warnings: list[str]) -> list[dict[str, Any]]:
+    if not isinstance(manifest, dict):
+        errors.append("manifest.json: top-level JSON value must be an object.")
+        return []
+
+    for req_str in ("id", "name", "author", "version", "type"):
+        if not isinstance(manifest.get(req_str), str) or not manifest[req_str].strip():
+            errors.append(f"manifest.json: missing or invalid string field '{req_str}'.")
+
+    if manifest.get("format_version") != FORMAT_VERSION or isinstance(manifest.get("format_version"), bool):
+        errors.append(f"manifest.json: 'format_version' must be integer {FORMAT_VERSION}.")
+
+    if manifest.get("type") not in SUPPORTED_PACK_TYPES:
+        errors.append(f"manifest.json: 'type' must be one of {SUPPORTED_PACK_TYPES}.")
+
+    options = manifest.get("options")
+    opt_lookup: dict[str, dict[str, Any]] = {}
+    uniform_slots: set[int] = set()
+    const_slots: set[int] = set()
+
+    if not isinstance(options, list):
+        errors.append("manifest.json: 'options' must be an array.")
+    else:
+        for i, opt in enumerate(options):
+            if not isinstance(opt, dict):
+                errors.append(f"manifest.json: options[{i}] must be an object.")
+                continue
+            oid = opt.get("id")
+            if not isinstance(oid, str) or not oid:
+                errors.append(f"manifest.json: options[{i}] missing non-empty 'id'.")
+                continue
+            if oid in opt_lookup:
+                errors.append(f"manifest.json: duplicate option id '{oid}'.")
+            opt_lookup[oid] = opt
+
+            for req_str in ("label", "category", "type", "binding"):
+                if not isinstance(opt.get(req_str), str) or not opt[req_str]:
+                    errors.append(f"manifest.json: option '{oid}' missing string '{req_str}'.")
+
+            otype = opt.get("type")
+            binding = opt.get("binding")
+            slot = opt.get("slot")
+
+            if otype not in SUPPORTED_OPTION_TYPES:
+                errors.append(f"manifest.json: option '{oid}' invalid type '{otype}'.")
+            if binding not in SUPPORTED_OPTION_BINDINGS:
+                errors.append(f"manifest.json: option '{oid}' invalid binding '{binding}'.")
+            if not isinstance(slot, int) or isinstance(slot, bool) or slot < 0:
+                errors.append(f"manifest.json: option '{oid}' invalid integer slot '{slot}'.")
+            elif binding == "uniform":
+                if slot >= MAX_UNIFORM_SLOTS:
+                    errors.append(
+                        f"manifest.json: option '{oid}' uniform slot {slot} exceeds max {MAX_UNIFORM_SLOTS - 1}."
+                    )
+                if slot in uniform_slots:
+                    errors.append(f"manifest.json: duplicate uniform slot {slot} on option '{oid}'.")
+                uniform_slots.add(slot)
+            elif binding == "constant":
+                if slot in const_slots:
+                    errors.append(f"manifest.json: duplicate constant slot {slot} on option '{oid}'.")
+                const_slots.add(slot)
+
+            if "default" not in opt:
+                errors.append(f"manifest.json: option '{oid}' missing 'default'.")
+            if otype == "enum":
+                vals = opt.get("values")
+                if not isinstance(vals, list) or not vals or not all(isinstance(v, str) for v in vals):
+                    errors.append(f"manifest.json: enum option '{oid}' must have non-empty string array 'values'.")
+                elif not isinstance(opt.get("default"), int) or not (0 <= opt["default"] < len(vals)):
+                    errors.append(f"manifest.json: enum option '{oid}' default must be valid int index.")
+
+    profiles = manifest.get("profiles")
+    if not isinstance(profiles, dict) or not profiles:
+        errors.append("manifest.json: 'profiles' must be a non-empty object.")
+    else:
+        for pname, pdict in profiles.items():
+            if not isinstance(pdict, dict):
+                errors.append(f"manifest.json: profile '{pname}' must be an object.")
+                continue
+            for opt_id, val in pdict.items():
+                if opt_id not in opt_lookup:
+                    warnings.append(f"manifest.json: profile '{pname}' references unknown option '{opt_id}'.")
+                    continue
+                otype = opt_lookup[opt_id].get("type")
+                if otype == "bool" and not isinstance(val, bool):
+                    errors.append(f"manifest.json: profile '{pname}.{opt_id}' must be bool.")
+                elif otype in ("int", "enum") and (not isinstance(val, int) or isinstance(val, bool)):
+                    errors.append(f"manifest.json: profile '{pname}.{opt_id}' must be int.")
+                elif otype == "float" and (not isinstance(val, (int, float)) or isinstance(val, bool)):
+                    errors.append(f"manifest.json: profile '{pname}.{opt_id}' must be numeric.")
+
+    passes = manifest.get("passes")
+    valid_passes: list[dict[str, Any]] = []
+    if not isinstance(passes, list) or not passes:
+        errors.append("manifest.json: 'passes' must be a non-empty array.")
+        return []
+
+    final_count = 0
+    for i, p in enumerate(passes):
+        if not isinstance(p, dict):
+            errors.append(f"manifest.json: passes[{i}] must be an object.")
+            continue
+        for req_str in ("name", "shader_file", "fragment_function", "output", "pixel_format"):
+            if not isinstance(p.get(req_str), str) or not p[req_str]:
+                errors.append(f"manifest.json: passes[{i}] missing string '{req_str}'.")
+        pf = str(p.get("pixel_format", "")).lower()
+        if pf not in SUPPORTED_PIXEL_FORMATS:
+            errors.append(f"manifest.json: passes[{i}] invalid pixel_format '{p.get('pixel_format')}'.")
+        sc = p.get("scale")
+        if not isinstance(sc, (int, float)) or isinstance(sc, bool) or sc <= 0.1:
+            errors.append(f"manifest.json: passes[{i}] scale must be a number > 0.1.")
+        inputs = p.get("inputs")
+        if not isinstance(inputs, list) or not all(isinstance(x, str) for x in inputs):
+            errors.append(f"manifest.json: passes[{i}] 'inputs' must be an array of strings.")
+        if p.get("is_final") is True:
+            final_count += 1
+        elif not isinstance(p.get("is_final"), bool):
+            errors.append(f"manifest.json: passes[{i}] 'is_final' must be a boolean.")
+        sf = p.get("shader_file")
+        if isinstance(sf, str) and sf:
+            if not (pack_dir / sf).is_file():
+                errors.append(f"manifest.json: passes[{i}] references missing shader file '{sf}'.")
+        valid_passes.append(p)
+
+    if final_count == 0:
+        errors.append("manifest.json: at least one pass must set 'is_final': true.")
+
+    return valid_passes
+
+
+def validate_mclpack(pack_dir: str | Path) -> ValidationResult:
+    """Validate an entire .mclpack directory statically."""
+    root = Path(pack_dir)
+    errors: list[str] = []
+    warnings: list[str] = []
+    checked_files: list[str] = []
+
+    if not root.is_dir():
+        return ValidationResult(passed=False, errors=[f"Pack directory does not exist: {root}"])
+
+    manifest_path = root / "manifest.json"
+    if not manifest_path.is_file():
+        return ValidationResult(passed=False, errors=["Missing manifest.json"])
+    checked_files.append("manifest.json")
+
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return ValidationResult(passed=False, errors=[f"Failed to parse manifest.json: {exc}"])
+
+    passes = _validate_manifest(manifest, root, errors, warnings)
+    shader_cache: dict[str, tuple[str, str]] = {}
+
+    for p in passes:
+        sf = p.get("shader_file")
+        frag_fn = p.get("fragment_function")
+        pass_name = p.get("name", "?")
+        inputs = p.get("inputs", [])
+        if not isinstance(sf, str) or not (root / sf).is_file():
+            continue
+
+        if sf not in shader_cache:
+            try:
+                raw_msl = (root / sf).read_text(encoding="utf-8")
+            except OSError as exc:
+                errors.append(f"{sf}: failed to read file: {exc}")
+                continue
+            clean_msl = _strip_comments_and_strings(raw_msl)
+            shader_cache[sf] = (raw_msl, clean_msl)
+            checked_files.append(sf)
+
+            if not raw_msl.strip():
+                errors.append(f"{sf}: shader file is empty.")
+                continue
+
+            _check_balanced_delimiters(clean_msl, sf, errors)
+            _validate_uniforms_struct(clean_msl, sf, errors)
+
+            if not re.search(r"\bvertex\s+FullscreenOut\s+mrtx_fullscreen_vs\s*\(", clean_msl):
+                errors.append(f"{sf}: missing vertex entry point 'mrtx_fullscreen_vs'.")
+
+            for pat, msg in FORBIDDEN_MSL_PATTERNS:
+                if re.search(pat, clean_msl):
+                    errors.append(f"{sf}: {msg}.")
+
+            for pat, msg in FORBIDDEN_GLSL_LEFTOVERS:
+                if re.search(pat, clean_msl):
+                    errors.append(f"{sf}: {msg}.")
+
+        raw_msl, clean_msl = shader_cache[sf]
+        if not isinstance(frag_fn, str) or not frag_fn:
+            continue
+
+        fm = re.search(rf"\bfragment\s+float4\s+{re.escape(frag_fn)}\s*\((.*?)\)\s*\{{", clean_msl, re.DOTALL)
+        if not fm:
+            errors.append(f"{sf}: pass '{pass_name}' missing fragment entry point 'fragment float4 {frag_fn}(...)'.")
+            continue
+
+        sig = fm.group(1)
+        if f"[[buffer({FRAME_UNIFORMS_BUFFER_SLOT})]]" not in sig:
+            errors.append(f"{sf}: pass '{pass_name}' missing MRTXFrameUniforms [[buffer({FRAME_UNIFORMS_BUFFER_SLOT})]].")
+
+        # Validate texture bindings match manifest.passes[i].inputs index-for-index.
+        tex_matches = re.findall(
+            r"\b(depth2d|texture2d)<float>\s+[A-Za-z_][A-Za-z0-9_]*\s*\[\[texture\((\d+)\)\]\]",
+            sig,
+        )
+        bound_by_slot: dict[int, str] = {int(slot): f"{kind}<float>" for kind, slot in tex_matches}
+        for idx, in_name in enumerate(inputs):
+            if idx not in bound_by_slot:
+                errors.append(f"{sf}: pass '{pass_name}' missing [[texture({idx})]] for input '{in_name}'.")
+                continue
+            expected_kind = RUNTIME_TEXTURES.get(in_name)
+            if expected_kind and bound_by_slot[idx] != expected_kind:
+                errors.append(
+                    f"{sf}: pass '{pass_name}' slot [[texture({idx})]] ('{in_name}') has type "
+                    f"'{bound_by_slot[idx]}', expected '{expected_kind}'."
+                )
+
+        # Validate sampler slots stay within Runtime contract (0 = linear, 1 = nearest).
+        for s_slot_str in re.findall(r"\[\[sampler\((\d+)\)\]\]", sig):
+            s_slot = int(s_slot_str)
+            if s_slot not in (0, 1):
+                errors.append(
+                    f"{sf}: pass '{pass_name}' uses unsupported [[sampler({s_slot})]]; runtime binds 0 and 1 only."
+                )
+
+        # Validate declared function constants exist in manifest options with binding == "constant".
+        declared_fcs = {int(x) for x in re.findall(r"\[\[function_constant\((\d+)\)\]\]", clean_msl)}
+        manifest_fc_slots = {
+            opt.get("slot")
+            for opt in (manifest.get("options") or [])
+            if isinstance(opt, dict) and opt.get("binding") == "constant"
+        }
+        for fc_slot in sorted(declared_fcs):
+            if fc_slot not in manifest_fc_slots:
+                errors.append(
+                    f"{sf}: [[function_constant({fc_slot})]] has no matching constant option in manifest.json."
+                )
+
+    return ValidationResult(
+        passed=(len(errors) == 0),
+        errors=errors,
+        warnings=warnings,
+        checked_files=checked_files,
+    )

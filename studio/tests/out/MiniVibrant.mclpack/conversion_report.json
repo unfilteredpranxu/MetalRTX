@@ -1,0 +1,170 @@
+{
+  "studio_version": "0.1.0",
+  "generated_at": "2026-12-23T13:32:48.387426+00:00",
+  "source_path": "studio/tests/fixtures/MiniVibrant_Java.zip",
+  "shaders_root_prefix": "MiniVibrant-Java-1.0/shaders/",
+  "pack_id": "MiniVibrant",
+  "pack_name": "MiniVibrant Java",
+  "author": "MetalRTX Test Fixture",
+  "version": "1.0.0",
+  "profile_order": [
+    "Low",
+    "Medium",
+    "High",
+    "Ultra"
+  ],
+  "profiles_detected": [
+    "Low",
+    "Medium",
+    "High",
+    "Ultra"
+  ],
+  "sliders_mapped": [
+    "exposure",
+    "fog_strength",
+    "vibrance",
+    "vignette_amount",
+    "fog_enabled"
+  ],
+  "options_count": 5,
+  "colortex_formats": {
+    "colortex0": "rgba16f"
+  },
+  "toolchain": {
+    "glslang": "/usr/bin/glslangValidator",
+    "spirv_opt": "/usr/bin/spirv-opt",
+    "spirv_cross": "/usr/bin/spirv-cross",
+    "spirv_opt_enabled": true,
+    "spirv_opt_ran": true
+  },
+  "spirv_stats": {
+    "raw_bytes": 9248,
+    "opt_bytes": 6948,
+    "saved_bytes": 2300
+  },
+  "summary": {
+    "converted": 2,
+    "deferred": 2,
+    "failed": 0
+  },
+  "passes": [
+    {
+      "name": "composite",
+      "status": "converted",
+      "source_file": "composite.fsh",
+      "shader_file": "shaders/composite.metal",
+      "fragment_function": "mrtx_composite_fs",
+      "source_glsl_version": "120",
+      "includes": [],
+      "drawbuffers": [
+        0
+      ],
+      "inputs": [
+        "colortex0",
+        "depthtex0"
+      ],
+      "output": "colortex0_composite",
+      "pixel_format": "rgba16f",
+      "is_final": false,
+      "spv_raw_bytes": 4112,
+      "spv_opt_bytes": 3324,
+      "spirv_opt_used": true,
+      "fallback_uniforms": [],
+      "unsupported_extensions": [],
+      "warnings": [],
+      "error": null,
+      "reason": null
+    },
+    {
+      "name": "final",
+      "status": "converted",
+      "source_file": "final.fsh",
+      "shader_file": "shaders/final.metal",
+      "fragment_function": "mrtx_final_fs",
+      "source_glsl_version": "130",
+      "includes": [
+        "common/tonemap.glsl"
+      ],
+      "drawbuffers": [
+        0
+      ],
+      "inputs": [
+        "colortex0_composite"
+      ],
+      "output": "final",
+      "pixel_format": "bgra8",
+      "is_final": true,
+      "spv_raw_bytes": 5136,
+      "spv_opt_bytes": 3624,
+      "spirv_opt_used": true,
+      "fallback_uniforms": [],
+      "unsupported_extensions": [],
+      "warnings": [],
+      "error": null,
+      "reason": null
+    },
+    {
+      "name": "gbuffers_terrain",
+      "status": "deferred",
+      "source_file": "gbuffers_terrain.fsh",
+      "shader_file": null,
+      "fragment_function": null,
+      "source_glsl_version": null,
+      "includes": [],
+      "drawbuffers": [],
+      "inputs": [],
+      "output": null,
+      "pixel_format": null,
+      "is_final": false,
+      "spv_raw_bytes": 0,
+      "spv_opt_bytes": 0,
+      "spirv_opt_used": false,
+      "fallback_uniforms": [],
+      "unsupported_extensions": [],
+      "warnings": [],
+      "error": null,
+      "reason": "Deferred to MetalRTX v0.5 (world/geometry/shadow pass)"
+    },
+    {
+      "name": "shadow",
+      "status": "deferred",
+      "source_file": "shadow.fsh",
+      "shader_file": null,
+      "fragment_function": null,
+      "source_glsl_version": null,
+      "includes": [],
+      "drawbuffers": [],
+      "inputs": [],
+      "output": null,
+      "pixel_format": null,
+      "is_final": false,
+      "spv_raw_bytes": 0,
+      "spv_opt_bytes": 0,
+      "spirv_opt_used": false,
+      "fallback_uniforms": [],
+      "unsupported_extensions": [],
+      "warnings": [],
+      "error": null,
+      "reason": "Deferred to MetalRTX v0.5 (world/geometry/shadow pass)"
+    }
+  ],
+  "dimension_overrides": [],
+  "warnings": [],
+  "validation": {
+    "passed": true,
+    "error_count": 0,
+    "warning_count": 0,
+    "errors": [],
+    "warnings": [],
+    "checked_files": [
+      "manifest.json",
+      "shaders/composite.metal",
+      "shaders/final.metal"
+    ]
+  },
+  "status": "PASSED",
+  "notes": [
+    "World geometry (gbuffers_*) and shadow passes are deferred to MetalRTX v0.5.",
+    "Texture coordinate origin follows Metal top-left convention (mrtx_fullscreen_vs)."
+  ]
+}

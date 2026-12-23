@@ -1,0 +1,337 @@
+"""Comprehensive end-to-end unit & integration tests for MetalRTX Studio v0.1."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from urllib import request as urlrequest
+import zipfile
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from studio.converter.contract import FRAME_UNIFORMS_STRUCT_FIELDS  # noqa: E402
+from studio.converter.msl_compiler import detect_toolchain  # noqa: E402
+from studio.converter.pipeline import convert_pack  # noqa: E402
+from studio.converter.preprocessor import expand_includes, load_pack_contents  # noqa: E402
+from studio.converter.properties_parser import build_pack_config  # noqa: E402
+from studio.converter.validator import validate_mclpack  # noqa: E402
+from studio.server import _ARTIFACTS, create_server  # noqa: E402
+from studio.tests.build_fixture import write_fixture  # noqa: E402
+
+FIXTURE_ZIP = Path(__file__).resolve().parent / "fixtures" / "MiniVibrant_Java.zip"
+
+
+def _ensure_fixture() -> Path:
+    if not FIXTURE_ZIP.is_file():
+        write_fixture(FIXTURE_ZIP)
+    return FIXTURE_ZIP
+
+
+class PreprocessorAndPropertiesTests(unittest.TestCase):
+    def test_nested_zip_discovery_and_pass_order(self) -> None:
+        zpath = _ensure_fixture()
+        contents = load_pack_contents(zpath)
+        self.assertEqual(contents.shaders_root_prefix, "MiniVibrant-Java-1.0/shaders/")
+        self.assertEqual([p.name for p in contents.supported_passes], ["composite", "final"])
+        deferred_names = {d.name for d in contents.deferred_passes}
+        self.assertIn("gbuffers_terrain", deferred_names)
+        self.assertIn("shadow", deferred_names)
+
+    def test_include_expansion_and_cycle_detection(self) -> None:
+        files = {
+            "a.glsl": '#include "/b.glsl"\nfloat a() { return 1.0; }\n',
+            "b.glsl": '#include "a.glsl"\n// #include "/missing_commented.glsl"\nfloat b() { return 2.0; }\n',
+            "main.fsh": '#ifdef KEEP_ME\n#include "/a.glsl"\n#endif\n',
+        }
+        res = expand_includes("main.fsh", files["main.fsh"], files)
+        self.assertIn("#ifdef KEEP_ME", res.source)
+        self.assertIn("float b()", res.source)
+        self.assertEqual(len(res.cycles), 1)
+        self.assertEqual(len(res.missing_includes), 0)
+
+    def test_profile_inheritance_and_lang_labels(self) -> None:
+        contents = load_pack_contents(_ensure_fixture())
+        expanded_sources = [
+            expand_includes(p.rel_path, p.raw_source, contents.files).source
+            for p in contents.supported_passes
+        ]
+        cfg = build_pack_config(
+            contents.pack_title,
+            contents.properties_text,
+            contents.en_us_lang_text,
+            expanded_sources,
+        )
+        self.assertEqual(cfg.profile_order, ["Low", "Medium", "High", "Ultra"])
+        # Inherited from LOW -> MEDIUM -> HIGH -> ULTRA
+        self.assertFalse(cfg.profiles["Low"]["fog_enabled"])
+        self.assertTrue(cfg.profiles["Medium"]["fog_enabled"])
+        self.assertTrue(cfg.profiles["Ultra"]["fog_enabled"])
+        self.assertAlmostEqual(cfg.profiles["Ultra"]["exposure"], 1.18)
+        self.assertEqual(cfg.option_by_glsl["EXPOSURE"].label, "Exposure")
+        self.assertEqual(cfg.option_by_glsl["EXPOSURE"].binding, "uniform")
+        self.assertEqual(cfg.option_by_glsl["FOG_ENABLED"].binding, "constant")
+        self.assertEqual(cfg.colortex_formats.get("colortex0"), "rgba16f")
+
+
+class EndToEndConversionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="mrtx_studio_test_"))
+        self.tc = detect_toolchain()
+        if not self.tc.can_compile:
+            self.skipTest("glslang/spirv-cross not available")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_convert_minivibrant_end_to_end(self) -> None:
+        zpath = _ensure_fixture()
+        res = convert_pack(zpath, self.tmpdir, make_zip=True, enable_spirv_opt=True)
+        self.assertTrue(res.success, f"Conversion failed: {res.validation.errors} / {res.report}")
+        self.assertEqual(res.pack_id, "MiniVibrant")
+        self.assertEqual(res.report["status"], "PASSED")
+        self.assertEqual(res.validation.errors, [])
+
+        pack_dir = Path(res.output_dir)
+        self.assertTrue((pack_dir / "manifest.json").is_file())
+        self.assertTrue((pack_dir / "conversion_report.json").is_file())
+        self.assertTrue(res.zip_path and Path(res.zip_path).is_file())
+
+        # Verify manifest matches MRTXPackManager contract & pass chaining.
+        manifest = json.loads((pack_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["format_version"], 1)
+        self.assertEqual(manifest["type"], "java_converted")
+        self.assertEqual([p["name"] for p in manifest["passes"]], ["composite", "final"])
+        self.assertEqual(manifest["passes"][0]["inputs"], ["colortex0", "depthtex0"])
+        self.assertEqual(manifest["passes"][0]["output"], "colortex0_composite")
+        # Crucial: final reads composite's chained output, NOT raw colortex0!
+        self.assertEqual(manifest["passes"][1]["inputs"], ["colortex0_composite"])
+        self.assertTrue(manifest["passes"][1]["is_final"])
+
+        # Verify deferred passes recorded explicitly.
+        deferred = {p["name"] for p in res.report["passes"] if p["status"] == "deferred"}
+        self.assertIn("gbuffers_terrain", deferred)
+        self.assertIn("shadow", deferred)
+
+        # Verify generated MSL contains exact MRTXFrameUniforms fields, FullscreenOut, depth2d<float>.
+        comp_msl = (pack_dir / "shaders" / "composite.metal").read_text(encoding="utf-8")
+        self.assertIn("depth2d<float>", comp_msl)
+        self.assertIn("[[function_constant(", comp_msl)
+        self.assertIn("[[buffer(0)]]", comp_msl)
+        self.assertIn("mrtx_fullscreen_vs", comp_msl)
+        self.assertIn("customParams[", comp_msl)
+        self.assertNotIn("customParamsVec", comp_msl)
+        for fname, ftype, _off, _sz in FRAME_UNIFORMS_STRUCT_FIELDS:
+            needle = "float customParams[32];" if fname == "customParams" else f"{ftype} {fname};"
+            self.assertIn(needle, comp_msl)
+
+        # Verify zip layout contains MiniVibrant.mclpack/...
+        with zipfile.ZipFile(res.zip_path, "r") as zf:
+            names = set(zf.namelist())
+        self.assertIn("MiniVibrant.mclpack/manifest.json", names)
+        self.assertIn("MiniVibrant.mclpack/shaders/composite.metal", names)
+        self.assertIn("MiniVibrant.mclpack/shaders/final.metal", names)
+        self.assertIn("MiniVibrant.mclpack/conversion_report.json", names)
+
+    def test_validator_catches_bad_msl_and_leftovers(self) -> None:
+        bad_dir = self.tmpdir / "Bad.mclpack"
+        (bad_dir / "shaders").mkdir(parents=True)
+        (bad_dir / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "id": "Bad",
+                    "name": "Bad",
+                    "author": "Test",
+                    "version": "1.0.0",
+                    "format_version": 1,
+                    "type": "java_converted",
+                    "profiles": {"High": {}},
+                    "options": [],
+                    "passes": [
+                        {
+                            "name": "final",
+                            "shader_file": "shaders/final.metal",
+                            "fragment_function": "mrtx_final_fs",
+                            "scale": 1.0,
+                            "inputs": ["colortex0", "depthtex0"],
+                            "output": "final",
+                            "pixel_format": "bgra8",
+                            "is_final": True,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (bad_dir / "shaders" / "final.metal").write_text(
+            "struct MRTXFrameUniforms { float bad; };\n"
+            "fragment float4 mrtx_final_fs(texture2d<float> a [[texture(0)]]) {\n"
+            "    return texture2D(a, float2(0.0));\n"
+            "    depth2d_ms<float> x;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        vres = validate_mclpack(bad_dir)
+        self.assertFalse(vres.passed)
+        joined = "\n".join(vres.errors)
+        self.assertIn("field count mismatch", joined)
+        self.assertIn("texture2D", joined)
+        self.assertIn("depth2d_ms", joined)
+        self.assertIn("mrtx_fullscreen_vs", joined)
+
+    def test_cli_invocation(self) -> None:
+        out_dir = self.tmpdir / "cli_out"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(_REPO_ROOT / "studio" / "mclpack_convert.py"),
+                "--input",
+                str(_ensure_fixture()),
+                "--output",
+                str(out_dir),
+                "--zip",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("PASSED", proc.stdout)
+        self.assertTrue((out_dir / "MiniVibrant.mclpack.zip").is_file())
+
+    def test_world0_override_high_pass_indices_and_recursive_options(self) -> None:
+        pack_root = self.tmpdir / "World0Pack"
+        (pack_root / "shaders" / "world0").mkdir(parents=True)
+        (pack_root / "shaders" / "world-1").mkdir(parents=True)
+        (pack_root / "shaders" / "world1").mkdir(parents=True)
+        (pack_root / "shaders" / "include").mkdir(parents=True)
+
+        (pack_root / "shaders" / "shaders.properties").write_text(
+            "profile.POTATO = !ENABLE_EXTRA\n"
+            "profile.LOW = profile.POTATO EXTRA_AMT=0.2\n"
+            "profile.ULTRA = profile.LOW ENABLE_EXTRA EXTRA_AMT=0.9\n"
+            "sliders = EXTRA_AMT\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "settings.glsl").write_text(
+            "#define ENABLE_EXTRA // [false true]\n"
+            "#define EXTRA_AMT 0.5 // [0.0 0.2 0.5 0.9 1.0]\n",
+            encoding="utf-8",
+        )
+        # Generate 40 extra sliders to verify customParams[0..31] cap is enforced.
+        extra_defs = "\n".join(f"#define OPT_{i} 0.5 // [0.0 0.5 1.0]" for i in range(40))
+        (pack_root / "shaders" / "include" / "many_opts.glsl").write_text(extra_defs + "\n", encoding="utf-8")
+        (pack_root / "shaders" / "shaders.properties").write_text(
+            (pack_root / "shaders" / "shaders.properties").read_text(encoding="utf-8")
+            + " " + " ".join(f"OPT_{i}" for i in range(40)) + "\n",
+            encoding="utf-8",
+        )
+        # Root final should be overridden by world0/final.
+        (pack_root / "shaders" / "final.fsh").write_text(
+            "#version 120\nvoid main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "world0" / "composite22.fsh").write_text(
+            '#version 330 compatibility\n#include "/settings.glsl"\n'
+            "uniform sampler2D colortex0;\nin vec2 texcoord;\nlayout(location = 0) out vec3 out_col;\n"
+            "void main() { vec3 c = texture(colortex0, texcoord).rgb * EXTRA_AMT; out_col = c; }\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "world0" / "final.fsh").write_text(
+            '#version 330 compatibility\n#include "/settings.glsl"\n'
+            "uniform sampler2D colortex0;\nin vec2 texcoord;\nlayout(location = 0) out vec4 out_col;\n"
+            "void main() { out_col = vec4(texture(colortex0, texcoord).rgb, 1.0); }\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "world-1" / "final.fsh").write_text(
+            "#version 120\nvoid main() { gl_FragColor = vec4(0.5, 0.0, 0.0, 1.0); }\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "world1" / "final.fsh").write_text(
+            "#version 120\nvoid main() { gl_FragColor = vec4(0.0, 0.0, 0.5, 1.0); }\n",
+            encoding="utf-8",
+        )
+
+        res = convert_pack(pack_root, self.tmpdir / "out_w0", make_zip=False, enable_spirv_opt=True)
+        self.assertTrue(res.success, f"{res.validation.errors} / {res.report}")
+        self.assertEqual(res.report["overworld_mode"], "world0")
+        self.assertEqual([p["name"] for p in res.manifest["passes"]], ["composite22", "final"])
+        self.assertEqual(res.report["profile_order"], ["Potato", "Low", "Ultra"])
+        # Uniform slots MUST never exceed 32.
+        uniform_opts = [o for o in res.manifest["options"] if o["binding"] == "uniform"]
+        self.assertLessEqual(len(uniform_opts), 32)
+        self.assertGreaterEqual(res.report["total_options_discovered"], 42)
+        deferred_names = {p["name"] for p in res.report["passes"] if p["status"] == "deferred"}
+        self.assertIn("world-1/final", deferred_names)
+        self.assertIn("world1/final", deferred_names)
+
+
+class WebServerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tc = detect_toolchain()
+        if not self.tc.can_compile:
+            self.skipTest("glslang/spirv-cross not available")
+        self.server = create_server("127.0.0.1", 0)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+        _ARTIFACTS.clear()
+
+    def test_get_index_and_post_convert_and_download(self) -> None:
+        base = f"http://127.0.0.1:{self.port}"
+        with urlrequest.urlopen(f"{base}/") as resp:
+            self.assertEqual(resp.status, 200)
+            html = resp.read().decode("utf-8")
+            self.assertIn("MetalRTX Studio", html)
+
+        with urlrequest.urlopen(f"{base}/api/health") as resp:
+            self.assertEqual(resp.status, 200)
+            health = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(health["toolchain"]["ready"])
+
+        # POST multipart/form-data upload simulating browser dropzone.
+        boundary = "----MRTXStudioTestBoundary"
+        zip_bytes = _ensure_fixture().read_bytes()
+        body = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="MiniVibrant_Java.zip"\r\n'
+            f"Content-Type: application/zip\r\n\r\n"
+        ).encode("utf-8") + zip_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+        req = urlrequest.Request(
+            f"{base}/api/convert",
+            data=body,
+            method="POST",
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "Content-Length": str(len(body)),
+            },
+        )
+        with urlrequest.urlopen(req) as resp:
+            self.assertEqual(resp.status, 200)
+            payload = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(payload["status"], "PASSED")
+            self.assertEqual(payload["pack_id"], "MiniVibrant")
+            dl_url = payload["download_url"]
+            self.assertTrue(dl_url)
+
+        with urlrequest.urlopen(f"{base}{dl_url}") as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.headers.get("Content-Type"), "application/zip")
+            dl_bytes = resp.read()
+            self.assertGreater(len(dl_bytes), 500)
+
+
+if __name__ == "__main__":
+    unittest.main()

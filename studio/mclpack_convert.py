@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""MetalRTX Studio v0.1 CLI — Convert Iris/OptiFine Java shader packs to native .mclpack bundles."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+
+# Ensure repo root is importable when invoked as `python3 studio/mclpack_convert.py`.
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from studio.converter.pipeline import convert_pack  # noqa: E402
+from studio.converter.preprocessor import PreprocessorError  # noqa: E402
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="mclpack_convert",
+        description="Losslessly AOT-convert Iris/OptiFine Java shader packs into Apple Silicon Metal .mclpack bundles.",
+    )
+    parser.add_argument("--input", "-i", required=True, help="Path to Java shader pack .zip or folder")
+    parser.add_argument("--output", "-o", required=True, help="Output directory for <PackID>.mclpack")
+    parser.add_argument("--pack-id", help="Override output pack ID (default: derived from input name)")
+    parser.add_argument("--zip", action="store_true", help="Also emit <PackID>.mclpack.zip ready for LocalSend")
+    parser.add_argument("--no-opt", action="store_true", help="Disable lossless spirv-opt -O pass")
+    parser.add_argument("--strict", action="store_true", help="Fail if any validation or pass warnings occur")
+    parser.add_argument("--json-summary", action="store_true", help="Print JSON conversion report to stdout")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        res = convert_pack(
+            args.input,
+            args.output,
+            pack_id=args.pack_id,
+            make_zip=args.zip,
+            enable_spirv_opt=not args.no_opt,
+            strict=args.strict,
+        )
+    except PreprocessorError as exc:
+        if args.json_summary:
+            print(json.dumps({"status": "FAILED", "error": str(exc)}, indent=2))
+        else:
+            print(f"[MetalRTX Studio] ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json_summary:
+        print(json.dumps(res.report, indent=2))
+    else:
+        summ = res.report["summary"]
+        tc = res.report["toolchain"]
+        stats = res.report["spirv_stats"]
+        status = res.report["status"]
+        print(f"[MetalRTX Studio v0.2] {res.pack_name} ({res.pack_id}) -> {status}")
+        print(f"  Output:    {res.output_dir}")
+        if res.zip_path:
+            print(f"  Archive:   {res.zip_path}")
+        print(f"  Profiles:  {', '.join(res.report['profile_order'])}")
+        print(
+            f"  Sliders:   {len(res.report['sliders_mapped'])} visible / "
+            f"{res.report['options_count']} mapped / "
+            f"{res.report.get('total_options_discovered', res.report['options_count'])} discovered"
+        )
+        print(
+            f"  Passes:    {summ['converted']} converted, {summ['deferred']} deferred to v0.5, {summ['failed']} failed"
+        )
+        print(
+            f"  spirv-opt: {'YES' if tc['spirv_opt_ran'] else 'NO'} "
+            f"({stats['raw_bytes']} B -> {stats['opt_bytes']} B, saved {stats['saved_bytes']} B)"
+        )
+        for p in res.report["passes"]:
+            tag = p["status"].upper()
+            extra = p["reason"] or p["error"] or f"{p['shader_file']} ({p['pixel_format']})"
+            print(f"    [{tag:<9}] {p['name']}: {extra}")
+        if res.validation.errors:
+            print("  Validation errors:")
+            for err in res.validation.errors:
+                print(f"    - {err}")
+
+    return 0 if res.success else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

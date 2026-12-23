@@ -1,0 +1,129 @@
+{
+  "id": "MiniVibrant",
+  "name": "MiniVibrant Java",
+  "author": "MetalRTX Test Fixture",
+  "version": "1.0.0",
+  "format_version": 1,
+  "type": "java_converted",
+  "profiles": {
+    "Low": {
+      "fog_enabled": false,
+      "exposure": 1.0,
+      "fog_strength": 0.0,
+      "vibrance": 0.1,
+      "vignette_amount": 0.05
+    },
+    "Medium": {
+      "fog_enabled": true,
+      "exposure": 1.0,
+      "fog_strength": 0.25,
+      "vibrance": 0.2,
+      "vignette_amount": 0.05
+    },
+    "High": {
+      "fog_enabled": true,
+      "exposure": 1.1,
+      "fog_strength": 0.45,
+      "vibrance": 0.3,
+      "vignette_amount": 0.12
+    },
+    "Ultra": {
+      "fog_enabled": true,
+      "exposure": 1.18,
+      "fog_strength": 0.65,
+      "vibrance": 0.4,
+      "vignette_amount": 0.16
+    }
+  },
+  "options": [
+    {
+      "id": "exposure",
+      "label": "Exposure",
+      "category": "Color",
+      "type": "float",
+      "binding": "uniform",
+      "slot": 0,
+      "hidden": false,
+      "default": 1.1,
+      "min": 0.6,
+      "max": 1.6,
+      "step": 0.08
+    },
+    {
+      "id": "fog_strength",
+      "label": "Atmospheric Fog",
+      "category": "Atmosphere",
+      "type": "float",
+      "binding": "uniform",
+      "slot": 1,
+      "hidden": false,
+      "default": 0.45,
+      "min": 0.0,
+      "max": 0.9,
+      "step": 0.2
+    },
+    {
+      "id": "vibrance",
+      "label": "Color Vibrance",
+      "category": "Color",
+      "type": "float",
+      "binding": "uniform",
+      "slot": 2,
+      "hidden": false,
+      "default": 0.3,
+      "min": 0.0,
+      "max": 0.6,
+      "step": 0.1
+    },
+    {
+      "id": "vignette_amount",
+      "label": "Vignette Strength",
+      "category": "Color",
+      "type": "float",
+      "binding": "uniform",
+      "slot": 3,
+      "hidden": false,
+      "default": 0.12,
+      "min": 0.0,
+      "max": 0.25,
+      "step": 0.04
+    },
+    {
+      "id": "fog_enabled",
+      "label": "Enable Horizon Fog",
+      "category": "Atmosphere",
+      "type": "bool",
+      "binding": "constant",
+      "slot": 0,
+      "hidden": false,
+      "default": true
+    }
+  ],
+  "passes": [
+    {
+      "name": "composite",
+      "shader_file": "shaders/composite.metal",
+      "fragment_function": "mrtx_composite_fs",
+      "scale": 1.0,
+      "inputs": [
+        "colortex0",
+        "depthtex0"
+      ],
+      "output": "colortex0_composite",
+      "pixel_format": "rgba16f",
+      "is_final": false
+    },
+    {
+      "name": "final",
+      "shader_file": "shaders/final.metal",
+      "fragment_function": "mrtx_final_fs",
+      "scale": 1.0,
+      "inputs": [
+        "colortex0_composite"
+      ],
+      "output": "final",
+      "pixel_format": "bgra8",
+      "is_final": true
+    }
+  ]
+}
