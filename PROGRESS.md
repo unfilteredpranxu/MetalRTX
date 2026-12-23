@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 3 — `MetalRTX v0.5.4` + `MetalRTX Studio v0.4.3` (`_mrtx_finite4` + safe math wrappers killing `HAS_NAN`, validated `gbufferProjection`/`ModelView`, `RGBA16Float` HDR `final` + `peak > 20` rolloff, `noisetex`→`noise` LUT + `MRTX_ProceduralNoise256`)
-- **Last updated:** 2026-12-24 (Prompt 020 — `Studio v0.4.3` + `MetalRTX v0.5.4`: `17/17` tests OK in `17.588s`, 5-pack sweep `0` errors / `raw_powr=0`, runtime static audit `PASSED (6 files, 0 errors)`)
+- **Active phase:** Phase 3 — `MetalRTX v0.6.0` + `MetalRTX Studio v0.5.0` (pack-aware `gbufferContract`, `fastMathEnabled=NO` on converted packs, 16-slot lazy `colortex0..15` pool, half-res SS directional shadows, `SEUS-v11` gain normalization, `reinhard_inverse` guard, deep per-MRT `metalrtx_session_log.txt`)
+- **Last updated:** 2026-12-24 (Prompt 021 — `Studio v0.5.0` + `MetalRTX v0.6.0`: `18/18` tests OK in `24.248s`, 5-pack sweep `0` errors + exact `gbufferContract` verified across all 5 packs, runtime static audit `PASSED (6 files, 0 errors)`, `PP=48/Frame=368/Ext=592/Synth=64`)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -291,7 +291,17 @@
 - [x] **`MetalRTX v0.5.4` (`MetalRTX.mm`, `MRTXPackManager.mm`, `MetalRTXShaders.h`, `MetalRTXMenu.mm`):** validated `gbufferProjection`/`gbufferModelView` (70° `near=0.05/far=256.0` + identity fallback), rendered non-native `isFinal` into `MTLPixelFormatRGBA16Float`, widened `Pack Exposure` to `0.01..2.50` + `peak > 20.0` log/ACES rolloff, resolved `noisetex`→`noise` LUT first with `MRTX_ProceduralNoise256` fallback
 - [x] Runtime static audit **PASSED** (`6 files, 0 errors`, `clang++` OK, `0` stale `v0.5.3`, `0` banned tokens, balanced delimiters)
 - [x] Write handoff log `docs/agent_logs/2026-12-24_020_v054_kill_nans_hdr_final_and_noise_lut.md`
-- [ ] Push `main`, re-convert all 5 packs with `Studio v0.4.3`, inject `build/MetalRTX-v0.5.4.ipa`, and verify `Documents/metalrtx_session_log.txt` on iPad A16
+- [x] Push `main`, re-convert all 5 packs with `Studio v0.4.3`, inject `build/MetalRTX-v0.5.4.ipa`, and verify `Documents/metalrtx_session_log.txt` on iPad A16 — revealed `fastMathEnabled=YES` stripping `isfinite()`, `SEUS-R` `C1.g=0` cave silhouette, `MakeUp` `colortex1` overwrite, `photon` `colortex8..15` aliasing & `reinhard_inverse` `Inf`, and `SEUS-v11` pre-clamp blowout; fixed in Prompt 021 (`v0.6.0` + `Studio v0.5.0`)
+
+### Prompt 021 — `MetalRTX v0.6.0` & `Studio v0.5.0` (Pack-Aware `gbufferContract`, 16-Slot Pool, `fastMath=NO`, SS Shadows & Deep Per-MRT Probe)
+
+- [x] **Phase 0 Deep Inspection:** read real `gbuffers_terrain`/`deferred`/`composite`/`final` sources across all 5 packs in `~/Downloads/` (`Complementary`, `SEUS-R`, `MakeUp`, `SEUS-v11`, `photon-src`) and recorded exact root causes in log 021
+- [x] **`Studio v0.5.0`:** created `studio/converter/gbuffer_analyzer.py` emitting verified `gbufferContract` (`MakeUp` `scene=1`, `Complementary` `norm=4/lm=6`, `SEUS-R` `lm=1 rg/norm=2 oct/mat=3`, `SEUS-v11` `lm=1 gb/recExp=0.9`, `photon` `norm=1 oct/lm=2`), added `_mrtx_log`/`_mrtx_log2`/`_mrtx_acos`/`_mrtx_asin`, `reinhard_inverse` denom guard, `SEUS-v11` `tone_gain_normalized`, and default `--runtime-target v0.6`; **`18/18` tests OK** (`24.248s`), 5-pack sweep `0` errors
+- [x] **`MetalRTX v0.6.0`:** disabled fast-math on converted packs (`opts.fastMathEnabled = NO`), expanded lazy pool to 16 slots (`colortex0..15`), added `MRTXSynthGBufferUniforms` (`64 B`), pack-aware 4-MRT `mrtx_synth_gbuffer_frag` (real outdoor skylight + unique `synthDiscardTex` sink), half-res `mrtx_synth_shadow_frag` + `SS Shadows` toggle, `Dimension Override` (`Auto/OW/Nether/End`), and `MetalRTXMenuApplyPackDefaults`
+- [x] **Deep Diagnostic Probe (`metalrtx_session_log.txt`):** `[DEPTH_PROBE]` (`depth2d` + `R32F`), `[UNIFORMS_FULL]`, `[BIND]` (inputs + MRT outputs + formats), `16×12` per-MRT `[PROBE]` (`avgRGBA`, `skyRGB`, `terrRGB`, `quadLuma`, `nan`/`inf`/`neg`, auto-flags), and `[POST_COPY]` matching `mrtx_copy_fs`
+- [x] Runtime static audit **PASSED** (`6 files, 0 errors`, `clang++` OK, `PP=48 Frame=368 Ext=592 Synth=64`, `0` stale `v0.5.4`, `0` banned tokens, balanced delimiters)
+- [x] Write handoff log `docs/agent_logs/2026-12-24_021_v060_pack_gbuffer_16slot_ss_shadows_ultimate_log.md`
+- [ ] Push `main`, re-convert all 5 packs with `Studio v0.5.0` (`--runtime-target v0.6`), inject `build/MetalRTX-v0.6.0.ipa`, and verify `Documents/metalrtx_session_log.txt` on iPad A16
 
 - [ ] Frame graph core with strict memoryless (`MTLStorageModeMemoryless`) vs private (`MTLStorageModePrivate`) texture policy
 - [ ] G-buffer pass
@@ -326,6 +336,6 @@
 
 ## Exact Next Step
 
-**Review & push `main` to build `MetalRTX v0.5.4` and retest all 5 packs on iPad A16:**
-1. After review, run `git push origin main` — `build-runtime` builds `MetalRTX.dylib` **`v0.5.4`** and `verify-studio-tests` runs `17/17` tests + 5-family conversions on `ubuntu-latest`.
-2. Re-convert all 5 packs with **`Studio v0.4.3`** (`_mrtx_finite4`, `_mrtx_powr`, `_mrtx_sqrt`, `_mrtx_norm`, `MakeUp` `exposure=1.0`), inject `build/MetalRTX-v0.5.4.ipa`, transfer via **LocalSend → LiveContainer**, and confirm `OK` across all passes in `Documents/metalrtx_session_log.txt`.
+**Review & push `main` to build `MetalRTX v0.6.0` and retest all 5 packs on iPad A16:**
+1. After review, run `git push origin main` — `build-runtime` builds `MetalRTX.dylib` **`v0.6.0`** and `verify-studio-tests` runs `18/18` tests + 5-family conversions on `ubuntu-latest`.
+2. Re-convert all 5 packs with **`Studio v0.5.0`** (`--runtime-target v0.6`), inject `build/MetalRTX-v0.6.0.ipa`, transfer via **LocalSend → LiveContainer**, and inspect `[DEPTH_PROBE]`, `[UNIFORMS_FULL]`, per-MRT `[PROBE]`, and `[POST_COPY]` in `Documents/metalrtx_session_log.txt`.

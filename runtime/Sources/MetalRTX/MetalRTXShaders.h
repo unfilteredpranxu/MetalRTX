@@ -3,7 +3,7 @@
 
 #include <cstdint>
 
-// Embedded Metal Shading Language (MSL) pipelines for MetalRTX v0.5.4.
+// Embedded Metal Shading Language (MSL) pipelines for MetalRTX v0.6.0.
 // Compiled once on-device via newLibraryWithSource: and cached in MTLBinaryArchive.
 // Strictly TBDR-friendly: full-screen triangle, zero ShaderWrite compute barriers,
 // zero raw blit-to-drawable, all working textures are Private (RenderTarget | ShaderRead).
@@ -48,7 +48,7 @@ struct MRTXFrameUniforms {
 static_assert(sizeof(MRTXFrameUniforms) == 368, "MRTXFrameUniforms must stay 368 bytes");
 
 // Extended live lighting, weather, and camera matrix block bound at [[buffer(1)]]
-// for MetalRTX v0.5.4 shaders (leaves [[buffer(0)]] 368-byte ABI untouched).
+// for MetalRTX v0.6.0 shaders (leaves [[buffer(0)]] 368-byte ABI untouched).
 struct MRTXExtendedUniforms {
     float gbufferProjection[16];
     float gbufferProjectionInverse[16];
@@ -84,6 +84,27 @@ struct MRTXExtendedUniforms {
     uint32_t frameCounter;
 };
 static_assert(sizeof(MRTXExtendedUniforms) == 592, "MRTXExtendedUniforms must stay 592 bytes");
+
+// Pack-aware synthetic G-buffer & screen-space directional shadow uniforms (64 bytes).
+struct MRTXSynthGBufferUniforms {
+    float texelSizeX;
+    float texelSizeY;
+    float isDepthReversed;
+    float nearPlane;
+    float farPlane;
+    float skyLightLevel;
+    float blockLightLevel;
+    float ssShadowsEnabled;
+    float sunViewX;
+    float sunViewY;
+    float sunViewZ;
+    float _pad0;
+    int32_t lightmapChannelsMode; // 0=rg, 1=gb, 2=ba, 3=a
+    int32_t normalEncodingMode;   // 0=view_01, 1=world_01, 2=octahedral
+    int32_t dimensionId;          // 0=Overworld, -1=Nether, 1=End
+    float _pad1;
+};
+static_assert(sizeof(MRTXSynthGBufferUniforms) == 64, "MRTXSynthGBufferUniforms must stay 64 bytes");
 
 static const char *const kPostProcessMSL = R"MSL(
 #include <metal_stdlib>
@@ -261,10 +282,16 @@ fragment float4 mrtx_copy_fs(
     return float4(safeFinalRGB(c), 1.0);
 }
 
-// 1-frame GPU diagnostic pixel probe kernel (reads center + 4 quadrants into a Shared buffer).
-// Uses access::read (zero sampler needed, works on BGRA8Unorm, RGBA16Float, R32Float).
+// Deep 1-frame GPU diagnostic pixel probe kernel (16x12 stratified grid across screen).
+// Outputs 7 float4s per checkpoint index:
+//   [0] avgRGBA, [1] minRGBA, [2] maxRGBA,
+//   [3] (skyAvgR, skyAvgG, skyAvgB, skyCount),
+//   [4] (terrAvgR, terrAvgG, terrAvgB, terrCount),
+//   [5] (nanCount, infCount, negCount, validCount),
+//   [6] (quadLumaTL, quadLumaTR, quadLumaBL, quadLumaBR).
 kernel void mrtx_probe_cs(
     texture2d<float, access::read> srcTex [[texture(0)]],
+    depth2d<float, access::read> depthTex [[texture(1)]],
     device float4 *outSamples [[buffer(0)]],
     constant uint &baseIndex [[buffer(1)]],
     uint tid [[thread_position_in_grid]]
@@ -272,41 +299,267 @@ kernel void mrtx_probe_cs(
     if (tid != 0u) return;
     uint w = max(srcTex.get_width(), 1u);
     uint h = max(srcTex.get_height(), 1u);
-    const float2 uvs[5] = {
-        float2(0.50, 0.50),
-        float2(0.25, 0.25),
-        float2(0.75, 0.25),
-        float2(0.25, 0.75),
-        float2(0.75, 0.75)
-    };
-    uint offset = baseIndex * 5u;
-    for (uint i = 0u; i < 5u; ++i) {
-        uint2 coord = uint2(
-            clamp(uint(uvs[i].x * float(w)), 0u, w - 1u),
-            clamp(uint(uvs[i].y * float(h)), 0u, h - 1u)
-        );
-        outSamples[offset + i] = srcTex.read(coord);
+    uint dw = max(depthTex.get_width(), 1u);
+    uint dh = max(depthTex.get_height(), 1u);
+
+    float4 sumAll = float4(0.0);
+    float4 minAll = float4(1e30);
+    float4 maxAll = float4(-1e30);
+    float3 sumSky = float3(0.0);
+    float3 sumTerr = float3(0.0);
+    float skyCnt = 0.0;
+    float terrCnt = 0.0;
+    float nanCnt = 0.0;
+    float infCnt = 0.0;
+    float negCnt = 0.0;
+    float validCnt = 0.0;
+    float4 quadSum = float4(0.0);
+    float4 quadCnt = float4(0.0);
+
+    const uint gx = 16u;
+    const uint gy = 12u;
+    for (uint iy = 0u; iy < gy; ++iy) {
+        float v = (float(iy) + 0.5) / float(gy);
+        for (uint ix = 0u; ix < gx; ++ix) {
+            float u = (float(ix) + 0.5) / float(gx);
+            uint2 coord = uint2(min(uint(u * float(w)), w - 1u), min(uint(v * float(h)), h - 1u));
+            uint2 dcoord = uint2(min(uint(u * float(dw)), dw - 1u), min(uint(v * float(dh)), dh - 1u));
+            float4 px = srcTex.read(coord);
+            float d = depthTex.read(dcoord);
+
+            bool hasBad = false;
+            for (uint c = 0u; c < 4u; ++c) {
+                float val = px[c];
+                if (isnan(val)) { nanCnt += 1.0; hasBad = true; }
+                else if (isinf(val)) { infCnt += 1.0; hasBad = true; }
+                else if (c < 3u && val < -1e-4) { negCnt += 1.0; }
+            }
+            if (!hasBad) {
+                sumAll += px;
+                minAll = min(minAll, px);
+                maxAll = max(maxAll, px);
+                validCnt += 1.0;
+                float lum = dot(px.rgb, float3(0.2126, 0.7152, 0.0722));
+                uint qi = (v >= 0.5 ? 2u : 0u) + (u >= 0.5 ? 1u : 0u);
+                quadSum[qi] += lum;
+                quadCnt[qi] += 1.0;
+                if (d >= 0.9995) {
+                    sumSky += px.rgb;
+                    skyCnt += 1.0;
+                } else {
+                    sumTerr += px.rgb;
+                    terrCnt += 1.0;
+                }
+            }
+        }
+    }
+
+    uint offset = baseIndex * 7u;
+    if (validCnt > 0.0) {
+        outSamples[offset + 0u] = sumAll / validCnt;
+        outSamples[offset + 1u] = minAll;
+        outSamples[offset + 2u] = maxAll;
+    } else {
+        outSamples[offset + 0u] = float4(0.0);
+        outSamples[offset + 1u] = float4(0.0);
+        outSamples[offset + 2u] = float4(0.0);
+    }
+    outSamples[offset + 3u] = float4(skyCnt > 0.0 ? (sumSky / skyCnt) : float3(0.0), skyCnt);
+    outSamples[offset + 4u] = float4(terrCnt > 0.0 ? (sumTerr / terrCnt) : float3(0.0), terrCnt);
+    outSamples[offset + 5u] = float4(nanCnt, infCnt, negCnt, validCnt);
+    outSamples[offset + 6u] = float4(
+        quadCnt.x > 0.0 ? (quadSum.x / quadCnt.x) : 0.0,
+        quadCnt.y > 0.0 ? (quadSum.y / quadCnt.y) : 0.0,
+        quadCnt.z > 0.0 ? (quadSum.z / quadCnt.z) : 0.0,
+        quadCnt.w > 0.0 ? (quadSum.w / quadCnt.w) : 0.0
+    );
+}
+
+// Depth buffer probe kernel for [DEPTH_PROBE]: reports (min, max, avg, skyPct) and (terrPct, zeroPct, total, 0).
+kernel void mrtx_depth_probe_cs(
+    depth2d<float, access::read> depthTex [[texture(0)]],
+    device float4 *outData [[buffer(0)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    if (tid != 0u) return;
+    uint w = max(depthTex.get_width(), 1u);
+    uint h = max(depthTex.get_height(), 1u);
+    float minD = 1e30;
+    float maxD = -1e30;
+    float sumD = 0.0;
+    float skyCnt = 0.0;
+    float terrCnt = 0.0;
+    float zeroCnt = 0.0;
+    float total = 0.0;
+    const uint gx = 16u;
+    const uint gy = 12u;
+    for (uint iy = 0u; iy < gy; ++iy) {
+        float v = (float(iy) + 0.5) / float(gy);
+        for (uint ix = 0u; ix < gx; ++ix) {
+            float u = (float(ix) + 0.5) / float(gx);
+            uint2 coord = uint2(min(uint(u * float(w)), w - 1u), min(uint(v * float(h)), h - 1u));
+            float d = depthTex.read(coord);
+            if (isfinite(d)) {
+                minD = min(minD, d);
+                maxD = max(maxD, d);
+                sumD += d;
+                if (d >= 0.9995) skyCnt += 1.0;
+                else terrCnt += 1.0;
+                if (d <= 0.0001) zeroCnt += 1.0;
+                total += 1.0;
+            }
+        }
+    }
+    if (total > 0.0) {
+        outData[0] = float4(minD, maxD, sumD / total, 100.0 * skyCnt / total);
+        outData[1] = float4(100.0 * terrCnt / total, 100.0 * zeroCnt / total, total, 0.0);
+    } else {
+        outData[0] = float4(0.0);
+        outData[1] = float4(0.0);
     }
 }
 
-struct SynthGBufferOut {
-    float4 colortex0 [[color(0)]]; // sanitized live scene color (NaN/Inf clamped, alpha = 1.0)
-    float4 colortex1 [[color(1)]]; // gdepth: (linearDepthNorm, emissiveMask, skyMask, daylightAO = 1.0)
-    float4 colortex2 [[color(2)]]; // gnormal: unit-length view-space normal * 0.5 + 0.5 (alpha = 1.0)
+// Same [DEPTH_PROBE] kernel for R32Float texture2d (MRTX_OpaqueDepth).
+kernel void mrtx_tex_depth_probe_cs(
+    texture2d<float, access::read> depthTex [[texture(0)]],
+    device float4 *outData [[buffer(0)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    if (tid != 0u) return;
+    uint w = max(depthTex.get_width(), 1u);
+    uint h = max(depthTex.get_height(), 1u);
+    float minD = 1e30;
+    float maxD = -1e30;
+    float sumD = 0.0;
+    float skyCnt = 0.0;
+    float terrCnt = 0.0;
+    float zeroCnt = 0.0;
+    float total = 0.0;
+    const uint gx = 16u;
+    const uint gy = 12u;
+    for (uint iy = 0u; iy < gy; ++iy) {
+        float v = (float(iy) + 0.5) / float(gy);
+        for (uint ix = 0u; ix < gx; ++ix) {
+            float u = (float(ix) + 0.5) / float(gx);
+            uint2 coord = uint2(min(uint(u * float(w)), w - 1u), min(uint(v * float(h)), h - 1u));
+            float d = depthTex.read(coord).r;
+            if (isfinite(d)) {
+                minD = min(minD, d);
+                maxD = max(maxD, d);
+                sumD += d;
+                if (d >= 0.9995) skyCnt += 1.0;
+                else terrCnt += 1.0;
+                if (d <= 0.0001) zeroCnt += 1.0;
+                total += 1.0;
+            }
+        }
+    }
+    if (total > 0.0) {
+        outData[0] = float4(minD, maxD, sumD / total, 100.0 * skyCnt / total);
+        outData[1] = float4(100.0 * terrCnt / total, 100.0 * zeroCnt / total, total, 0.0);
+    } else {
+        outData[0] = float4(0.0);
+        outData[1] = float4(0.0);
+    }
+}
+
+struct MRTXSynthGBufferUniforms {
+    float2 texelSize;
+    float isDepthReversed;
+    float nearPlane;
+    float farPlane;
+    float skyLightLevel;
+    float blockLightLevel;
+    float ssShadowsEnabled;
+    float sunViewX;
+    float sunViewY;
+    float sunViewZ;
+    float _pad0;
+    int lightmapChannelsMode;
+    int normalEncodingMode;
+    int dimensionId;
+    float _pad1;
 };
 
-// Built-in synthetic G-buffer pre-pass for converted Java packs reading colortex1/colortex2/colortex3.
-// Guarantees smooth, unit-length, NaN-free normals so shaders never evaluate normalize(vec3(0.0)).
+static inline float2 mrtxEncodeOctahedral(float3 n) {
+    float sum = abs(n.x) + abs(n.y) + abs(n.z);
+    float3 p = (sum > 1e-6) ? (n / sum) : float3(0.0, 0.0, 1.0);
+    float2 enc = (p.z >= 0.0) ? p.xy : ((1.0 - abs(p.yx)) * select(float2(-1.0), float2(1.0), p.xy >= 0.0));
+    return clamp(enc * 0.5 + 0.5, 0.0, 1.0);
+}
+
+// Lightweight half-res Screen-Space Directional Shadow raymarcher (10 steps with noise jitter).
+fragment float4 mrtx_synth_shadow_frag(
+    FullscreenOut in [[stage_in]],
+    depth2d<float> depthTex0 [[texture(0)]],
+    texture2d<float> noiseTex [[texture(1)]],
+    sampler nearSamp [[sampler(1)]],
+    constant MRTXSynthGBufferUniforms &su [[buffer(0)]]
+) {
+    float2 uvC = clamp(in.uv, 0.0, 1.0);
+    float dC = depthTex0.sample(nearSamp, uvC);
+    float nC = clamp(normalizeDepth(dC, su.isDepthReversed), 0.0, 1.0);
+    if (su.ssShadowsEnabled < 0.5 || nC >= 0.9995 || su.dimensionId != 0) {
+        return float4(1.0, 1.0, 1.0, 1.0);
+    }
+
+    float zC = linearizeDepth(nC, su.nearPlane, su.farPlane);
+    float3 pC = reconstructViewPos(uvC, dC, su.isDepthReversed, su.nearPlane, su.farPlane, max(su.texelSize, float2(1e-5)));
+    float3 sunDir = float3(su.sunViewX, su.sunViewY, su.sunViewZ);
+    float sLenSq = dot(sunDir, sunDir);
+    sunDir = (sLenSq > 1e-6) ? (sunDir * rsqrt(sLenSq)) : float3(0.35, 0.78, 0.52);
+
+    float2 jitterUV = fract(uvC * (1.0 / max(su.texelSize * 256.0, float2(1e-4))));
+    float jitter = noiseTex.sample(nearSamp, jitterUV).r;
+
+    float2 rayDirUV = float2(sunDir.x, -sunDir.y) * 0.065;
+    float rayLen = max(length(rayDirUV), 1e-4);
+    rayDirUV = (rayDirUV / rayLen) * min(rayLen, 0.08);
+    float stepZ = sunDir.z * 0.55;
+
+    float occlusion = 0.0;
+    const int kSteps = 10;
+    for (int i = 1; i <= kSteps; ++i) {
+        float t = (float(i) - 0.5 + jitter * 0.65) / float(kSteps);
+        float2 suv = uvC + rayDirUV * t;
+        if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) break;
+        float sd = depthTex0.sample(nearSamp, suv);
+        float sn = clamp(normalizeDepth(sd, su.isDepthReversed), 0.0, 1.0);
+        if (sn >= 0.9995) continue;
+        float sz = linearizeDepth(sn, su.nearPlane, su.farPlane);
+        float expectedZ = zC + stepZ * (t * 6.0);
+        float diff = expectedZ - sz;
+        if (diff > 0.08 && diff < (1.2 + zC * 0.08)) {
+            occlusion += (1.0 - t * 0.45);
+        }
+    }
+    (void)pC;
+    float shadow = clamp(1.0 - (occlusion / float(kSteps)) * 0.85, 0.35, 1.0);
+    return float4(shadow, shadow, shadow, 1.0);
+}
+
+struct SynthGBufferOut {
+    float4 outScene    [[color(0)]]; // mapped dynamically to colortex[sceneColorSlot]
+    float4 outLightmap [[color(1)]]; // mapped dynamically to colortex[lightmapSlot]
+    float4 outNormal   [[color(2)]]; // mapped dynamically to colortex[normalSlot]
+    float4 outMaterial [[color(3)]]; // mapped dynamically to colortex[materialSlot]
+};
+
+// Pack-aware synthetic G-buffer pre-pass (v0.6.0).
+// Writes real live scene color into sceneColorSlot, real outdoor skylight + blocklight into
+// lightmapSlot/lightmapChannels, smooth reconstructed view/world/octahedral normals into normalSlot,
+// and sky/terrain material mask into materialSlot.
 fragment SynthGBufferOut mrtx_synth_gbuffer_frag(
     FullscreenOut in [[stage_in]],
     texture2d<float> colorTex [[texture(0)]],
     depth2d<float> depthTex0 [[texture(1)]],
     texture2d<float> depthTex1 [[texture(2)]],
+    texture2d<float> ssShadowTex [[texture(3)]],
     sampler linSamp [[sampler(0)]],
     sampler nearSamp [[sampler(1)]],
-    constant PostProcessUniforms &u [[buffer(0)]]
+    constant MRTXSynthGBufferUniforms &su [[buffer(0)]]
 ) {
-    float2 t = max(u.texelSize, float2(1e-5));
+    float2 t = max(su.texelSize, float2(1e-5));
     float2 uvC = clamp(in.uv, 0.0, 1.0);
     float3 rawCol = colorTex.sample(linSamp, uvC).rgb;
     float3 cleanCol = float3(
@@ -321,29 +574,32 @@ fragment SynthGBufferOut mrtx_synth_gbuffer_frag(
     float dU = depthTex0.sample(nearSamp, clamp(uvC + float2(0.0, -t.y), 0.0, 1.0));
     float dD = depthTex0.sample(nearSamp, clamp(uvC + float2(0.0,  t.y), 0.0, 1.0));
 
-    float nC = clamp(normalizeDepth(dC, u.isDepthReversed), 0.0, 1.0);
-    float nOpaque = clamp(normalizeDepth(depthTex1.sample(nearSamp, uvC).r, u.isDepthReversed), 0.0, 1.0);
-    bool isSky = (nC >= 0.999995);
+    float nC = clamp(normalizeDepth(dC, su.isDepthReversed), 0.0, 1.0);
+    float nOpaque = clamp(normalizeDepth(depthTex1.sample(nearSamp, uvC).r, su.isDepthReversed), 0.0, 1.0);
+    bool isSky = (nC >= 0.9995);
 
-    float zC = linearizeDepth(nC, u.nearPlane, u.farPlane);
-    float zOpaque = linearizeDepth(nOpaque, u.nearPlane, u.farPlane);
-    float linearNorm = isSky ? 1.0 : clamp(zC / max(u.farPlane, 1.0), 0.0, 1.0);
+    float zC = linearizeDepth(nC, su.nearPlane, su.farPlane);
+    float zOpaque = linearizeDepth(nOpaque, su.nearPlane, su.farPlane);
+    float waterMask = (!isSky && nOpaque > nC && (zOpaque - zC) > 0.04) ? 1.0 : 0.0;
 
-    // Emissive / bright-source mask (torches, lava, glowstone, lanterns).
     float3 linCol = srgbToLinear(cleanCol);
     float lum = luminance(linCol);
     float warmth = clamp((linCol.r - linCol.b) * 1.4, 0.0, 1.0);
     float emissive = isSky ? 0.0 : clamp(smoothstep(0.62, 1.15, lum) * (0.45 + 0.55 * warmth), 0.0, 1.0);
-    float skyMask = isSky ? 1.0 : 0.0;
-    (void)nOpaque;
-    (void)zOpaque;
+
+    // Subtle screen-space directional sun contact shading on non-sky, non-emissive terrain.
+    float ssShadow = (su.ssShadowsEnabled > 0.5 && !isSky && su.dimensionId == 0)
+        ? clamp(ssShadowTex.sample(linSamp, uvC).r, 0.35, 1.0)
+        : 1.0;
+    float shadowGain = mix(1.0, mix(0.76, 1.0, ssShadow), 1.0 - emissive);
+    float3 shadedCol = cleanCol * shadowGain;
 
     // 4-tap closer-derivative view-space normal with strict zero-length NaN guard.
-    float3 pC = reconstructViewPos(uvC, dC, u.isDepthReversed, u.nearPlane, u.farPlane, t);
-    float3 pL = reconstructViewPos(clamp(uvC + float2(-t.x, 0.0), 0.0, 1.0), dL, u.isDepthReversed, u.nearPlane, u.farPlane, t);
-    float3 pR = reconstructViewPos(clamp(uvC + float2( t.x, 0.0), 0.0, 1.0), dR, u.isDepthReversed, u.nearPlane, u.farPlane, t);
-    float3 pU = reconstructViewPos(clamp(uvC + float2(0.0, -t.y), 0.0, 1.0), dU, u.isDepthReversed, u.nearPlane, u.farPlane, t);
-    float3 pD = reconstructViewPos(clamp(uvC + float2(0.0,  t.y), 0.0, 1.0), dD, u.isDepthReversed, u.nearPlane, u.farPlane, t);
+    float3 pC = reconstructViewPos(uvC, dC, su.isDepthReversed, su.nearPlane, su.farPlane, t);
+    float3 pL = reconstructViewPos(clamp(uvC + float2(-t.x, 0.0), 0.0, 1.0), dL, su.isDepthReversed, su.nearPlane, su.farPlane, t);
+    float3 pR = reconstructViewPos(clamp(uvC + float2( t.x, 0.0), 0.0, 1.0), dR, su.isDepthReversed, su.nearPlane, su.farPlane, t);
+    float3 pU = reconstructViewPos(clamp(uvC + float2(0.0, -t.y), 0.0, 1.0), dU, su.isDepthReversed, su.nearPlane, su.farPlane, t);
+    float3 pD = reconstructViewPos(clamp(uvC + float2(0.0,  t.y), 0.0, 1.0), dD, su.isDepthReversed, su.nearPlane, su.farPlane, t);
 
     float3 dX = (abs(pR.z - pC.z) < abs(pC.z - pL.z)) ? (pR - pC) : (pC - pL);
     float3 dY = (abs(pD.z - pC.z) < abs(pC.z - pU.z)) ? (pD - pC) : (pC - pU);
@@ -353,11 +609,40 @@ fragment SynthGBufferOut mrtx_synth_gbuffer_frag(
         ? float3(0.0, 0.0, -1.0)
         : (rawN * rsqrt(lenSq));
 
+    // Real outdoor skylight + blocklight modulated by ssShadow & emissives.
+    float sl = isSky ? 1.0 : clamp(su.skyLightLevel * mix(0.82, 1.0, ssShadow), 0.08, 1.0);
+    float bl = isSky ? 0.0 : clamp(max(su.blockLightLevel, emissive), 0.0, 1.0);
+
+    float4 lmOut;
+    if (su.lightmapChannelsMode == 1) {
+        // "gb" (SEUS-v11: .r=matID, .g=blockLight, .b=skyLight, .a=1.0)
+        lmOut = float4(isSky ? 1.0 : 0.0, bl, sl, 1.0);
+    } else if (su.lightmapChannelsMode == 2) {
+        // "ba" (Complementary: .r=smoothness, .g=materialMask, .b=skyLightFactor, .a=1.0)
+        lmOut = float4(waterMask * 0.8, 0.0, sl, 1.0);
+    } else if (su.lightmapChannelsMode == 3) {
+        // "a"
+        lmOut = float4(emissive, bl, waterMask, sl);
+    } else {
+        // "rg" (SEUS-Renewed: .r=torch/blockLight, .g=skyLight, .b=emissive, .a=parallaxShadow)
+        lmOut = float4(bl, sl, emissive, ssShadow);
+    }
+
+    float4 normOut;
+    if (su.normalEncodingMode == 2) {
+        float2 oct = mrtxEncodeOctahedral(safeN);
+        normOut = float4(oct.x, oct.y, bl, 1.0);
+    } else {
+        normOut = float4(safeN * 0.5 + 0.5, 1.0);
+    }
+
+    float4 matOut = float4(waterMask * 0.8, 0.0, isSky ? 1.0 : 0.0, 1.0);
+
     SynthGBufferOut out;
-    out.colortex0 = float4(cleanCol, 1.0);
-    // .w = 1.0 provides a valid non-zero daylight/AO baseline so Java deferred lighting never multiplies albedo by 0.0.
-    out.colortex1 = float4(linearNorm, emissive, skyMask, 1.0);
-    out.colortex2 = float4(safeN * 0.5 + 0.5, 1.0);
+    out.outScene = float4(shadedCol, 1.0);
+    out.outLightmap = lmOut;
+    out.outNormal = normOut;
+    out.outMaterial = matOut;
     return out;
 }
 

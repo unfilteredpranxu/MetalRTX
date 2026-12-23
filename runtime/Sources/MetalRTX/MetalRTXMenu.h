@@ -20,7 +20,9 @@ typedef struct MetalRTXSettingsSnapshot {
     int weatherOverride;      // 0=Auto, 1=Clear, 2=Rain, 3=Storm
     int timeOverride;         // 0=Auto, 1=Noon, 2=Sunset, 3=Night
     float packExposureGain;   // 0.01 - 2.50 (default 1.00, converted .mclpack packs)
-    BOOL packSoftTonemap;     // default YES (Reinhard rolloff for HDR converted packs)
+    BOOL packSoftTonemap;     // default YES (ACES shoulder / log rolloff for HDR converted packs)
+    BOOL ssShadowsEnabled;    // default YES (half-res screen-space directional contact shadows)
+    int dimensionOverride;    // 0=Auto, 1=Overworld, 2=Nether, 3=End
 } MetalRTXSettingsSnapshot;
 
 typedef void (*MetalRTXDumpCallback)(void);
@@ -32,10 +34,13 @@ void MetalRTXMenuLoadSettings(void);
 /// Snapshot current settings (lock-protected, safe from render thread).
 MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void);
 
-/// Install the draggable "MRTX · FPS" pill and lightweight v0.5.4 panel.
+/// Install the draggable "MRTX · FPS" pill and lightweight v0.6.0 panel.
 void MetalRTXMenuInstallWithRetry(int remainingAttempts,
                                   MetalRTXDumpCallback dumpCallback,
                                   MetalRTXDeviceCallback deviceCallback);
+
+/// Auto-apply a pack's recommended exposure/tonemap on first selection (thread-safe).
+void MetalRTXMenuApplyPackDefaults(NSString *packId, float exposure, BOOL softTonemap);
 
 /// Update the live FPS readout inside the pill (safe from any thread; throttled to ~2 Hz).
 void MetalRTXMenuNotifyFramePresented(void);

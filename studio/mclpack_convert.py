@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MetalRTX Studio v0.4.3 CLI — Convert Iris/OptiFine Java shader packs to native .mclpack bundles."""
+"""MetalRTX Studio v0.5.0 CLI — Convert Iris/OptiFine Java shader packs to native .mclpack bundles."""
 
 from __future__ import annotations
 
@@ -34,9 +34,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--runtime-target",
-        default="v0.5",
-        choices=["v0.5", "v0.4"],
-        help="Target MetalRTX runtime contract: v0.5 (native MRT + LUT metadata) or v0.4 (compat)",
+        default="v0.6",
+        choices=["v0.6", "v0.5", "v0.4"],
+        help="Target MetalRTX runtime contract: v0.6 (G-buffer contract + 16 MRT + LUTs), v0.5 (8 MRT), or v0.4 (compat)",
     )
     parser.add_argument("--no-sampler3d-fallback", action="store_true", help="Disable 2D fallback shim for sampler3D LUTs")
     parser.add_argument("--no-auto-repair", action="store_true", help="Disable deterministic GLSL auto-repair loop")
@@ -77,7 +77,7 @@ def main(argv: list[str] | None = None) -> int:
         tc = res.report["toolchain"]
         stats = res.report["spirv_stats"]
         status = res.report["status"]
-        print(f"[MetalRTX Studio v0.4.3] {res.pack_name} ({res.pack_id}) -> {status}")
+        print(f"[MetalRTX Studio v0.5.0] {res.pack_name} ({res.pack_id}) -> {status}")
         print(f"  Output:    {res.output_dir}")
         if res.zip_path:
             print(f"  Archive:   {res.zip_path}")

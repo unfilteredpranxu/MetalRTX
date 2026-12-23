@@ -742,7 +742,7 @@ def patch_fragment_pass(
     drawbuffers = _parse_drawbuffers(raw_src)
     output_targets = [f"colortex{idx}" for idx in drawbuffers[:MAX_METAL_COLOR_ATTACHMENTS]]
     if len(drawbuffers) > 1:
-        if runtime_target == "v0.5":
+        if runtime_target in ("v0.5", "v0.6"):
             compat_tags.append("mrt_v05_native")
         else:
             compat_tags.append("mrt_single_attachment")
@@ -1037,6 +1037,25 @@ def patch_fragment_pass(
     if re.search(r"\bgl_FragCoord\b", _strip_comments_keep_newlines(body)):
         compat_tags.append("gl_fragcoord_remapped")
 
+    # General safety fix 1: clamp reinhard_inverse(rgb) denominator so rgb >= 1.0 never yields Inf -> black.
+    body = re.sub(
+        r"\breturn\s+([A-Za-z_][A-Za-z0-9_]*)\s*/\s*\(\s*1\.0f?\s*-\s*\1\s*\)\s*;",
+        lambda rm: f"return {rm.group(1)} / max(1.0 - {rm.group(1)}, vec3(1e-3));",
+        body,
+    )
+
+    # General safety fix 2: normalize hardcoded legacy desktop HDR multipliers inside final.fsh
+    # (e.g., SEUS-v11 CalculateExposure *= 350.0 followed by *= 50.0 * BRIGHTNESS_LEVEL) when
+    # Bedrock supplies sRGB [0..1] rather than HDR radiance pre-attenuated by gbuffers_*.
+    if pass_name.lower() == "final" and "CalculateExposure" in body and re.search(r"\*=?\s*50\.0\s*\*", body):
+        if "tone_gain_normalized" not in compat_tags:
+            compat_tags.append("tone_gain_normalized")
+        body = re.sub(r"(\bcolor(?:\.rgb)?\s*\*=\s*)350\.0f?\s*;", r"\g<1>1.0;", body)
+        body = re.sub(r"(\bcolor(?:\.rgb)?\s*\*=\s*)50\.0f?(\s*\*)", r"\g<1>1.5\g<2>", body)
+        warnings.append(
+            "Normalized legacy desktop-HDR pre-tonemap gain (350x / 50x -> 1.0x / 1.5x) for sRGB Bedrock scene input."
+        )
+
     # Map varyings: texcoord (vec2 OR vec4) -> layout(location = 0) in vec2 <name>; extras -> deduplicated fallback globals.
     in_decls: list[str] = []
     fallback_globals: list[str] = []
@@ -1137,7 +1156,7 @@ def patch_fragment_pass(
     for idx in sorted(out_slots.keys()):
         out_decls.append(f"layout(location = {idx}) out vec4 {out_slots[idx]};")
     if any(idx > 0 for idx in out_slots):
-        if runtime_target == "v0.5":
+        if runtime_target in ("v0.5", "v0.6"):
             if "mrt_v05_native" not in compat_tags:
                 compat_tags.append("mrt_v05_native")
         else:
@@ -1397,7 +1416,7 @@ def patch_fragment_pass(
     # Assemble final Vulkan GLSL 450 source.
     header_parts: list[str] = [
         "#version 450",
-        f"// Patched by MetalRTX Studio v0.4.3 (pass: {pass_name}, source GLSL: {source_version}, target: {runtime_target})",
+        f"// Patched by MetalRTX Studio v0.5.0 (pass: {pass_name}, source GLSL: {source_version}, target: {runtime_target})",
         "",
         "// Standard Iris / OptiFine built-in preprocessor macros",
         "#ifndef MC_VERSION",

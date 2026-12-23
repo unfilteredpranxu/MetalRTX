@@ -21,8 +21,19 @@ void MRTXSessionLogAppend(NSString *text);
 }
 #endif
 
-// Universal Native Metal `.mclpack` Loader, MRT Ping-Pong Pool, LUT Loader & Async Compiler (v0.5.4).
+// Universal Native Metal `.mclpack` Loader, 16-Slot MRT Ping-Pong Pool, LUT Loader & Async Compiler (v0.6.0).
 // ARC-safety rule: NO @property names starting with copy/new/alloc/mutableCopy + [A-Z].
+
+@interface MRTXGBufferContract : NSObject
+@property (nonatomic, assign) NSInteger sceneColorSlot;      // 0..15 (e.g. 1 for MakeUp-UltraFast)
+@property (nonatomic, assign) NSInteger normalSlot;          // 0..15
+@property (nonatomic, strong) NSString *normalEncoding;      // "view_01" | "world_01" | "octahedral"
+@property (nonatomic, assign) NSInteger lightmapSlot;        // 0..15
+@property (nonatomic, strong) NSString *lightmapChannels;    // "rg" | "gb" | "ba" | "a"
+@property (nonatomic, assign) NSInteger materialSlot;        // -1 or 0..15
+@property (nonatomic, assign) float recommendedExposure;
+@property (nonatomic, assign) BOOL preferSoftTonemap;
+@end
 
 @interface MRTXLUTInfo : NSObject
 @property (nonatomic, strong) NSString *samplerName;
@@ -65,6 +76,7 @@ void MRTXSessionLogAppend(NSString *text);
 @property (nonatomic, assign) NSInteger deviceMaxActivePasses;
 @property (nonatomic, assign) float deviceBufferScale;
 @property (nonatomic, strong) NSArray<MRTXLUTInfo *> *luts;
+@property (nonatomic, strong) MRTXGBufferContract *gbufferContract;
 @property (nonatomic, strong) NSArray<NSString *> *profileOrder;
 @property (nonatomic, strong) NSDictionary<NSString *, NSDictionary<NSString *, id> *> *profiles;
 @property (nonatomic, strong) NSArray<MRTXPackOption *> *options;
@@ -88,17 +100,18 @@ void MRTXSessionLogAppend(NSString *text);
 @interface MRTXCompiledPack : NSObject
 @property (nonatomic, strong) MRTXPackInfo *info;
 @property (nonatomic, strong) NSArray<MRTXCompiledPass *> *passes;
-@property (nonatomic, assign) uint32_t referencedColortexMask; // bits 0..7 for colortex0..colortex7
-@property (nonatomic, assign) uint32_t seedColorMask;          // bits 0..7 read before any active pass writes them
-@property (nonatomic, assign) uint32_t mipmappedColortexMask;  // bits 0..7 sampled with explicit mip level()
+@property (nonatomic, assign) uint32_t referencedColortexMask; // bits 0..15 for colortex0..colortex15
+@property (nonatomic, assign) uint32_t seedColorMask;          // bits 0..15 read before any active pass writes them
+@property (nonatomic, assign) uint32_t mipmappedColortexMask;  // bits 0..15 sampled with explicit mip level()
 @property (nonatomic, assign) uint64_t compileToken;           // monotonic id triggering 1-frame GPU probe
 @property (nonatomic, assign) BOOL needsSynthGBuffer;
+@property (nonatomic, assign) BOOL fastMathUsed;
 @property (nonatomic, assign) NSUInteger mrtPassCount;
 @property (nonatomic, assign) NSUInteger skippedPassCount;
 @property (nonatomic, assign) NSUInteger lutCount;
 @property (nonatomic, assign) BOOL hasFinalPass;
-@property (nonatomic, strong) NSMutableArray *colortexPingA;   // 8 entries (id<MTLTexture> or NSNull)
-@property (nonatomic, strong) NSMutableArray *colortexPingB;   // 8 entries (id<MTLTexture> or NSNull)
+@property (nonatomic, strong) NSMutableArray *colortexPingA;   // 16 entries (id<MTLTexture> or NSNull)
+@property (nonatomic, strong) NSMutableArray *colortexPingB;   // 16 entries (id<MTLTexture> or NSNull)
 @property (nonatomic, assign) NSUInteger poolW;
 @property (nonatomic, assign) NSUInteger poolH;
 @property (nonatomic, strong) NSDictionary<NSString *, id<MTLTexture>> *lutTextures;
@@ -166,7 +179,7 @@ typedef void (^MRTXPackStatusBlock)(NSString *status, BOOL isCompiling, BOOL has
 /// Fills customParams[0..31] from active pack's "uniform" options (lock-protected).
 - (void)fillCustomUniformParams:(float *)outParams32;
 
-/// Ensures intermediate pass textures and lazy 8-target colortex0..7 ping-pong pool match (baseW, baseH).
+/// Ensures intermediate pass textures and lazy 16-slot colortex0..15 ping-pong pool match (baseW, baseH).
 - (BOOL)ensureTargetsForCompiledPack:(MRTXCompiledPack *)pack
                               device:(id<MTLDevice>)device
                                baseW:(NSUInteger)baseW

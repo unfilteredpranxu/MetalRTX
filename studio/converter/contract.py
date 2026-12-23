@@ -23,8 +23,9 @@ SUPPORTED_PIXEL_FORMATS = ("rgba16f", "bgra8")
 CANONICAL_PROFILE_ORDER = ("Potato", "Very Low", "Low", "Medium", "High", "Ultra", "Extreme")
 MAX_METAL_COLOR_ATTACHMENTS = 8
 DEFAULT_DEVICE_TARGET = "ipad_a16"
-RUNTIME_TARGETS = ("v0.5", "v0.4")
-DEFAULT_RUNTIME_TARGET = "v0.5"
+RUNTIME_TARGETS = ("v0.6", "v0.5", "v0.4")
+DEFAULT_RUNTIME_TARGET = "v0.6"
+MAX_COLOR_TEX_SLOTS = 16
 MRTX_MRT_STRUCT_NAME = "MRTXFragOut"
 
 # Built-in OptiFine / Iris directive constants (name -> (glsl_type, default_literal)).

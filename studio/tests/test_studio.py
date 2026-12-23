@@ -490,8 +490,9 @@ class EndToEndConversionTests(unittest.TestCase):
             self.assertTrue(res.success, f"{zp.name} failed: {res.validation.errors} / {res.report['passes']}")
             self.assertEqual(res.validation.error_count if hasattr(res.validation, "error_count") else len(res.validation.errors), 0)
             self.assertEqual(res.manifest["device_target"]["id"], target)
-            self.assertEqual(res.report["studio_version"], "0.4.3")
-            self.assertEqual(res.manifest["runtime_target"], "v0.5")
+            self.assertEqual(res.report["studio_version"], "0.5.0")
+            self.assertEqual(res.manifest["runtime_target"], "v0.6")
+            self.assertIn("gbufferContract", res.manifest)
 
             if "MakeUp" in zp.name:
                 self.assertEqual(res.manifest["passes"][0]["scale"], 0.75)
@@ -727,6 +728,67 @@ class EndToEndConversionTests(unittest.TestCase):
         self.assertIn("_mrtx_norm(", msl)
         self.assertIn("return _mrtx_finite4(", msl)
 
+    def test_v050_gbuffer_contract_safe_math_and_reinhard_gain(self) -> None:
+        # 1. MakeUp-style pack: deferred reads colortex1 (not colortex0) -> sceneColorSlot == 1.
+        mk = self.tmpdir / "mk_contract"
+        (mk / "shaders").mkdir(parents=True)
+        (mk / "shaders" / "deferred.fsh").write_text(
+            "#version 120\n"
+            "uniform sampler2D colortex1;\n"
+            "varying vec2 texcoord;\n"
+            "void main() {\n"
+            "    vec4 blockColor = texture2D(colortex1, texcoord);\n"
+            "    /* DRAWBUFFERS:14 */\n"
+            "    gl_FragData[0] = blockColor;\n"
+            "    gl_FragData[1] = blockColor;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (mk / "shaders" / "final.fsh").write_text(
+            "#version 120\n"
+            "uniform sampler2D colortex1;\n"
+            "varying vec2 texcoord;\n"
+            "void main() {\n"
+            "    vec3 c = texture2D(colortex1, texcoord).rgb;\n"
+            "    c = vec3(log(c.r), log2(c.g), acos(c.b) + asin(c.r));\n"
+            "    gl_FragData[0] = vec4(c, 1.0);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        res_mk = convert_pack(mk, self.tmpdir / "out_mk", make_zip=False, runtime_target="v0.6")
+        self.assertTrue(res_mk.success, f"mk errors: {res_mk.validation.errors}")
+        gc = res_mk.manifest["gbufferContract"]
+        self.assertEqual(gc["sceneColorSlot"], 1)
+        f_msl = (Path(res_mk.output_dir) / "shaders" / "final.metal").read_text(encoding="utf-8")
+        for sym in ("_mrtx_log(", "_mrtx_log2(", "_mrtx_acos(", "_mrtx_asin("):
+            self.assertIn(sym, f_msl)
+
+        # 2. SEUS-v11 style: CalculateExposure (*= 350.0) + *= 50.0 * normalized + recommendedExposure < 1.0.
+        s11 = self.tmpdir / "s11_contract"
+        (s11 / "shaders").mkdir(parents=True)
+        (s11 / "shaders" / "final.fsh").write_text(
+            "#version 120\n"
+            "uniform sampler2D colortex0;\n"
+            "varying vec2 texcoord;\n"
+            "void CalculateExposure(inout vec3 color) { color *= 0.617; color *= 350.0; }\n"
+            "vec3 reinhard_inverse(vec3 rgb) { return rgb / (1.0 - rgb); }\n"
+            "void main() {\n"
+            "    vec3 color = texture2D(colortex0, texcoord).rgb;\n"
+            "    CalculateExposure(color);\n"
+            "    color *= 50.0 * 1.0;\n"
+            "    gl_FragData[0] = vec4(reinhard_inverse(clamp(color, 0.0, 1.0)), 1.0);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        res_s11 = convert_pack(s11, self.tmpdir / "out_s11", make_zip=False, runtime_target="v0.6")
+        self.assertTrue(res_s11.success, f"s11 errors: {res_s11.validation.errors}")
+        self.assertLess(res_s11.manifest["gbufferContract"]["recommendedExposure"], 1.0)
+        final_s11 = res_s11.report["passes"][-1]
+        self.assertIn("tone_gain_normalized", final_s11["compatibility_tags"])
+        s11_msl = (Path(res_s11.output_dir) / "shaders" / "final.metal").read_text(encoding="utf-8")
+        self.assertNotIn("* 350.0", s11_msl)
+        self.assertIn("0.001000000047497451305389404296875", s11_msl)
+
 
 class WebServerTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -755,10 +817,10 @@ class WebServerTests(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             health = json.loads(resp.read().decode("utf-8"))
             self.assertTrue(health["toolchain"]["ready"])
-            self.assertEqual(health["studio_version"], "0.4.3")
+            self.assertEqual(health["studio_version"], "0.5.0")
             self.assertIn("glslang_version", health["toolchain"])
             self.assertEqual(len(health["device_targets"]), 3)
-            self.assertEqual(health["runtime_targets"], ["v0.5", "v0.4"])
+            self.assertEqual(health["runtime_targets"], ["v0.6", "v0.5", "v0.4"])
 
         # POST two multipart uploads (device_target=ipad_a16) and test /api/download + /api/download-batch.
         def upload(fname: str, raw: bytes, target: str, runtime_target: str = "v0.5") -> dict:

@@ -1,4 +1,4 @@
-// MetalRTXMenu.mm — Lightweight v0.5.4 iOS/iPadOS UI for MetalRTX.
+// MetalRTXMenu.mm — Lightweight v0.6.0 iOS/iPadOS UI for MetalRTX.
 // Plain UIKit controls only (zero blur views, zero system popup menus),
 // draggable "MRTX · FPS" capsule pill, inline collapsible pack switcher,
 // horizontally scrollable profile bar, live v0.5 telemetry footer,
@@ -12,8 +12,8 @@
 #import <UIKit/UIKit.h>
 #import <os/lock.h>
 
-static NSString *const kMRTXVersionBanner = @"MetalRTX v0.5.4";
-static NSString *const kMRTXVersionBadge  = @"v0.5.4";
+static NSString *const kMRTXVersionBanner = @"MetalRTX v0.6.0";
+static NSString *const kMRTXVersionBadge  = @"v0.6.0";
 
 static os_unfair_lock g_settingsLock = OS_UNFAIR_LOCK_INIT;
 static MetalRTXSettingsSnapshot g_settings = {
@@ -28,7 +28,9 @@ static MetalRTXSettingsSnapshot g_settings = {
     0,     // weatherOverride (Auto)
     0,     // timeOverride (Auto)
     1.00f, // packExposureGain
-    YES    // packSoftTonemap
+    YES,   // packSoftTonemap
+    YES,   // ssShadowsEnabled
+    0      // dimensionOverride (Auto)
 };
 static BOOL g_settingsLoaded = NO;
 static MetalRTXDumpCallback g_dumpCallback = nullptr;
@@ -52,6 +54,8 @@ static NSString *const kKeyWeatherOverride   = @"com.metalrtx.weatherOverride";
 static NSString *const kKeyTimeOverride      = @"com.metalrtx.timeOverride";
 static NSString *const kKeyPackExposureGain  = @"com.metalrtx.packExposureGain";
 static NSString *const kKeyPackSoftTonemap   = @"com.metalrtx.packSoftTonemap";
+static NSString *const kKeySSShadowsEnabled  = @"com.metalrtx.ssShadowsEnabled";
+static NSString *const kKeyDimensionOverride = @"com.metalrtx.dimensionOverride";
 
 static inline float clampf(float v, float lo, float hi) {
     if (v < lo) return lo;
@@ -101,6 +105,8 @@ static void saveSettingsLocked(const MetalRTXSettingsSnapshot *s) {
     [ud setInteger:s->timeOverride forKey:kKeyTimeOverride];
     [ud setFloat:s->packExposureGain forKey:kKeyPackExposureGain];
     [ud setBool:s->packSoftTonemap forKey:kKeyPackSoftTonemap];
+    [ud setBool:s->ssShadowsEnabled forKey:kKeySSShadowsEnabled];
+    [ud setInteger:s->dimensionOverride forKey:kKeyDimensionOverride];
 }
 
 static MetalRTXSettingsSnapshot defaultSettingsSnapshot(void) {
@@ -116,7 +122,9 @@ static MetalRTXSettingsSnapshot defaultSettingsSnapshot(void) {
         0,     // weatherOverride (Auto)
         0,     // timeOverride (Auto)
         1.00f, // packExposureGain
-        YES    // packSoftTonemap
+        YES,   // packSoftTonemap
+        YES,   // ssShadowsEnabled
+        0      // dimensionOverride (Auto)
     };
     return d;
 }
@@ -157,6 +165,13 @@ extern "C" void MetalRTXMenuLoadSettings(void) {
                 }
                 if ([ud objectForKey:kKeyPackSoftTonemap]) {
                     g_settings.packSoftTonemap = [ud boolForKey:kKeyPackSoftTonemap];
+                }
+                if ([ud objectForKey:kKeySSShadowsEnabled]) {
+                    g_settings.ssShadowsEnabled = [ud boolForKey:kKeySSShadowsEnabled];
+                }
+                if ([ud objectForKey:kKeyDimensionOverride]) {
+                    NSInteger dO = [ud integerForKey:kKeyDimensionOverride];
+                    g_settings.dimensionOverride = (dO >= 0 && dO <= 3) ? (int)dO : 0;
                 }
             }
         }
@@ -219,6 +234,8 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
 @property (nonatomic, weak) UISlider *packExposureSlider;
 @property (nonatomic, weak) UILabel *packExposureValueLabel;
 @property (nonatomic, weak) UISwitch *packSoftTonemapSwitch;
+@property (nonatomic, weak) UISwitch *ssShadowsSwitch;
+@property (nonatomic, weak) UISegmentedControl *dimensionControl;
 @property (nonatomic, weak) UIButton *dumpButton;
 
 @property (nonatomic, weak) UILabel *bloomValueLabel;
@@ -1299,6 +1316,47 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     [perfTab addArrangedSubview:timeSection];
     self.timeControl = timeSeg;
 
+    UISwitch *ssSw = nil;
+    [perfTab addArrangedSubview:[self makeSwitchRowWithTitle:@"SS Shadows"
+                                                    subtitle:@"Half-res sun contact shadows"
+                                                        isOn:s.ssShadowsEnabled
+                                                       scale:0.80
+                                                      action:@selector(onSSShadowsChanged:)
+                                                         tag:0
+                                                   outSwitch:&ssSw]];
+    self.ssShadowsSwitch = ssSw;
+
+    UIView *dimSection = [[UIView alloc] init];
+    dimSection.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *dimLbl = [self makeLabel:@"Dimension Override"
+                                 font:[UIFont systemFontOfSize:12.0 weight:UIFontWeightMedium]
+                                color:[UIColor colorWithWhite:0.92 alpha:1.0]];
+    UISegmentedControl *dimSeg = [[UISegmentedControl alloc] initWithItems:@[@"Auto", @"OW", @"Nether", @"End"]];
+    dimSeg.translatesAutoresizingMaskIntoConstraints = NO;
+    dimSeg.selectedSegmentIndex = (s.dimensionOverride >= 0 && s.dimensionOverride <= 3) ? s.dimensionOverride : 0;
+    dimSeg.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.07];
+    dimSeg.selectedSegmentTintColor = [UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:0.28];
+    [dimSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.76 alpha:1.0],
+                                     NSFontAttributeName: [UIFont systemFontOfSize:11.0 weight:UIFontWeightMedium]}
+                          forState:UIControlStateNormal];
+    [dimSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor],
+                                     NSFontAttributeName: [UIFont systemFontOfSize:11.0 weight:UIFontWeightSemibold]}
+                          forState:UIControlStateSelected];
+    [dimSeg addTarget:self action:@selector(onDimensionChanged:) forControlEvents:UIControlEventValueChanged];
+    [dimSection addSubview:dimLbl];
+    [dimSection addSubview:dimSeg];
+    [NSLayoutConstraint activateConstraints:@[
+        [dimLbl.topAnchor constraintEqualToAnchor:dimSection.topAnchor],
+        [dimLbl.leadingAnchor constraintEqualToAnchor:dimSection.leadingAnchor],
+        [dimSeg.topAnchor constraintEqualToAnchor:dimLbl.bottomAnchor constant:5.0],
+        [dimSeg.leadingAnchor constraintEqualToAnchor:dimSection.leadingAnchor],
+        [dimSeg.trailingAnchor constraintEqualToAnchor:dimSection.trailingAnchor],
+        [dimSeg.bottomAnchor constraintEqualToAnchor:dimSection.bottomAnchor],
+        [dimSeg.heightAnchor constraintEqualToConstant:28.0]
+    ]];
+    [perfTab addArrangedSubview:dimSection];
+    self.dimensionControl = dimSeg;
+
     UIView *actionDivider = [[UIView alloc] init];
     actionDivider.translatesAutoresizingMaskIntoConstraints = NO;
     actionDivider.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.09];
@@ -1589,6 +1647,29 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     os_unfair_lock_unlock(&g_settingsLock);
 }
 
+- (void)onSSShadowsChanged:(UISwitch *)sender {
+    os_unfair_lock_lock(&g_settingsLock);
+    g_settings.ssShadowsEnabled = sender.on;
+    saveSettingsLocked(&g_settings);
+    os_unfair_lock_unlock(&g_settingsLock);
+}
+
+- (void)onDimensionChanged:(UISegmentedControl *)sender {
+    int dO = (sender.selectedSegmentIndex >= 0 && sender.selectedSegmentIndex <= 3) ? (int)sender.selectedSegmentIndex : 0;
+    os_unfair_lock_lock(&g_settingsLock);
+    g_settings.dimensionOverride = dO;
+    saveSettingsLocked(&g_settings);
+    os_unfair_lock_unlock(&g_settingsLock);
+}
+
+- (void)syncPackRecommendedExposure:(float)expVal softTonemap:(BOOL)tm {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.packExposureSlider) self.packExposureSlider.value = expVal;
+        if (self.packExposureValueLabel) self.packExposureValueLabel.text = [NSString stringWithFormat:@"%.2f", expVal];
+        if (self.packSoftTonemapSwitch) self.packSoftTonemapSwitch.on = tm;
+    });
+}
+
 - (void)onWeatherChanged:(UISegmentedControl *)sender {
     int wo = (sender.selectedSegmentIndex >= 0 && sender.selectedSegmentIndex <= 3) ? (int)sender.selectedSegmentIndex : 0;
     os_unfair_lock_lock(&g_settingsLock);
@@ -1627,6 +1708,8 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     if (self.packExposureSlider) self.packExposureSlider.value = defs.packExposureGain;
     if (self.packExposureValueLabel) self.packExposureValueLabel.text = [NSString stringWithFormat:@"%.2f", defs.packExposureGain];
     if (self.packSoftTonemapSwitch) self.packSoftTonemapSwitch.on = defs.packSoftTonemap;
+    if (self.ssShadowsSwitch) self.ssShadowsSwitch.on = defs.ssShadowsEnabled;
+    if (self.dimensionControl) self.dimensionControl.selectedSegmentIndex = defs.dimensionOverride;
 
     [[MRTXPackManager shared] resetActivePackDefaultsWithDevice:[self currentDevice]];
     [self rebuildInlinePackList];
@@ -1739,5 +1822,22 @@ extern "C" void MetalRTXMenuNotifyFramePresented(void) {
 extern "C" void MetalRTXMenuSetDumpStatus(NSString *status) {
     dispatch_async(dispatch_get_main_queue(), ^{
         [[MetalRTXMenuController shared] setDumpStatus:status];
+    });
+}
+
+extern "C" void MetalRTXMenuApplyPackDefaults(NSString *packId, float exposure, BOOL softTonemap) {
+    if (!packId.length) return;
+    NSString *key = [NSString stringWithFormat:@"com.metalrtx.pack.%@.v060ExpApplied", packId];
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if (!ud || [ud boolForKey:key]) return;
+    [ud setBool:YES forKey:key];
+    float clamped = clampf(exposure, 0.01f, 2.50f);
+    os_unfair_lock_lock(&g_settingsLock);
+    g_settings.packExposureGain = clamped;
+    g_settings.packSoftTonemap = softTonemap;
+    saveSettingsLocked(&g_settings);
+    os_unfair_lock_unlock(&g_settingsLock);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[MetalRTXMenuController shared] syncPackRecommendedExposure:clamped softTonemap:softTonemap];
     });
 }
