@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MetalRTX Studio v0.2 — Lightweight stdlib HTTP server for the drag-and-drop web UI."""
+"""MetalRTX Studio v0.3 — Lightweight stdlib HTTP server for batch drag-and-drop conversion."""
 
 from __future__ import annotations
 
@@ -7,32 +7,37 @@ import argparse
 from dataclasses import dataclass
 from email import policy
 from email.parser import BytesParser
+import io
 import json
 import os
 from pathlib import Path
 import re
 import secrets
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
+import zipfile
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from studio import __version__  # noqa: E402
+from studio.converter.contract import DEFAULT_DEVICE_TARGET, DEVICE_TARGETS  # noqa: E402
 from studio.converter.msl_compiler import detect_toolchain  # noqa: E402
 from studio.converter.pipeline import convert_pack, sanitize_pack_id  # noqa: E402
 from studio.converter.preprocessor import PreprocessorError  # noqa: E402
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
-MAX_UPLOAD_BYTES = 64 * 1024 * 1024  # 64 MiB
-SESSION_TTL_SECONDS = 3600  # 1 hour
+MAX_UPLOAD_BYTES = int(os.environ.get("MRTX_MAX_UPLOAD_MB", "64")) * 1024 * 1024
+SESSION_TTL_SECONDS = int(os.environ.get("MRTX_SESSION_TTL_SEC", "3600"))
+_TOOL_VERSION_CACHE: dict[str, str | None] = {}
 
 
 @dataclass
@@ -69,6 +74,11 @@ class ArtifactStore:
         with self._lock:
             return self._items.get(token)
 
+    def get_many(self, tokens: list[str]) -> list[DownloadArtifact]:
+        self.cleanup()
+        with self._lock:
+            return [self._items[t] for t in tokens if t in self._items]
+
     def cleanup(self) -> None:
         now = time.time()
         expired: list[DownloadArtifact] = []
@@ -88,6 +98,22 @@ class ArtifactStore:
 
 
 _ARTIFACTS = ArtifactStore()
+
+
+def _probe_tool_version(binary: str | None, args: list[str]) -> str | None:
+    if not binary:
+        return None
+    cache_key = f"{binary}:{' '.join(args)}"
+    if cache_key in _TOOL_VERSION_CACHE:
+        return _TOOL_VERSION_CACHE[cache_key]
+    try:
+        proc = subprocess.run([binary, *args], capture_output=True, text=True, timeout=3)
+        text = (proc.stdout + "\n" + proc.stderr).strip()
+        first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), None)
+        _TOOL_VERSION_CACHE[cache_key] = first_line[:120] if first_line else None
+    except (OSError, subprocess.SubprocessError):
+        _TOOL_VERSION_CACHE[cache_key] = None
+    return _TOOL_VERSION_CACHE[cache_key]
 
 
 def _parse_multipart(content_type: str, body: bytes) -> tuple[str | None, bytes | None, dict[str, str]]:
@@ -129,6 +155,24 @@ def _safe_filename(name: str) -> str:
     return cleaned
 
 
+def _build_batch_zip(arts: list[DownloadArtifact]) -> bytes:
+    buf = io.BytesIO()
+    used_names: set[str] = set()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        for art in arts:
+            if not art.zip_path.is_file():
+                continue
+            arc = art.filename
+            base, ext = os.path.splitext(arc)
+            idx = 2
+            while arc in used_names:
+                arc = f"{base}_{idx}{ext}"
+                idx += 1
+            used_names.add(arc)
+            zf.write(art.zip_path, arcname=arc)
+    return buf.getvalue()
+
+
 class StudioRequestHandler(BaseHTTPRequestHandler):
     server_version = f"MetalRTXStudio/{__version__}"
 
@@ -146,6 +190,28 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(data)
+
+    def _send_zip(self, filename: str, data: bytes) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _serve_batch_download(self, tokens: list[str]) -> None:
+        clean_tokens = [t.strip() for t in tokens if t and t.strip()]
+        if not clean_tokens:
+            self._send_json(400, {"error": "No job_ids provided for batch download."})
+            return
+        arts = _ARTIFACTS.get_many(clean_tokens)
+        if not arts:
+            self._send_json(404, {"error": "No matching converted packs found (expired or invalid job_ids)."})
+            return
+        bundle = _build_batch_zip(arts)
+        self._send_zip("MetalRTX_Converted_Packs.zip", bundle)
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
@@ -172,14 +238,26 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "studio_version": __version__,
+                    "max_upload_mb": MAX_UPLOAD_BYTES // (1024 * 1024),
+                    "session_ttl_seconds": SESSION_TTL_SECONDS,
+                    "device_targets": list(DEVICE_TARGETS.values()),
                     "toolchain": {
                         "glslang": tc.glslang_path,
+                        "glslang_version": _probe_tool_version(tc.glslang_path, ["--version"]),
                         "spirv_opt": tc.spirv_opt_path,
+                        "spirv_opt_version": _probe_tool_version(tc.spirv_opt_path, ["--version"]),
                         "spirv_cross": tc.spirv_cross_path,
+                        "spirv_cross_version": _probe_tool_version(tc.spirv_cross_path, ["--version"]),
                         "ready": tc.can_compile,
                     },
                 },
             )
+            return
+
+        if route == "/api/download-batch":
+            qs = parse_qs(parsed.query)
+            raw_ids = qs.get("ids", [""])[0]
+            self._serve_batch_download(raw_ids.split(","))
             return
 
         if route.startswith("/api/download/"):
@@ -188,23 +266,13 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             if not art or not art.zip_path.is_file():
                 self._send_json(404, {"error": "Download expired or not found."})
                 return
-            data = art.zip_path.read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/zip")
-            self.send_header("Content-Disposition", f'attachment; filename="{art.filename}"')
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.end_headers()
-            self.wfile.write(data)
+            self._send_zip(art.filename, art.zip_path.read_bytes())
             return
 
         self._send_json(404, {"error": f"Not found: {route}"})
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
-        if parsed.path != "/api/convert":
-            self._send_json(404, {"error": f"Not found: {parsed.path}"})
-            return
 
         try:
             content_len = int(self.headers.get("Content-Length", "0"))
@@ -220,6 +288,23 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             return
 
         body = self.rfile.read(content_len)
+
+        if parsed.path == "/api/download-batch":
+            try:
+                payload = json.loads(body.decode("utf-8"))
+                job_ids = payload.get("job_ids", []) if isinstance(payload, dict) else []
+                if not isinstance(job_ids, list):
+                    job_ids = []
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": "Expected JSON body {'job_ids': [...]}"})
+                return
+            self._serve_batch_download([str(j) for j in job_ids])
+            return
+
+        if parsed.path != "/api/convert":
+            self._send_json(404, {"error": f"Not found: {parsed.path}"})
+            return
+
         ctype = self.headers.get("Content-Type", "")
         fields: dict[str, str] = {}
 
@@ -235,6 +320,9 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
         enable_opt = fields.get("no_opt", "0").lower() not in ("1", "true", "yes")
         strict = fields.get("strict", "0").lower() in ("1", "true", "yes")
+        device_target = fields.get("device_target", DEFAULT_DEVICE_TARGET).strip() or DEFAULT_DEVICE_TARGET
+        if device_target not in DEVICE_TARGETS:
+            device_target = DEFAULT_DEVICE_TARGET
         pack_id_override = fields.get("pack_id") or None
         if pack_id_override:
             pack_id_override = sanitize_pack_id(pack_id_override)
@@ -252,8 +340,10 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 make_zip=True,
                 enable_spirv_opt=enable_opt,
                 strict=strict,
+                device_target=device_target,
             )
 
+            job_id: str | None = None
             download_url: str | None = None
             zip_filename: str | None = None
             zip_size = 0
@@ -263,6 +353,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 zip_filename = zp.name
                 zip_size = zp.stat().st_size
                 art = _ARTIFACTS.put(zip_filename, zp, session_dir)
+                job_id = art.token
                 download_url = f"/api/download/{art.token}"
                 keep_session = True
 
@@ -271,6 +362,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 {
                     "status": res.report["status"],
                     "success": res.success,
+                    "job_id": job_id,
                     "pack_id": res.pack_id,
                     "pack_name": res.pack_name,
                     "manifest": res.manifest,
@@ -298,10 +390,10 @@ def create_server(host: str = "127.0.0.1", port: int = 8787) -> ThreadingHTTPSer
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="metalrtx-studio-server",
-        description="Serve the MetalRTX Studio v0.2 drag-and-drop shader converter web UI.",
+        description="Serve the MetalRTX Studio v0.3 batch drag-and-drop shader converter web UI.",
     )
-    parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
-    parser.add_argument("--port", type=int, default=8787, help="Listen port (default: 8787)")
+    parser.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"), help="Bind address")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8787")), help="Listen port")
     return parser
 
 

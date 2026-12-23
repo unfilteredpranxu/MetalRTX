@@ -2,20 +2,20 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>MetalRTX Studio v0.2 — Java → Native Metal Converter</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>MetalRTX Studio v0.3 — Universal Java → Metal Converter</title>
   <style>
     :root {
-      --bg: #080a0f;
-      --bg-elevated: rgba(16, 20, 29, 0.88);
-      --bg-card: rgba(20, 25, 36, 0.82);
+      --bg: #070a0f;
+      --bg-elevated: rgba(15, 20, 30, 0.90);
+      --bg-card: rgba(18, 24, 36, 0.86);
       --border: rgba(148, 163, 184, 0.14);
-      --border-strong: rgba(52, 211, 153, 0.45);
-      --text: #e6edf7;
+      --text: #e8eef7;
       --muted: #8b98ae;
       --accent: #34d399;
       --accent-dim: rgba(52, 211, 153, 0.14);
       --cyan: #38bdf8;
+      --cyan-dim: rgba(56, 189, 248, 0.12);
       --amber: #fbbf24;
       --amber-dim: rgba(251, 191, 36, 0.12);
       --red: #f87171;
@@ -30,394 +30,212 @@
       font-family: var(--sans);
       color: var(--text);
       background:
-        radial-gradient(900px 520px at 15% -10%, rgba(52, 211, 153, 0.13), transparent 60%),
-        radial-gradient(800px 480px at 90% 5%, rgba(56, 189, 248, 0.11), transparent 58%),
+        radial-gradient(960px 540px at 14% -12%, rgba(52, 211, 153, 0.12), transparent 60%),
+        radial-gradient(840px 500px at 92% 4%, rgba(56, 189, 248, 0.11), transparent 58%),
         var(--bg);
       min-height: 100vh;
       line-height: 1.48;
-      padding: 28px 20px 64px;
+      padding: 24px 16px 64px;
     }
 
-    .container {
-      max-width: 1020px;
-      margin: 0 auto;
-    }
+    .container { max-width: 1080px; margin: 0 auto; }
 
     header {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 16px;
-      margin-bottom: 24px;
-    }
-
-    .brand {
-      display: flex;
-      align-items: center;
       gap: 14px;
+      margin-bottom: 22px;
     }
 
+    .brand { display: flex; align-items: center; gap: 13px; }
     .logo {
-      width: 44px;
-      height: 44px;
-      border-radius: 12px;
-      background: linear-gradient(135deg, rgba(52, 211, 153, 0.25), rgba(56, 189, 248, 0.2));
+      width: 44px; height: 44px; border-radius: 12px;
+      background: linear-gradient(135deg, rgba(52, 211, 153, 0.25), rgba(56, 189, 248, 0.20));
       border: 1px solid rgba(52, 211, 153, 0.45);
-      display: grid;
-      place-items: center;
-      box-shadow: 0 0 28px rgba(52, 211, 153, 0.16);
-      font-weight: 800;
-      font-size: 16px;
-      color: var(--accent);
-      letter-spacing: -0.04em;
+      display: grid; place-items: center;
+      font-weight: 800; font-size: 15px; color: var(--accent); letter-spacing: -0.04em;
     }
 
-    h1 {
-      font-size: 22px;
-      font-weight: 700;
-      letter-spacing: -0.025em;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-
+    h1 { font-size: 21px; font-weight: 700; letter-spacing: -0.025em; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .ver-pill {
-      font-family: var(--mono);
-      font-size: 11px;
-      font-weight: 600;
-      color: var(--accent);
-      background: var(--accent-dim);
+      font-family: var(--mono); font-size: 11px; font-weight: 700;
+      color: var(--accent); background: var(--accent-dim);
       border: 1px solid rgba(52, 211, 153, 0.35);
-      padding: 2px 7px;
-      border-radius: 999px;
+      padding: 2px 8px; border-radius: 999px;
     }
+    .subtitle { font-size: 13px; color: var(--muted); }
 
-    .subtitle {
-      font-size: 13px;
-      color: var(--muted);
-    }
-
-    .toolchain {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-    }
-
+    .toolchain { display: flex; flex-wrap: wrap; gap: 7px; }
     .tc-pill {
-      font-family: var(--mono);
-      font-size: 11px;
-      padding: 5px 10px;
-      border-radius: 999px;
-      background: var(--bg-elevated);
-      border: 1px solid var(--border);
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      color: var(--muted);
+      font-family: var(--mono); font-size: 11px; padding: 5px 10px;
+      border-radius: 999px; background: var(--bg-elevated);
+      border: 1px solid var(--border); display: inline-flex; align-items: center; gap: 6px; color: var(--muted);
     }
-
-    .dot {
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      background: var(--muted);
-    }
-    .tc-pill.ok { color: #c7f9e5; border-color: rgba(52, 211, 153, 0.32); }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+    .tc-pill.ok { color: #c7f9e5; border-color: rgba(52, 211, 153, 0.34); }
     .tc-pill.ok .dot { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
-    .tc-pill.miss { color: #fde68a; border-color: rgba(251, 191, 36, 0.35); }
+    .tc-pill.miss { color: #fde68a; border-color: rgba(251, 191, 36, 0.34); }
     .tc-pill.miss .dot { background: var(--amber); }
 
     .card {
       background: var(--bg-card);
       border: 1px solid var(--border);
       border-radius: 16px;
-      padding: 22px;
-      backdrop-filter: blur(12px);
-      box-shadow: 0 18px 45px rgba(0, 0, 0, 0.35);
-      margin-bottom: 18px;
+      padding: 20px;
+      box-shadow: 0 18px 42px rgba(0, 0, 0, 0.35);
+      margin-bottom: 16px;
     }
 
     .dropzone {
-      border: 1.5px dashed rgba(148, 163, 184, 0.28);
+      border: 1.5px dashed rgba(148, 163, 184, 0.30);
       border-radius: 14px;
-      padding: 36px 24px;
+      padding: 32px 18px;
       text-align: center;
-      transition: border-color 160ms ease, background 160ms ease, transform 160ms ease;
       cursor: pointer;
-      background: rgba(10, 13, 20, 0.45);
+      transition: border-color 140ms ease, background 140ms ease, transform 140ms ease;
+      background: rgba(9, 13, 20, 0.50);
     }
-
     .dropzone:hover, .dropzone.dragover {
       border-color: var(--accent);
       background: rgba(52, 211, 153, 0.06);
       transform: translateY(-1px);
     }
-
     .drop-icon {
-      width: 52px;
-      height: 52px;
-      border-radius: 14px;
-      margin: 0 auto 14px;
-      background: rgba(56, 189, 248, 0.11);
-      border: 1px solid rgba(56, 189, 248, 0.28);
-      display: grid;
-      place-items: center;
-      color: var(--cyan);
-      font-size: 22px;
+      width: 48px; height: 48px; border-radius: 13px; margin: 0 auto 12px;
+      background: var(--cyan-dim); border: 1px solid rgba(56, 189, 248, 0.28);
+      display: grid; place-items: center; color: var(--cyan); font-size: 20px;
     }
-
-    .drop-title {
-      font-size: 16px;
-      font-weight: 600;
-      margin-bottom: 6px;
-    }
-
-    .drop-sub {
-      font-size: 13px;
-      color: var(--muted);
-      margin-bottom: 16px;
-    }
+    .drop-title { font-size: 16px; font-weight: 600; margin-bottom: 5px; }
+    .drop-sub { font-size: 12.5px; color: var(--muted); margin-bottom: 14px; }
 
     .btn {
-      font-family: var(--sans);
-      font-size: 13px;
-      font-weight: 600;
-      padding: 9px 18px;
-      border-radius: 10px;
+      font-family: var(--sans); font-size: 13px; font-weight: 600;
+      padding: 9px 16px; border-radius: 10px;
       border: 1px solid var(--border);
-      background: rgba(30, 38, 54, 0.9);
-      color: var(--text);
-      cursor: pointer;
+      background: rgba(30, 38, 54, 0.92); color: var(--text);
+      cursor: pointer; text-decoration: none;
+      display: inline-flex; align-items: center; justify-content: center; gap: 7px;
       transition: all 140ms ease;
-      text-decoration: none;
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
     }
-
-    .btn:hover { border-color: rgba(148, 163, 184, 0.4); background: rgba(39, 49, 69, 0.95); }
+    .btn:hover { border-color: rgba(148, 163, 184, 0.40); background: rgba(38, 49, 69, 0.96); }
     .btn-primary {
       background: linear-gradient(135deg, #10b981, #059669);
-      border-color: rgba(52, 211, 153, 0.5);
+      border-color: rgba(52, 211, 153, 0.50);
       color: #032117;
-      box-shadow: 0 8px 22px rgba(16, 185, 129, 0.24);
+      box-shadow: 0 8px 20px rgba(16, 185, 129, 0.24);
     }
-    .btn-primary:hover { filter: brightness(1.08); }
-    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
-
-    .controls-row {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      margin-top: 16px;
-      padding-top: 14px;
-      border-top: 1px solid var(--border);
-    }
-
-    .toggle-group {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 16px;
-      font-size: 13px;
-      color: var(--muted);
-    }
-
-    label.toggle {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      cursor: pointer;
-      user-select: none;
-    }
-
-    input[type="checkbox"] {
-      accent-color: var(--accent);
-      width: 15px;
-      height: 15px;
-    }
-
-    .progress-bar-wrap {
-      display: none;
-      margin-top: 16px;
-      padding: 12px 14px;
-      border-radius: 10px;
-      background: rgba(56, 189, 248, 0.08);
-      border: 1px solid rgba(56, 189, 248, 0.25);
-      font-size: 13px;
+    .btn-primary:hover { filter: brightness(1.07); }
+    .btn-cyan {
+      background: var(--cyan-dim);
+      border-color: rgba(56, 189, 248, 0.40);
       color: #bae6fd;
-      align-items: center;
+    }
+    .btn:disabled { opacity: 0.48; cursor: not-allowed; }
+
+    .controls-grid {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 12px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border);
+    }
+    .control-left { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
+    .control-right { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; }
+
+    select {
+      font-family: var(--sans); font-size: 12.5px; font-weight: 600;
+      color: var(--text); background: rgba(10, 14, 22, 0.95);
+      border: 1px solid rgba(148, 163, 184, 0.26); border-radius: 9px;
+      padding: 8px 10px; outline: none;
+    }
+    label.toggle {
+      display: inline-flex; align-items: center; gap: 7px;
+      font-size: 12.5px; color: var(--muted); cursor: pointer; user-select: none;
+    }
+    input[type="checkbox"] { accent-color: var(--accent); width: 15px; height: 15px; }
+
+    .queue-bar {
+      display: none; align-items: center; justify-content: space-between; flex-wrap: wrap;
+      gap: 10px; margin-bottom: 12px;
+    }
+    .queue-bar.active { display: flex; }
+    .queue-title { font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+
+    .pack-card {
+      background: rgba(12, 16, 25, 0.85);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+      margin-bottom: 12px;
+    }
+    .pack-card:last-child { margin-bottom: 0; }
+    .pack-head {
+      display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between;
       gap: 10px;
     }
-    .progress-bar-wrap.active { display: flex; }
+    .pack-name { font-size: 16px; font-weight: 700; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .pack-meta { font-family: var(--mono); font-size: 11.5px; color: var(--muted); margin-top: 3px; }
+
+    .badge {
+      font-family: var(--mono); font-size: 10.5px; font-weight: 700;
+      padding: 2px 8px; border-radius: 999px; letter-spacing: 0.03em; text-transform: uppercase;
+      display: inline-flex; align-items: center; gap: 5px;
+    }
+    .b-pass { background: var(--accent-dim); color: var(--accent); border: 1px solid rgba(52, 211, 153, 0.42); }
+    .b-warn { background: var(--amber-dim); color: var(--amber); border: 1px solid rgba(251, 191, 36, 0.42); }
+    .b-fail { background: var(--red-dim); color: var(--red); border: 1px solid rgba(248, 113, 113, 0.42); }
+    .b-info { background: var(--cyan-dim); color: var(--cyan); border: 1px solid rgba(56, 189, 248, 0.36); }
+    .b-muted { background: rgba(148, 163, 184, 0.10); color: var(--muted); border: 1px solid var(--border); }
 
     .spinner {
-      width: 16px;
-      height: 16px;
-      border: 2px solid rgba(56, 189, 248, 0.25);
-      border-top-color: var(--cyan);
-      border-radius: 50%;
-      animation: spin 0.75s linear infinite;
+      width: 11px; height: 11px; border: 2px solid rgba(56, 189, 248, 0.25);
+      border-top-color: var(--cyan); border-radius: 50%; animation: spin 0.75s linear infinite;
     }
     @keyframes spin { to { transform: rotate(360deg); } }
 
-    .error-banner {
-      display: none;
-      margin-top: 16px;
-      padding: 12px 14px;
-      border-radius: 10px;
-      background: var(--red-dim);
-      border: 1px solid rgba(248, 113, 113, 0.35);
-      color: #fecaca;
-      font-size: 13px;
+    .mini-stats {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+      gap: 8px; margin-top: 12px;
     }
-    .error-banner.active { display: block; }
-
-    #results { display: none; }
-    #results.active { display: block; }
-
-    .result-head {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: flex-start;
-      justify-content: space-between;
-      gap: 14px;
-      margin-bottom: 18px;
-    }
-
-    .pack-title {
-      font-size: 20px;
-      font-weight: 700;
-      letter-spacing: -0.02em;
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 10px;
-    }
-
-    .badge {
-      font-family: var(--mono);
-      font-size: 11px;
-      font-weight: 700;
-      padding: 3px 9px;
-      border-radius: 999px;
-      letter-spacing: 0.03em;
-      text-transform: uppercase;
-    }
-    .badge-pass { background: var(--accent-dim); color: var(--accent); border: 1px solid rgba(52, 211, 153, 0.45); }
-    .badge-fail { background: var(--red-dim); color: var(--red); border: 1px solid rgba(248, 113, 113, 0.45); }
-    .badge-warn { background: var(--amber-dim); color: var(--amber); border: 1px solid rgba(251, 191, 36, 0.4); }
-    .badge-info { background: rgba(56, 189, 248, 0.12); color: var(--cyan); border: 1px solid rgba(56, 189, 248, 0.35); }
-
-    .meta-line {
-      font-size: 12.5px;
-      color: var(--muted);
-      margin-top: 4px;
-      font-family: var(--mono);
-    }
-
-    .stats-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-      gap: 12px;
-      margin-bottom: 18px;
-    }
-
     .stat-box {
-      padding: 13px 14px;
-      border-radius: 12px;
-      background: rgba(11, 15, 23, 0.72);
-      border: 1px solid var(--border);
+      padding: 9px 11px; border-radius: 10px;
+      background: rgba(18, 24, 36, 0.72); border: 1px solid var(--border);
     }
-    .stat-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
-    .stat-value { font-size: 18px; font-weight: 700; margin-top: 4px; font-family: var(--mono); }
-    .stat-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+    .stat-lbl { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+    .stat-val { font-family: var(--mono); font-size: 15px; font-weight: 700; margin-top: 2px; }
+    .stat-sub { font-size: 10.5px; color: var(--muted); }
 
-    .section-title {
-      font-size: 13px;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-      color: var(--muted);
-      margin: 18px 0 10px;
-    }
-
-    .pill-list { display: flex; flex-wrap: wrap; gap: 7px; }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
     .chip {
-      font-size: 12px;
-      padding: 5px 10px;
-      border-radius: 8px;
-      background: rgba(15, 20, 31, 0.9);
-      border: 1px solid var(--border);
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-    }
-    .chip .kind {
-      font-family: var(--mono);
-      font-size: 10px;
-      color: var(--cyan);
-      opacity: 0.9;
-    }
-    .chip .kind.const { color: var(--amber); }
-
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 12.5px;
-      border-radius: 12px;
-      overflow: hidden;
-      border: 1px solid var(--border);
-    }
-
-    thead th {
-      text-align: left;
-      padding: 10px 12px;
-      background: rgba(11, 15, 23, 0.9);
-      color: var(--muted);
-      font-weight: 600;
-      font-size: 11px;
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-      border-bottom: 1px solid var(--border);
-    }
-
-    tbody td {
-      padding: 10px 12px;
-      border-bottom: 1px solid rgba(148, 163, 184, 0.08);
-      vertical-align: top;
-    }
-    tbody tr:last-child td { border-bottom: none; }
-    code { font-family: var(--mono); font-size: 11.5px; color: #cbd5e1; }
-
-    .install-tip {
-      margin-top: 18px;
-      padding: 14px 16px;
-      border-radius: 12px;
-      background: rgba(52, 211, 153, 0.06);
-      border: 1px solid rgba(52, 211, 153, 0.24);
-      font-size: 13px;
-      color: #d1fae5;
-    }
-    .install-tip code {
-      background: rgba(0, 0, 0, 0.35);
-      padding: 2px 6px;
-      border-radius: 5px;
-      color: #a7f3d0;
+      font-family: var(--mono); font-size: 11px; padding: 3px 8px; border-radius: 7px;
+      background: rgba(24, 31, 46, 0.9); border: 1px solid var(--border); color: #cbd5e1;
     }
 
     details {
-      margin-top: 14px;
-      background: rgba(11, 15, 23, 0.6);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 10px 14px;
+      margin-top: 12px; background: rgba(8, 11, 18, 0.65);
+      border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px;
     }
-    summary { cursor: pointer; font-size: 12.5px; font-weight: 600; color: var(--muted); }
-    ul.diag-list { margin: 10px 0 2px 18px; font-size: 12px; color: #cbd5e1; }
-    ul.diag-list li { margin-bottom: 4px; font-family: var(--mono); }
+    summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--muted); }
+    .table-wrap { overflow-x: auto; margin-top: 10px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; min-width: 580px; }
+    th, td { text-align: left; padding: 8px 9px; border-bottom: 1px solid rgba(148, 163, 184, 0.08); vertical-align: top; }
+    th { font-size: 10.5px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    tr:last-child td { border-bottom: none; }
+    code { font-family: var(--mono); font-size: 11px; color: #cbd5e1; }
+
+    .install-tip {
+      margin-top: 12px; padding: 13px 15px; border-radius: 12px;
+      background: rgba(52, 211, 153, 0.06); border: 1px solid rgba(52, 211, 153, 0.24);
+      font-size: 12.5px; color: #d1fae5;
+    }
+    .install-tip code { background: rgba(0,0,0,0.35); padding: 2px 5px; border-radius: 4px; color: #a7f3d0; }
+
+    @media (max-width: 640px) {
+      body { padding: 14px 10px 44px; }
+      .card { padding: 14px; }
+      .dropzone { padding: 24px 12px; }
+      .btn { width: 100%; }
+      .control-right { width: 100%; }
+    }
   </style>
 </head>
 <body>
@@ -426,8 +244,8 @@
       <div class="brand">
         <div class="logo">MRX</div>
         <div>
-          <h1>MetalRTX Studio <span class="ver-pill">v0.2</span></h1>
-          <div class="subtitle">Lossless AOT converter &middot; Iris / OptiFine Java Packs (incl. <code>world0/</code>) &rarr; Apple Silicon Metal 2.4 <code>.mclpack</code></div>
+          <h1>MetalRTX Studio <span class="ver-pill">v0.3</span></h1>
+          <div class="subtitle">Universal Java &rarr; Apple Silicon Metal 2.4 batch converter &middot; SEUS, Bliss, Complementary, MakeUp, Photon</div>
         </div>
       </div>
       <div class="toolchain" id="toolchain">
@@ -438,79 +256,51 @@
     <div class="card">
       <div class="dropzone" id="dropzone">
         <div class="drop-icon">&#x2B06;</div>
-        <div class="drop-title" id="dropTitle">Drop any Java shader pack (.zip) here</div>
-        <div class="drop-sub">Converts <code>deferred*</code>, <code>composite*</code>, <code>final</code>, profiles &amp; sliders via <code>glslang &rarr; spirv-opt &rarr; spirv-cross</code></div>
-        <button type="button" class="btn" id="browseBtn">Browse .zip file</button>
-        <input type="file" id="fileInput" accept=".zip,application/zip" hidden>
+        <div class="drop-title" id="dropTitle">Drop one or multiple Java shader packs (.zip)</div>
+        <div class="drop-sub">Auto-normalizes GLSL 120/130/150/330, <code>world0/</code>, <code>sampler3D</code> fallbacks, and computes via <code>glslang &rarr; spirv-opt &rarr; spirv-cross</code></div>
+        <button type="button" class="btn" id="browseBtn">Choose .zip file(s)</button>
+        <input type="file" id="fileInput" accept=".zip,application/zip" multiple hidden>
       </div>
 
-      <div class="controls-row">
-        <div class="toggle-group">
+      <div class="controls-grid">
+        <div class="control-left">
+          <label class="toggle" style="color:var(--text);font-weight:600">
+            Target:
+            <select id="deviceTarget">
+              <option value="ipad_a16" selected>iPad A16 (6 GB)</option>
+              <option value="ios_4gb">iPhone &amp; Older iPad (4 GB)</option>
+              <option value="apple_m_series">M-Series iPad &amp; Mac</option>
+            </select>
+          </label>
           <label class="toggle">
             <input type="checkbox" id="optToggle" checked>
-            Enable lossless <code>spirv-opt -O</code>
+            <code>spirv-opt -O</code>
           </label>
           <label class="toggle">
             <input type="checkbox" id="strictToggle">
-            Strict mode (fail on warnings)
+            Strict mode
           </label>
         </div>
-        <button type="button" class="btn btn-primary" id="convertBtn" disabled>Convert to .mclpack</button>
+        <div class="control-right">
+          <button type="button" class="btn" id="clearBtn" disabled>Clear Queue</button>
+          <button type="button" class="btn btn-primary" id="convertBtn" disabled>Convert Queue</button>
+        </div>
       </div>
-
-      <div class="progress-bar-wrap" id="progress">
-        <div class="spinner"></div>
-        <span id="progressText">Compiling &amp; optimizing shaders for Apple Silicon MSL 2.4&hellip;</span>
-      </div>
-      <div class="error-banner" id="errorBanner"></div>
     </div>
 
-    <div class="card" id="results">
-      <div class="result-head">
-        <div>
-          <div class="pack-title">
-            <span id="resPackName">Pack</span>
-            <span class="badge" id="resBadge">PASSED</span>
-          </div>
-          <div class="meta-line" id="resMeta"></div>
-        </div>
-        <a id="downloadBtn" class="btn btn-primary" href="#" download style="display:none">
-          &#x2B07; Download .mclpack.zip
-        </a>
-      </div>
+    <div class="queue-bar" id="queueBar">
+      <div class="queue-title" id="queueSummary">Conversion Queue (0)</div>
+      <button type="button" class="btn btn-cyan" id="downloadAllBtn" style="display:none">
+        &#x2B07; Download All Converted Packs
+      </button>
+    </div>
 
-      <div class="stats-grid" id="statsGrid"></div>
+    <div id="queueList"></div>
 
-      <div class="section-title">Detected Profiles</div>
-      <div class="pill-list" id="profileList"></div>
-
-      <div class="section-title">Mapped Options &amp; Sliders</div>
-      <div class="pill-list" id="sliderList"></div>
-
-      <div class="section-title">Shader Passes</div>
-      <table>
-        <thead>
-          <tr>
-            <th>Pass</th>
-            <th>Status</th>
-            <th>GLSL &rarr; MSL</th>
-            <th>Format / I/O</th>
-            <th>Notes / Diagnostics</th>
-          </tr>
-        </thead>
-        <tbody id="passTableBody"></tbody>
-      </table>
-
-      <details id="diagDetails" style="display:none">
-        <summary id="diagSummary">Warnings &amp; Validation Diagnostics</summary>
-        <ul class="diag-list" id="diagList"></ul>
-      </details>
-
-      <div class="install-tip">
-        <strong>Install on iPad / iPhone:</strong> Send the downloaded <code>.mclpack.zip</code> via
-        <strong>LocalSend</strong>, unzip it, and place the <code>.mclpack</code> folder inside
-        <code>Files &rarr; On My iPad &rarr; Minecraft &rarr; MetalRTX/packs/</code>. Then pick it inside the MetalRTX in-game menu.
-      </div>
+    <div class="install-tip">
+      <strong>Install on iPad / iPhone:</strong> Transfer the downloaded <code>.mclpack.zip</code> via
+      <strong>LocalSend</strong>, unzip it, and place the <code>.mclpack</code> folder inside
+      <code>Files &rarr; On My iPad &rarr; Minecraft &rarr; MetalRTX/packs/</code>. Select it inside the in-game <strong>MRTX</strong> menu.
     </div>
   </div>
 
@@ -519,15 +309,19 @@
     const dropTitle = document.getElementById("dropTitle");
     const browseBtn = document.getElementById("browseBtn");
     const fileInput = document.getElementById("fileInput");
-    const convertBtn = document.getElementById("convertBtn");
+    const deviceTargetSel = document.getElementById("deviceTarget");
     const optToggle = document.getElementById("optToggle");
     const strictToggle = document.getElementById("strictToggle");
-    const progressEl = document.getElementById("progress");
-    const progressText = document.getElementById("progressText");
-    const errorBanner = document.getElementById("errorBanner");
-    const resultsEl = document.getElementById("results");
+    const convertBtn = document.getElementById("convertBtn");
+    const clearBtn = document.getElementById("clearBtn");
+    const queueBar = document.getElementById("queueBar");
+    const queueSummary = document.getElementById("queueSummary");
+    const queueList = document.getElementById("queueList");
+    const downloadAllBtn = document.getElementById("downloadAllBtn");
 
-    let selectedFile = null;
+    let queue = []; // { id, file, status, data, error }
+    let running = false;
+    let nextId = 1;
 
     function fmtBytes(n) {
       if (!n) return "0 B";
@@ -536,12 +330,10 @@
       return `${(n / (1024 * 1024)).toFixed(2)} MB`;
     }
 
-    function escapeHtml(s) {
+    function esc(s) {
       return String(s ?? "")
-        .replaceAll("&", "&amp;")
-        .replaceAll("<", "&lt;")
-        .replaceAll(">", "&gt;")
-        .replaceAll('"', "&quot;");
+        .replaceAll("&", "&amp;").replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;").replaceAll('"', "&quot;");
     }
 
     async function loadHealth() {
@@ -550,208 +342,181 @@
         const res = await fetch("/api/health");
         const data = await res.json();
         const tc = data.toolchain || {};
-        const items = [
-          ["glslang", !!tc.glslang],
-          ["spirv-opt", !!tc.spirv_opt],
-          ["spirv-cross", !!tc.spirv_cross],
-        ];
-        box.innerHTML = items
-          .map(([name, ok]) =>
-            `<span class="tc-pill ${ok ? "ok" : "miss"}"><span class="dot"></span>${name}: ${ok ? "ready" : "missing"}</span>`
-          )
-          .join("");
+        box.innerHTML = [
+          ["glslang", !!tc.glslang, tc.glslang_version],
+          ["spirv-opt", !!tc.spirv_opt, tc.spirv_opt_version],
+          ["spirv-cross", !!tc.spirv_cross, tc.spirv_cross_version],
+        ].map(([name, ok, ver]) =>
+          `<span class="tc-pill ${ok ? "ok" : "miss"}" title="${esc(ver || "")}"><span class="dot"></span>${name}: ${ok ? "ready" : "missing"}</span>`
+        ).join("");
       } catch {
         box.innerHTML = `<span class="tc-pill miss"><span class="dot"></span>server offline</span>`;
       }
     }
 
-    function setSelectedFile(file) {
-      selectedFile = file;
-      errorBanner.classList.remove("active");
-      if (file) {
-        dropTitle.textContent = `${file.name} (${fmtBytes(file.size)})`;
-        convertBtn.disabled = false;
-      } else {
-        dropTitle.textContent = "Drop any Java shader pack (.zip) here";
-        convertBtn.disabled = true;
+    function enqueueFiles(fileList) {
+      const files = Array.from(fileList || []).filter(f => f && f.name.toLowerCase().endsWith(".zip"));
+      if (!files.length) return;
+      for (const file of files) {
+        queue.push({ id: nextId++, file, status: "queued", data: null, error: null });
       }
+      updateUI();
+      if (!running) runQueue();
     }
 
-    browseBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      fileInput.click();
+    function updateUI() {
+      const readyJobs = queue.filter(j => j.data && j.data.job_id);
+      queueBar.classList.toggle("active", queue.length > 0);
+      queueSummary.textContent = `Conversion Queue (${queue.length} total · ${readyJobs.length} ready)`;
+      convertBtn.disabled = running || !queue.some(j => j.status === "queued" || j.status === "error");
+      clearBtn.disabled = running || queue.length === 0;
+      downloadAllBtn.style.display = readyJobs.length >= 2 ? "inline-flex" : "none";
+      dropTitle.textContent = queue.length
+        ? `${queue.length} pack(s) in queue — drop more .zip files anytime`
+        : "Drop one or multiple Java shader packs (.zip)";
+      renderCards();
+    }
+
+    function renderCards() {
+      queueList.innerHTML = queue.map(job => {
+        if (job.status === "queued") {
+          return `<div class="pack-card"><div class="pack-head"><div><div class="pack-name">${esc(job.file.name)} <span class="badge b-muted">Queued</span></div><div class="pack-meta">${fmtBytes(job.file.size)}</div></div></div></div>`;
+        }
+        if (job.status === "converting") {
+          return `<div class="pack-card"><div class="pack-head"><div><div class="pack-name">${esc(job.file.name)} <span class="badge b-info"><span class="spinner"></span>Converting</span></div><div class="pack-meta">Target: ${esc(deviceTargetSel.options[deviceTargetSel.selectedIndex].text)} &middot; Compiling to iOS MSL 2.4&hellip;</div></div></div></div>`;
+        }
+        if (job.status === "error" || !job.data?.report) {
+          return `<div class="pack-card"><div class="pack-head"><div><div class="pack-name">${esc(job.file.name)} <span class="badge b-fail">Error</span></div><div class="pack-meta" style="color:#fca5a5">${esc(job.error || "Conversion failed")}</div></div></div></div>`;
+        }
+
+        const d = job.data;
+        const rep = d.report;
+        const summ = rep.summary || {};
+        const val = d.validation || {};
+        const spv = rep.spirv_stats || {};
+        const savedPct = spv.raw_bytes > 0 ? Math.round((spv.saved_bytes / spv.raw_bytes) * 100) : 0;
+        const passed = d.status === "PASSED";
+        const statusCls = !passed ? "b-fail" : (rep.fallback_active ? "b-warn" : "b-pass");
+        const statusTxt = !passed ? "Failed" : (rep.fallback_active ? "Fallback Active" : "Ready");
+        const dialects = (rep.dialects_detected || []).map(x => `<span class="chip">${esc(x)}</span>`).join("");
+        const valBadge = `<span class="badge ${val.error_count ? "b-fail" : "b-pass"}">${val.error_count || 0} validator errors</span>`;
+
+        const rows = (rep.passes || []).map(p => {
+          let cls = "b-info", lbl = p.status;
+          if (p.status === "converted") { cls = "b-pass"; lbl = p.spirv_opt_used ? "Converted + Opt" : "Converted"; }
+          else if (p.status === "skipped_by_profile") { cls = "b-muted"; lbl = "Skipped (Profile)"; }
+          else if (p.status === "deferred_v05_compute") { cls = "b-warn"; lbl = "Compute v0.5"; }
+          else if (p.status === "deferred") { cls = "b-warn"; lbl = "Deferred v0.5"; }
+          else if (p.status === "failed") { cls = "b-fail"; lbl = "Failed"; }
+          const note = [p.reason, p.error, ...(p.compatibility_tags || [])].filter(Boolean).join(" · ");
+          return `<tr>
+            <td><strong>${esc(p.name)}</strong></td>
+            <td><span class="badge ${cls}">${esc(lbl)}</span></td>
+            <td><code>${esc(p.source_glsl_version || "?")} &rarr; MSL 2.4</code></td>
+            <td><code>${esc(p.pixel_format || "—")} @ ${esc(p.scale ?? 1.0)}x</code></td>
+            <td>${esc(note || "—")}</td>
+          </tr>`;
+        }).join("");
+
+        return `<div class="pack-card">
+          <div class="pack-head">
+            <div>
+              <div class="pack-name">
+                ${esc(d.pack_name || d.pack_id)}
+                <span class="badge ${statusCls}">${statusTxt}</span>
+                ${valBadge}
+              </div>
+              <div class="pack-meta">${esc(job.file.name)} &middot; ${esc(rep.device_target?.label || "")} &middot; ${fmtBytes(d.zip_size_bytes)}</div>
+            </div>
+            ${d.download_url ? `<a class="btn btn-primary" href="${esc(d.download_url)}" download="${esc(d.zip_filename)}">&#x2B07; Download .mclpack.zip</a>` : ""}
+          </div>
+          <div class="chips">${dialects}</div>
+          <div class="mini-stats">
+            <div class="stat-box"><div class="stat-lbl">Converted</div><div class="stat-val">${summ.converted ?? 0}</div><div class="stat-sub">${summ.failed ?? 0} failed</div></div>
+            <div class="stat-box"><div class="stat-lbl">Skipped / Profile</div><div class="stat-val">${summ.skipped_by_profile ?? 0}</div><div class="stat-sub">disabled by #error</div></div>
+            <div class="stat-box"><div class="stat-lbl">Deferred v0.5</div><div class="stat-val">${(summ.deferred ?? 0) + (summ.deferred_v05_compute ?? 0)}</div><div class="stat-sub">${summ.deferred_v05_compute ?? 0} compute/SSBO</div></div>
+            <div class="stat-box"><div class="stat-lbl">SPIR-V Savings</div><div class="stat-val">${rep.toolchain?.spirv_opt_ran ? `-${savedPct}%` : "Off"}</div><div class="stat-sub">${fmtBytes(spv.raw_bytes)} &rarr; ${fmtBytes(spv.opt_bytes)}</div></div>
+          </div>
+          <details>
+            <summary>Per-Pass Log (${(rep.passes || []).length} entries)</summary>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Pass</th><th>Status</th><th>Dialect</th><th>Format</th><th>Notes / Tags</th></tr></thead>
+                <tbody>${rows}</tbody>
+              </table>
+            </div>
+          </details>
+        </div>`;
+      }).join("");
+    }
+
+    async function runQueue() {
+      if (running) return;
+      running = true;
+      updateUI();
+      for (const job of queue) {
+        if (job.status !== "queued" && job.status !== "error") continue;
+        job.status = "converting";
+        job.error = null;
+        updateUI();
+        try {
+          const fd = new FormData();
+          fd.append("file", job.file);
+          fd.append("device_target", deviceTargetSel.value);
+          fd.append("no_opt", optToggle.checked ? "0" : "1");
+          fd.append("strict", strictToggle.checked ? "1" : "0");
+          const res = await fetch("/api/convert", { method: "POST", body: fd });
+          const data = await res.json();
+          if (!data.report) {
+            throw new Error(data.error || `HTTP ${res.status}`);
+          }
+          job.data = data;
+          job.status = "done";
+        } catch (err) {
+          job.error = err.message || String(err);
+          job.status = "error";
+        }
+        updateUI();
+      }
+      running = false;
+      updateUI();
+    }
+
+    downloadAllBtn.addEventListener("click", async () => {
+      const ids = queue.filter(j => j.data && j.data.job_id).map(j => j.data.job_id);
+      if (!ids.length) return;
+      const res = await fetch("/api/download-batch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ job_ids: ids }),
+      });
+      if (!res.ok) return;
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "MetalRTX_Converted_Packs.zip";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
     });
+
+    browseBtn.addEventListener("click", e => { e.stopPropagation(); fileInput.click(); });
     dropzone.addEventListener("click", () => fileInput.click());
     fileInput.addEventListener("change", () => {
-      if (fileInput.files && fileInput.files[0]) {
-        setSelectedFile(fileInput.files[0]);
-      }
+      enqueueFiles(fileInput.files);
+      fileInput.value = "";
     });
-
-    ["dragenter", "dragover"].forEach((ev) => {
-      dropzone.addEventListener(ev, (e) => {
-        e.preventDefault();
-        dropzone.classList.add("dragover");
-      });
-    });
-    ["dragleave", "drop"].forEach((ev) => {
-      dropzone.addEventListener(ev, (e) => {
-        e.preventDefault();
-        dropzone.classList.remove("dragover");
-      });
-    });
-    dropzone.addEventListener("drop", (e) => {
-      const f = e.dataTransfer?.files?.[0];
-      if (f) {
-        setSelectedFile(f);
-        runConvert();
-      }
-    });
-
-    convertBtn.addEventListener("click", runConvert);
-
-    async function runConvert() {
-      if (!selectedFile) return;
-      errorBanner.classList.remove("active");
-      resultsEl.classList.remove("active");
-      progressEl.classList.add("active");
-      progressText.textContent = `Converting ${selectedFile.name} → Apple Silicon MSL 2.4…`;
-      convertBtn.disabled = true;
-
-      try {
-        const fd = new FormData();
-        fd.append("file", selectedFile);
-        fd.append("no_opt", optToggle.checked ? "0" : "1");
-        fd.append("strict", strictToggle.checked ? "1" : "0");
-
-        const res = await fetch("/api/convert", { method: "POST", body: fd });
-        const data = await res.json();
-
-        if (!data.report) {
-          throw new Error(data.error || `Server returned HTTP ${res.status}`);
-        }
-        renderResults(data);
-      } catch (err) {
-        errorBanner.textContent = `Conversion failed: ${err.message || err}`;
-        errorBanner.classList.add("active");
-      } finally {
-        progressEl.classList.remove("active");
-        convertBtn.disabled = !selectedFile;
-      }
-    }
-
-    function renderResults(data) {
-      const rep = data.report;
-      const man = data.manifest || {};
-      const val = data.validation || {};
-      const passed = data.status === "PASSED";
-
-      document.getElementById("resPackName").textContent = data.pack_name || data.pack_id;
-      const badge = document.getElementById("resBadge");
-      badge.textContent = passed ? "PASSED" : "FAILED";
-      badge.className = `badge ${passed ? "badge-pass" : "badge-fail"}`;
-
-      document.getElementById("resMeta").textContent =
-        `id=${data.pack_id}  author="${man.author || "Unknown"}"  version=${man.version || "1.0.0"}  prefix="${rep.shaders_root_prefix || ""}"`;
-
-      const dl = document.getElementById("downloadBtn");
-      if (data.download_url) {
-        dl.href = data.download_url;
-        dl.download = data.zip_filename || `${data.pack_id}.mclpack.zip`;
-        dl.textContent = `⬇ Download ${data.zip_filename} (${fmtBytes(data.zip_size_bytes)})`;
-        dl.style.display = "inline-flex";
-      } else {
-        dl.style.display = "none";
-      }
-
-      const spv = rep.spirv_stats || {};
-      const savedPct = spv.raw_bytes > 0 ? Math.round((spv.saved_bytes / spv.raw_bytes) * 100) : 0;
-      const summ = rep.summary || {};
-
-      document.getElementById("statsGrid").innerHTML = [
-        ["Converted Passes", summ.converted ?? 0, `${summ.failed ?? 0} failed · ${summ.deferred ?? 0} deferred`],
-        ["Profiles", (rep.profile_order || []).length, (rep.profile_order || []).join(" / ") || "None"],
-        ["Mapped Options", `${rep.options_count ?? 0}/${rep.total_options_discovered ?? rep.options_count ?? 0}`, `${(rep.sliders_mapped || []).length} visible sliders`],
-        ["SPIR-V Opt", rep.toolchain?.spirv_opt_ran ? `-${savedPct}%` : "Off", `${fmtBytes(spv.raw_bytes)} → ${fmtBytes(spv.opt_bytes)}`],
-      ]
-        .map(([lbl, v, sub]) => `
-          <div class="stat-box">
-            <div class="stat-label">${escapeHtml(lbl)}</div>
-            <div class="stat-value">${escapeHtml(v)}</div>
-            <div class="stat-sub">${escapeHtml(sub)}</div>
-          </div>`)
-        .join("");
-
-      const profileList = document.getElementById("profileList");
-      profileList.innerHTML = (rep.profile_order || [])
-        .map((p) => `<span class="chip">${escapeHtml(p)}</span>`)
-        .join("") || `<span class="chip">None</span>`;
-
-      const sliderList = document.getElementById("sliderList");
-      const opts = man.options || [];
-      sliderList.innerHTML = opts
-        .map((o) => {
-          const isConst = o.binding === "constant";
-          return `<span class="chip">${escapeHtml(o.label)} <span class="kind ${isConst ? "const" : ""}">${isConst ? `fc(${o.slot})` : `u[${o.slot}]`}</span></span>`;
-        })
-        .join("") || `<span class="chip">No options detected</span>`;
-
-      const tbody = document.getElementById("passTableBody");
-      tbody.innerHTML = (rep.passes || [])
-        .map((p) => {
-          let bClass = "badge-info";
-          let label = p.status;
-          if (p.status === "converted") {
-            bClass = "badge-pass";
-            label = p.spirv_opt_used ? "Converted + Opt" : "Converted";
-          } else if (p.status === "deferred") {
-            bClass = "badge-warn";
-            label = "Deferred v0.5";
-          } else if (p.status === "failed") {
-            bClass = "badge-fail";
-            label = "Failed";
-          }
-          const stage = p.status === "converted"
-            ? `<code>GLSL ${escapeHtml(p.source_glsl_version || "?")} → MSL 2.4</code>`
-            : `<code>${escapeHtml(p.source_file)}</code>`;
-          const io = p.status === "converted"
-            ? `<code>${escapeHtml(p.pixel_format)}</code><br><code>[${escapeHtml((p.inputs || []).join(", "))}] → ${escapeHtml(p.output)}</code>`
-            : "&mdash;";
-          const notes = [];
-          if (p.reason) notes.push(p.reason);
-          if (p.error) notes.push(p.error);
-          if (p.includes?.length) notes.push(`includes: ${p.includes.join(", ")}`);
-          if (p.warnings?.length) notes.push(`${p.warnings.length} warning(s)`);
-          return `
-            <tr>
-              <td><strong>${escapeHtml(p.name)}</strong></td>
-              <td><span class="badge ${bClass}">${escapeHtml(label)}</span></td>
-              <td>${stage}</td>
-              <td>${io}</td>
-              <td>${escapeHtml(notes.join(" · ")) || "&mdash;"}</td>
-            </tr>`;
-        })
-        .join("");
-
-      const diags = [
-        ...(val.errors || []).map((e) => `[ERROR] ${e}`),
-        ...(val.warnings || []).map((w) => `[VAL WARN] ${w}`),
-        ...(rep.warnings || []).map((w) => `[WARN] ${w}`),
-        ...(rep.passes || []).flatMap((p) => (p.warnings || []).map((w) => `[${p.name}] ${w}`)),
-        ...(rep.passes || []).flatMap((p) => (p.fallback_uniforms || []).map((u) => `[${p.name} fallback] ${u}`)),
-      ];
-      const diagDetails = document.getElementById("diagDetails");
-      const diagList = document.getElementById("diagList");
-      if (diags.length) {
-        diagDetails.style.display = "block";
-        document.getElementById("diagSummary").textContent = `Diagnostics, Warnings & Fallbacks (${diags.length})`;
-        diagList.innerHTML = diags.map((d) => `<li>${escapeHtml(d)}</li>`).join("");
-      } else {
-        diagDetails.style.display = "none";
-      }
-
-      resultsEl.classList.add("active");
-    }
+    ["dragenter", "dragover"].forEach(ev => dropzone.addEventListener(ev, e => {
+      e.preventDefault(); dropzone.classList.add("dragover");
+    }));
+    ["dragleave", "drop"].forEach(ev => dropzone.addEventListener(ev, e => {
+      e.preventDefault(); dropzone.classList.remove("dragover");
+    }));
+    dropzone.addEventListener("drop", e => enqueueFiles(e.dataTransfer?.files));
+    convertBtn.addEventListener("click", runQueue);
+    clearBtn.addEventListener("click", () => { queue = []; updateUI(); });
 
     loadHealth();
   </script>

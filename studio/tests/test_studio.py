@@ -313,6 +313,39 @@ class EndToEndConversionTests(unittest.TestCase):
         self.assertNotIn("[[color(", comp_msl)
         self.assertIn("return float4(out.", comp_msl)
 
+    def test_all_five_shader_families_and_device_targets(self) -> None:
+        from studio.tests.build_family_fixtures import write_all_family_fixtures
+
+        fam_dir = self.tmpdir / "families"
+        out_dir = self.tmpdir / "families_out"
+        zips = write_all_family_fixtures(fam_dir)
+        self.assertEqual(len(zips), 5)
+
+        for zp in zips:
+            target = "ios_4gb" if "MakeUp" in zp.name else ("apple_m_series" if "PTGI" in zp.name else "ipad_a16")
+            res = convert_pack(zp, out_dir, make_zip=True, enable_spirv_opt=True, device_target=target)
+            self.assertTrue(res.success, f"{zp.name} failed: {res.validation.errors} / {res.report['passes']}")
+            self.assertEqual(res.validation.error_count if hasattr(res.validation, "error_count") else len(res.validation.errors), 0)
+            self.assertEqual(res.manifest["device_target"]["id"], target)
+            self.assertEqual(res.report["studio_version"], "0.3.0")
+
+            if "MakeUp" in zp.name:
+                self.assertEqual(res.manifest["passes"][0]["scale"], 0.75)
+                self.assertTrue(res.manifest["passes"][-1]["is_final"])
+                self.assertEqual(res.manifest["passes"][-1]["scale"], 1.0)
+            elif "Bliss_Photon" in zp.name:
+                by_name = {p["name"]: p for p in res.report["passes"]}
+                self.assertEqual(by_name["composite2"]["status"], "skipped_by_profile")
+                self.assertEqual(by_name["composite3"]["status"], "converted")
+                self.assertIn("directive_sanitized", by_name["composite3"]["compatibility_tags"])
+                self.assertEqual(by_name["deferred"]["status"], "converted")
+                self.assertIn("sampler3d_2d_fallback", by_name["deferred"]["compatibility_tags"])
+            elif "SEUS_PTGI" in zp.name:
+                by_name = {p["name"]: p for p in res.report["passes"]}
+                self.assertEqual(by_name["composite"]["status"], "deferred_v05_compute")
+                self.assertEqual(by_name["deferred.csh"]["status"], "deferred_v05_compute")
+                self.assertGreaterEqual(res.report["summary"]["converted"], 2)
+
     def test_cli_invocation(self) -> None:
         out_dir = self.tmpdir / "cli_out"
         proc = subprocess.run(
@@ -426,38 +459,66 @@ class WebServerTests(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             health = json.loads(resp.read().decode("utf-8"))
             self.assertTrue(health["toolchain"]["ready"])
+            self.assertEqual(health["studio_version"], "0.3.0")
+            self.assertIn("glslang_version", health["toolchain"])
+            self.assertEqual(len(health["device_targets"]), 3)
 
-        # POST multipart/form-data upload simulating browser dropzone.
-        boundary = "----MRTXStudioTestBoundary"
-        zip_bytes = _ensure_fixture().read_bytes()
-        body = (
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="file"; filename="MiniVibrant_Java.zip"\r\n'
-            f"Content-Type: application/zip\r\n\r\n"
-        ).encode("utf-8") + zip_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        # POST two multipart uploads (device_target=ipad_a16) and test /api/download + /api/download-batch.
+        def upload(fname: str, raw: bytes, target: str) -> dict:
+            boundary = "----MRTXStudioTestBoundary"
+            body = (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="device_target"\r\n\r\n{target}\r\n'
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="file"; filename="{fname}"\r\n'
+                f"Content-Type: application/zip\r\n\r\n"
+            ).encode("utf-8") + raw + f"\r\n--{boundary}--\r\n".encode("utf-8")
+            req = urlrequest.Request(
+                f"{base}/api/convert",
+                data=body,
+                method="POST",
+                headers={
+                    "Content-Type": f"multipart/form-data; boundary={boundary}",
+                    "Content-Length": str(len(body)),
+                },
+            )
+            with urlrequest.urlopen(req) as resp:
+                self.assertEqual(resp.status, 200)
+                return json.loads(resp.read().decode("utf-8"))
 
-        req = urlrequest.Request(
-            f"{base}/api/convert",
-            data=body,
-            method="POST",
-            headers={
-                "Content-Type": f"multipart/form-data; boundary={boundary}",
-                "Content-Length": str(len(body)),
-            },
-        )
-        with urlrequest.urlopen(req) as resp:
-            self.assertEqual(resp.status, 200)
-            payload = json.loads(resp.read().decode("utf-8"))
-            self.assertEqual(payload["status"], "PASSED")
-            self.assertEqual(payload["pack_id"], "MiniVibrant")
-            dl_url = payload["download_url"]
-            self.assertTrue(dl_url)
+        payload1 = upload("MiniVibrant_Java.zip", _ensure_fixture().read_bytes(), "ipad_a16")
+        self.assertEqual(payload1["status"], "PASSED")
+        self.assertEqual(payload1["pack_id"], "MiniVibrant")
+        self.assertEqual(payload1["manifest"]["device_target"]["id"], "ipad_a16")
+        dl_url = payload1["download_url"]
+        self.assertTrue(dl_url)
+        self.assertTrue(payload1["job_id"])
 
         with urlrequest.urlopen(f"{base}{dl_url}") as resp:
             self.assertEqual(resp.status, 200)
             self.assertEqual(resp.headers.get("Content-Type"), "application/zip")
-            dl_bytes = resp.read()
-            self.assertGreater(len(dl_bytes), 500)
+            self.assertGreater(len(resp.read()), 500)
+
+        payload2 = upload("MiniVibrant_Copy.zip", _ensure_fixture().read_bytes(), "ios_4gb")
+        self.assertEqual(payload2["manifest"]["device_target"]["id"], "ios_4gb")
+        self.assertTrue(payload2["job_id"])
+
+        batch_body = json.dumps({"job_ids": [payload1["job_id"], payload2["job_id"]]}).encode("utf-8")
+        batch_req = urlrequest.Request(
+            f"{base}/api/download-batch",
+            data=batch_body,
+            method="POST",
+            headers={"Content-Type": "application/json", "Content-Length": str(len(batch_body))},
+        )
+        with urlrequest.urlopen(batch_req) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.headers.get("Content-Type"), "application/zip")
+            batch_bytes = resp.read()
+        with tempfile.NamedTemporaryFile(suffix=".zip") as tf:
+            tf.write(batch_bytes)
+            tf.flush()
+            with zipfile.ZipFile(tf.name, "r") as zf:
+                self.assertEqual(len(zf.namelist()), 2)
 
 
 if __name__ == "__main__":

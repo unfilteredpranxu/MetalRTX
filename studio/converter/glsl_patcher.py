@@ -9,6 +9,7 @@ from .contract import (
     ALL_KNOWN_SAMPLERS,
     BUFFER_ALIASES,
     IRIS_UNIFORM_MAP,
+    MAX_METAL_COLOR_ATTACHMENTS,
     MRTX_FRAME_UNIFORMS_GLSL,
     RUNTIME_TEXTURES,
 )
@@ -115,6 +116,8 @@ class PatchResult:
     used_constant_options: list[ManifestOption]
     used_fallback_uniforms: list[str]
     unsupported_extensions: list[str]
+    compatibility_tags: list[str] = field(default_factory=list)
+    is_compute_deferred: bool = False
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
@@ -521,6 +524,44 @@ def _replace_identifier_map(code: str, mapping: dict[str, str]) -> tuple[str, se
 
 
 def _rewrite_compat_samplers(code: str) -> str:
+    # Lower legacy GLSL 120 shadow2D*(s, vec3, ...) to 2D .xy lookups for sampler2D bindings.
+    shadow_call_re = re.compile(r"\b(shadow2DLod|shadow2DProj|shadow2D)\s*\(")
+    parts: list[str] = []
+    pos = 0
+    while True:
+        m = shadow_call_re.search(code, pos)
+        if not m:
+            parts.append(code[pos:])
+            break
+        parts.append(code[pos : m.start()])
+        fn = m.group(1)
+        open_p = m.end() - 1
+        depth = 0
+        close_p = -1
+        for i in range(open_p, len(code)):
+            if code[i] == "(":
+                depth += 1
+            elif code[i] == ")":
+                depth -= 1
+                if depth == 0:
+                    close_p = i
+                    break
+        if close_p == -1:
+            parts.append(code[m.start() :])
+            break
+        args = _split_top_level_args(code[open_p + 1 : close_p])
+        if fn == "shadow2D" and len(args) >= 2:
+            extra = f", {', '.join(args[2:])}" if len(args) > 2 else ""
+            parts.append(f"texture({args[0]}, ({args[1]}).xy{extra})")
+        elif fn == "shadow2DLod" and len(args) >= 3:
+            parts.append(f"textureLod({args[0]}, ({args[1]}).xy, {args[2]})")
+        elif fn == "shadow2DProj" and len(args) >= 2:
+            parts.append(f"textureProj({args[0]}, {args[1]})")
+        else:
+            parts.append(code[m.start() : close_p + 1])
+        pos = close_p + 1
+    code = "".join(parts)
+
     repls = [
         (r"\btexture2DLodEXT\s*\(", "textureLod("),
         (r"\btexture2DLod\s*\(", "textureLod("),
@@ -529,14 +570,111 @@ def _rewrite_compat_samplers(code: str) -> str:
         (r"\btexture2DProj\s*\(", "textureProj("),
         (r"\btexture2DBias\s*\(", "texture("),
         (r"\btexture2D\s*\(", "texture("),
+        (r"\btexture3DLod\s*\(", "textureLod("),
+        (r"\btexture3D\s*\(", "texture("),
+        (r"\btextureCubeLod\s*\(", "textureLod("),
         (r"\btextureCube\s*\(", "texture("),
-        (r"\bshadow2D\s*\(", "texture("),
     ]
     pat_list = [(re.compile(p), r) for p, r in repls]
     cur = code
     for pat, r in pat_list:
-        cur = _sub_outside_comments_and_strings(cur, pat, lambda _m, rep=r: rep)
+        cur = _sub_outside_comments_and_strings(cur, pat, lambda _m, rep=r: rep, skip_preprocessor=True)
     return cur
+
+
+def _split_top_level_args(arg_str: str) -> list[str]:
+    args: list[str] = []
+    depth = 0
+    start = 0
+    for i, ch in enumerate(arg_str):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            args.append(arg_str[start:i].strip())
+            start = i + 1
+    tail = arg_str[start:].strip()
+    if tail:
+        args.append(tail)
+    return args
+
+
+def _rewrite_sampler3d_to_2d_fallback(code: str, s3d_names: set[str]) -> tuple[str, bool]:
+    """Downgrade sampler3D types and 3D lookups to safe 2D .xy lookups for pre-v0.5 runtimes."""
+    # Collect parameter names and macro aliases referring to sampler3D textures.
+    tracked: set[str] = set(s3d_names)
+    for m in re.finditer(r"\bsampler3D\s+([A-Za-z_][A-Za-z0-9_]*)\b", code):
+        tracked.add(m.group(1))
+    # Follow simple `#define ALIAS <s3d>` macros (e.g. Photon ATMOSPHERE_SCATTERING_LUT depthtex0).
+    changed = True
+    while changed:
+        changed = False
+        for m in re.finditer(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b", code, re.MULTILINE):
+            alias, target = m.group(1), m.group(2)
+            if target in tracked and alias not in tracked:
+                tracked.add(alias)
+                changed = True
+
+    if not tracked:
+        return code, False
+
+    # Rewrite calls whose first argument is a tracked sampler3D identifier.
+    call_re = re.compile(r"\b(texture|textureLod|textureGrad|texelFetch|textureSize)\s*\(")
+    out: list[str] = []
+    pos = 0
+    rewrote_any = False
+    while True:
+        m = call_re.search(code, pos)
+        if not m:
+            out.append(code[pos:])
+            break
+        out.append(code[pos : m.start()])
+        fn = m.group(1)
+        open_paren = m.end() - 1
+        depth = 0
+        close_paren = -1
+        for i in range(open_paren, len(code)):
+            if code[i] == "(":
+                depth += 1
+            elif code[i] == ")":
+                depth -= 1
+                if depth == 0:
+                    close_paren = i
+                    break
+        if close_paren == -1:
+            out.append(code[m.start() :])
+            break
+        arg_text = code[open_paren + 1 : close_paren]
+        args = _split_top_level_args(arg_text)
+        first_id = args[0].strip() if args else ""
+        if first_id in tracked:
+            rewrote_any = True
+            if fn == "texture" and len(args) >= 2:
+                extra = f", {', '.join(args[2:])}" if len(args) > 2 else ""
+                out.append(f"texture({args[0]}, ({args[1]}).xy{extra})")
+            elif fn == "textureLod" and len(args) >= 3:
+                out.append(f"textureLod({args[0]}, ({args[1]}).xy, {args[2]})")
+            elif fn == "textureGrad" and len(args) >= 4:
+                out.append(f"textureGrad({args[0]}, ({args[1]}).xy, ({args[2]}).xy, ({args[3]}).xy)")
+            elif fn == "texelFetch" and len(args) >= 3:
+                out.append(f"texelFetch({args[0]}, ({args[1]}).xy, {args[2]})")
+            elif fn == "textureSize" and len(args) >= 2:
+                out.append(f"ivec3(textureSize({args[0]}, {args[1]}), 1)")
+            else:
+                out.append(code[m.start() : close_paren + 1])
+        else:
+            out.append(code[m.start() : close_paren + 1])
+        pos = close_paren + 1
+
+    rewritten = "".join(out)
+    # Finally downgrade type keyword sampler3D -> sampler2D outside comments/strings.
+    rewritten = _sub_outside_comments_and_strings(
+        rewritten,
+        re.compile(r"\bsampler3D\b"),
+        lambda _m: "sampler2D",
+    )
+    return rewritten, (rewrote_any or ("sampler3D" in code))
 
 
 def _strip_const_for_dynamic_exprs(code: str) -> str:
@@ -573,24 +711,31 @@ def patch_fragment_pass(
     expanded_source: str,
     option_by_glsl: dict[str, ManifestOption],
     prior_buffer_outputs: dict[str, str],
+    *,
+    fallback_sampler3d: bool = True,
 ) -> PatchResult:
     """Patch a preprocessed Iris/OptiFine fragment shader into Vulkan GLSL 450."""
     warnings: list[str] = []
     errors: list[str] = []
     unsupported_exts: list[str] = []
+    compat_tags: list[str] = []
+    is_compute_deferred = False
 
     raw_src = expanded_source.replace("\r\n", "\n").replace("\r", "\n")
     drawbuffers = _parse_drawbuffers(raw_src)
     output_targets = [f"colortex{idx}" for idx in drawbuffers]
     if len(drawbuffers) > 1:
+        compat_tags.append("mrt_single_attachment")
         warnings.append(
             f"Pass '{pass_name}' writes multiple DRAWBUFFERS {drawbuffers}; "
-            "MRTXPackManager v0.4.3 attaches colorAttachments[0] only, so secondary MRT outputs "
-            "will be preserved in GLSL compilation and warned/trimmed in MSL post-processing."
+            "MRTXPackManager v0.4.4 attaches colorAttachments[0] only, so secondary MRT outputs "
+            "are preserved in struct main0_out without [[color(N)]] attributes."
         )
 
     vm = _VERSION_LINE_RE.search(raw_src)
     source_version = f"{vm.group(1)} {vm.group(2) or ''}".strip() if vm else "unspecified"
+    if vm and int(vm.group(1)) <= 150:
+        compat_tags.append(f"glsl_legacy_{vm.group(1)}")
 
     # Identify constant bool options for brace-depth-aware #ifdef conversion.
     const_bool_options: dict[str, ManifestOption] = {
@@ -599,9 +744,11 @@ def patch_fragment_pass(
         if v.binding == "constant" and v.opt_type == "bool"
     }
 
-    # Check for compute/SSBO/imageStore constructs unsupported in v0.4.3 fragment passes.
+    # Check for compute/SSBO/imageStore constructs unsupported in v0.4.4 fragment passes.
     cs_match = _COMPUTE_STORAGE_RE.search(_strip_comments_keep_newlines(raw_src))
     if cs_match:
+        is_compute_deferred = True
+        compat_tags.append("deferred_v05_compute")
         errors.append(
             f"Unsupported compute/storage construct '{cs_match.group(0)}' "
             "(imageLoad/imageStore/SSBO requires MetalRTX v0.5 compute support)."
@@ -638,7 +785,7 @@ def patch_fragment_pass(
         if re.match(r"^[ \t]*#[ \t]*version\b", line):
             continue
 
-        # Handle #extension.
+        # Handle #extension pragmas cleanly (strip GL_ARB_*/GL_EXT_* that break Vulkan GLSL 450).
         em = _EXT_LINE_RE.match(line)
         if em:
             ext_name = em.group(1)
@@ -650,6 +797,12 @@ def patch_fragment_pass(
                 msg = f"Unsupported extension '{ext_name}' ({ext_behavior}): {_UNSUPPORTED_EXTENSIONS[ext_name]}"
                 warnings.append(msg)
                 cleaned_lines.append(f"/* MRTX WARNING: {msg} */")
+                continue
+            if ext_name.startswith(("GL_ARB_", "GL_EXT_", "GL_OES_")):
+                warnings.append(
+                    f"Stripped legacy extension '{ext_name}: {ext_behavior}' for Vulkan GLSL 450 compatibility."
+                )
+                cleaned_lines.append(f"// [MRTX stripped extension] {line.strip()}")
                 continue
             warnings.append(f"Pass-through extension '{ext_name}: {ext_behavior}' (verify Vulkan compatibility).")
             cleaned_lines.append(line)
@@ -704,10 +857,17 @@ def patch_fragment_pass(
             if utype == "sampler3D":
                 for uname in names:
                     declared_sampler3d.add(uname)
-                warnings.append(
-                    f"3D LUT sampler '{', '.join(names)}' (sampler3D) is not yet provided by MRTXPackManager v0.4.3."
-                )
-                cleaned_lines.append(f"// [MRTX unsupported sampler3D] {line.strip()}")
+                if fallback_sampler3d:
+                    compat_tags.append("sampler3d_2d_fallback")
+                    warnings.append(
+                        f"3D LUT sampler '{', '.join(names)}' (sampler3D) mapped to safe 2D fallback (colortex0 .xy lookup) pending MetalRTX v0.5 3D textures."
+                    )
+                    cleaned_lines.append(f"// [MRTX sampler3D -> 2D fallback] {line.strip()}")
+                else:
+                    warnings.append(
+                        f"3D LUT sampler '{', '.join(names)}' (sampler3D) is not yet provided by MRTXPackManager v0.4.4."
+                    )
+                    cleaned_lines.append(f"// [MRTX unsupported sampler3D] {line.strip()}")
                 continue
             # Built-in Iris uniform?
             unmapped_names: list[str] = []
@@ -734,6 +894,12 @@ def patch_fragment_pass(
                 )
             continue
 
+        # Strip legacy `attribute` declarations if encountered in stray includes.
+        if re.match(r"^[ \t]*attribute[ \t]+", line):
+            warnings.append(f"Stripped legacy fragment attribute declaration: {line.strip()}")
+            cleaned_lines.append(f"// [MRTX legacy attribute] {line.strip()}")
+            continue
+
         # Strip varying / in declarations from vertex stage and record for mapping.
         varm = _VARYING_DECL_RE.match(line)
         if varm:
@@ -755,9 +921,25 @@ def patch_fragment_pass(
     )
     body = "\n".join(cleaned_lines)
 
-    # Upgrade legacy GLSL texture* functions and rename reserved `sampler` params.
+    # Upgrade legacy GLSL texture* functions, rename reserved `sampler` params,
+    # and apply automatic 2D-fallback lowering for sampler3D 3D LUTs when enabled.
     body = _rewrite_compat_samplers(body)
     body = _rename_reserved_sampler_params(body)
+    if fallback_sampler3d and (declared_sampler3d or "sampler3D" in body):
+        body, did_s3d = _rewrite_sampler3d_to_2d_fallback(body, declared_sampler3d)
+        if did_s3d and "sampler3d_2d_fallback" not in compat_tags:
+            compat_tags.append("sampler3d_2d_fallback")
+
+    # Replace legacy gl_Color with neutral vec4(1.0) fallback.
+    if re.search(r"\bgl_Color\b", _strip_comments_keep_newlines(body)):
+        compat_tags.append("gl_color_fallback")
+        warnings.append("Replaced legacy 'gl_Color' with neutral vec4(1.0) fallback.")
+        body = _sub_outside_comments_and_strings(
+            body, re.compile(r"\bgl_Color\b"), lambda _m: "vec4(1.0)", skip_preprocessor=True
+        )
+
+    if re.search(r"\bgl_FragCoord\b", _strip_comments_keep_newlines(body)):
+        compat_tags.append("gl_fragcoord_remapped")
 
     # Map varyings: texcoord -> layout(location = 0) in vec2 <name>; extras -> fallback globals.
     in_decls: list[str] = []
@@ -809,34 +991,42 @@ def patch_fragment_pass(
     if texcoord_name is None:
         in_decls.append("layout(location = 0) in vec2 _mrtx_texcoord;")
 
-    # Handle gl_FragColor / gl_FragData[N].
+    # Handle gl_FragColor / gl_FragData[N] (clamped safely to Metal's 8-attachment limit 0..7).
     code_no_comments = _strip_comments_keep_newlines(body)
     uses_frag_color = bool(re.search(r"\bgl_FragColor\b", code_no_comments))
-    frag_data_indices = sorted({int(m.group(1)) for m in re.finditer(r"\bgl_FragData\s*\[\s*(\d+)\s*\]", code_no_comments)})
+    raw_frag_data_indices = sorted({int(m.group(1)) for m in re.finditer(r"\bgl_FragData\s*\[\s*(\d+)\s*\]", code_no_comments)})
     out_decls: list[str] = []
-    out_slots: set[int] = set()
+    out_slots: dict[int, str] = {}
     if uses_frag_color:
-        out_slots.add(0)
+        out_slots[0] = "mrtx_fragColor"
         body = _sub_outside_comments_and_strings(
-            body, re.compile(r"\bgl_FragColor\b"), lambda _m: "mrt_out_0"
+            body, re.compile(r"\bgl_FragColor\b"), lambda _m: "mrtx_fragColor", skip_preprocessor=True
         )
-    for idx in frag_data_indices:
-        out_slots.add(idx)
+    for idx in raw_frag_data_indices:
+        clamped_idx = idx if idx < MAX_METAL_COLOR_ATTACHMENTS else (MAX_METAL_COLOR_ATTACHMENTS - 1)
+        if idx >= MAX_METAL_COLOR_ATTACHMENTS:
+            warnings.append(
+                f"Pass '{pass_name}': clamped gl_FragData[{idx}] to Metal attachment limit {clamped_idx}."
+            )
+        var_name = out_slots.get(clamped_idx, f"mrtx_fragData_{clamped_idx}")
+        out_slots[clamped_idx] = var_name
         body = _sub_outside_comments_and_strings(
             body,
             re.compile(rf"\bgl_FragData\s*\[\s*{idx}\s*\]"),
-            lambda _m, i=idx: f"mrt_out_{i}",
+            lambda _m, v=var_name: v,
+            skip_preprocessor=True,
         )
     if not out_slots and not re.search(r"\blayout\s*\([^)]*location\s*=\s*\d+[^)]*\)\s*out\b", code_no_comments):
-        # Preserve shaders that declare custom `out vec4` already; otherwise default slot 0.
         if not re.search(r"\bout\s+vec4\b", code_no_comments):
-            out_slots.add(0)
-    for idx in sorted(out_slots):
-        out_decls.append(f"layout(location = {idx}) out vec4 mrt_out_{idx};")
+            out_slots[0] = "mrtx_fragColor"
+    for idx in sorted(out_slots.keys()):
+        out_decls.append(f"layout(location = {idx}) out vec4 {out_slots[idx]};")
     if any(idx > 0 for idx in out_slots):
+        if "mrt_single_attachment" not in compat_tags:
+            compat_tags.append("mrt_single_attachment")
         warnings.append(
-            f"Pass '{pass_name}' writes gl_FragData indices {sorted(out_slots)}; "
-            "only attachment 0 is currently bound by MRTXPackManager v0.4.3."
+            f"Pass '{pass_name}' writes gl_FragData indices {sorted(out_slots.keys())}; "
+            "only attachment 0 is currently bound by MRTXPackManager v0.4.4."
         )
 
     # Replace option references (uniform -> customParamsVec, constant -> spec const).
@@ -973,7 +1163,25 @@ def patch_fragment_pass(
             if oc == canon:
                 sampler_expr_map[orig] = tex_var
 
+    # Bind safe 2D fallback sampler2D slots for any lowered sampler3D LUT declarations.
+    s3d_sampler_map: dict[str, str] = {}
+    if fallback_sampler3d and declared_sampler3d:
+        for s3d_name in sorted(declared_sampler3d):
+            if not re.search(rf"(?<![.\w]){re.escape(s3d_name)}\b", code_scan):
+                continue
+            tex_slot = len(input_logical_names)
+            tex_var = f"_mrtx_tex_s3d_{s3d_name}"
+            tex_decls.append(f"layout(set = 0, binding = {tex_slot}) uniform sampler2D {tex_var};")
+            input_logical_names.append(f"s3d_{s3d_name}")
+            # Always bind colortex0 as safe texture2d<float> fallback (never depth2d<float>).
+            input_manifest_names.append("colortex0")
+            input_is_depth0.append(False)
+            input_is_depth_any.append(False)
+            s3d_sampler_map[s3d_name] = tex_var
+
     body = _replace_sampler_map(body, sampler_expr_map)
+    if s3d_sampler_map:
+        body = _replace_sampler_map(body, s3d_sampler_map)
 
     # Insert zero-initialized struct varying fallbacks right after their struct definition so type is in scope.
     for sv_type, sv_name in struct_fallback_varyings:
@@ -989,7 +1197,7 @@ def patch_fragment_pass(
     # Assemble final Vulkan GLSL 450 source.
     header_parts: list[str] = [
         "#version 450",
-        f"// Patched by MetalRTX Studio v0.2 (pass: {pass_name}, source GLSL: {source_version})",
+        f"// Patched by MetalRTX Studio v0.3 (pass: {pass_name}, source GLSL: {source_version})",
         "",
         "// Standard Iris / OptiFine built-in preprocessor macros",
         "#ifndef MC_VERSION",
@@ -1063,6 +1271,8 @@ def patch_fragment_pass(
         used_constant_options=used_constant_options,
         used_fallback_uniforms=used_fallback_uniforms,
         unsupported_extensions=unsupported_exts,
+        compatibility_tags=list(dict.fromkeys(compat_tags)),
+        is_compute_deferred=is_compute_deferred,
         warnings=warnings,
         errors=errors,
     )

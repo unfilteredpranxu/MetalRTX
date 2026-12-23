@@ -118,70 +118,23 @@ jobs:
           set -euo pipefail
           python3 -m unittest discover -s studio/tests -v
 
-      - name: Convert multi-feature fixtures and compile EVERY .metal with Apple xcrun metal
+      - name: Convert all 5 shader-family fixtures and compile EVERY .metal with Apple xcrun metal
         run: |
           set -euo pipefail
           rm -rf build/ci_metal_gate
           mkdir -p build/ci_metal_gate/fixtures build/ci_metal_gate/out
 
-          # 1. Bundled GLSL 120/130 fixture
-          python3 studio/tests/build_fixture.py
-          python3 studio/mclpack_convert.py \
-            --input studio/tests/fixtures/MiniVibrant_Java.zip \
-            --output build/ci_metal_gate/out
+          PYTHONPATH=. python3 studio/tests/build_family_fixtures.py build/ci_metal_gate/fixtures
 
-          # 2. Multi-feature GLSL 330 world0/ + gl_FragCoord + multi-output main0_out + sampler2D helper fixture
-          python3 - <<'PY'
-          from pathlib import Path
-          root = Path("build/ci_metal_gate/fixtures/GatePack/shaders")
-          (root / "world0").mkdir(parents=True, exist_ok=True)
-          (root / "include").mkdir(parents=True, exist_ok=True)
-          (root / "shaders.properties").write_text("profile.HIGH = !ENABLE_DOF\n", encoding="utf-8")
-          (root / "include" / "helpers.glsl").write_text(
-              "vec3 sampleBoosted(sampler2D s, vec2 uv) { return texture(s, uv).rgb * 1.05; }\n",
-              encoding="utf-8",
-          )
-          (root / "world0" / "composite.fsh").write_text(
-              "#version 330 compatibility\n"
-              "/* RENDERTARGETS: 0,1 */\n"
-              "uniform sampler2D colortex0;\n"
-              "uniform sampler2D depthtex0;\n"
-              "uniform float viewWidth;\n"
-              "uniform float viewHeight;\n"
-              "in vec2 texcoord;\n"
-              '#include "/include/helpers.glsl"\n'
-              "layout(location = 0) out vec3 out_color;\n"
-              "layout(location = 1) out vec4 out_meta;\n"
-              "void main() {\n"
-              "    vec2 p = gl_FragCoord.xy / max(vec2(viewWidth, viewHeight), vec2(1.0));\n"
-              "    float d = texture(depthtex0, texcoord).r;\n"
-              "    out_color = sampleBoosted(colortex0, mix(texcoord, p, 0.25)) + vec3(d * 0.01);\n"
-              "    out_meta = vec4(p, d, 1.0);\n"
-              "    if (int(gl_FragCoord.x) == 0) { out_meta.w = 0.0; }\n"
-              "}\n",
-              encoding="utf-8",
-          )
-          (root / "world0" / "composite2.fsh").write_text(
-              "#version 330 compatibility\n"
-              "#error Disabled when DOF is off\n"
-              "void main() {}\n",
-              encoding="utf-8",
-          )
-          (root / "world0" / "final.fsh").write_text(
-              "#version 120\n"
-              "uniform sampler2D colortex0;\n"
-              "varying vec2 texcoord;\n"
-              "void main() {\n"
-              "    gl_FragColor = vec4(texture2D(colortex0, texcoord).rgb, 1.0);\n"
-              "}\n",
-              encoding="utf-8",
-          )
-          PY
-          python3 studio/mclpack_convert.py \
-            --input build/ci_metal_gate/fixtures/GatePack \
-            --output build/ci_metal_gate/out
+          for zp in build/ci_metal_gate/fixtures/*.zip; do
+            echo "=== Converting fixture: $zp ==="
+            python3 studio/mclpack_convert.py \
+              --input "$zp" \
+              --output build/ci_metal_gate/out \
+              --device-target ipad_a16
+          done
 
-          # 3. Compile EVERY generated .metal shader with Apple's real iOS Metal 2.4 compiler.
+          # Compile 100% of every emitted .metal shader across all 5 families with Apple's iOS Metal 2.4 compiler.
           COUNT=0
           while IFS= read -r -d '' mfile; do
             COUNT=$((COUNT + 1))
@@ -190,8 +143,8 @@ jobs:
             xcrun -sdk iphoneos metal -std=ios-metal2.4 -Werror -c "$mfile" -o "$airfile"
           done < <(find build/ci_metal_gate/out -name "*.metal" -print0 | sort -z)
 
-          if [ "$COUNT" -eq 0 ]; then
-            echo "ERROR: No .metal files found to verify!"
+          if [ "$COUNT" -lt 10 ]; then
+            echo "ERROR: Expected >= 10 generated .metal files across 5 shader families, found $COUNT!"
             exit 1
           fi
-          echo "PASS: Apple xcrun -sdk iphoneos metal compiled $COUNT/$COUNT generated .metal shaders cleanly."
+          echo "PASS: Apple xcrun -sdk iphoneos metal -Werror compiled $COUNT/$COUNT generated .metal shaders across all 5 shader families."

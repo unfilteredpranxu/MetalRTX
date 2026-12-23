@@ -371,12 +371,70 @@ def _resolve_include_path(
     return None
 
 
+def _sanitize_preprocessor_directives(source: str) -> tuple[str, list[str]]:
+    """Repair orphan #endif/#else/#elif lines and auto-close missing #endif at EOF."""
+    dir_re = re.compile(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b")
+    out_lines: list[str] = []
+    warnings: list[str] = []
+    stack: list[tuple[str, int]] = []
+    in_block_comment = False
+
+    for line_no, line in enumerate(source.split("\n"), start=1):
+        if in_block_comment:
+            if "*/" in line:
+                in_block_comment = False
+            out_lines.append(line)
+            continue
+
+        stripped = line.lstrip()
+        if not stripped.startswith("//"):
+            clean = _COMMENT_STRIP_RE.sub("", line)
+            if "/*" in clean and "*/" not in clean:
+                in_block_comment = True
+                out_lines.append(line)
+                continue
+
+        m = dir_re.match(line)
+        if not m:
+            out_lines.append(line)
+            continue
+
+        kw = m.group(1)
+        if kw in ("if", "ifdef", "ifndef"):
+            stack.append((kw, line_no))
+            out_lines.append(line)
+        elif kw in ("elif", "else"):
+            if not stack:
+                msg = f"Sanitized orphan '#{kw}' at expanded line {line_no}."
+                warnings.append(msg)
+                out_lines.append(f"// [MRTX sanitizer] {msg} Original: {line.strip()}")
+            else:
+                out_lines.append(line)
+        elif kw == "endif":
+            if not stack:
+                msg = f"Sanitized orphan '#endif' at expanded line {line_no}."
+                warnings.append(msg)
+                out_lines.append(f"// [MRTX sanitizer] {msg} Original: {line.strip()}")
+            else:
+                stack.pop()
+                out_lines.append(line)
+
+    while stack:
+        kw, ln = stack.pop()
+        msg = f"Sanitized unclosed '#{kw}' (opened at expanded line {ln}) by appending '#endif' at EOF."
+        warnings.append(msg)
+        out_lines.append(f"#endif // [MRTX sanitizer] auto-closed '#{kw}' from line {ln}")
+
+    return "\n".join(out_lines), warnings
+
+
 @dataclass
 class PreprocessResult:
     source: str
     included_files: list[str] = field(default_factory=list)
     missing_includes: list[str] = field(default_factory=list)
     cycles: list[str] = field(default_factory=list)
+    directives_sanitized: int = 0
     warnings: list[str] = field(default_factory=list)
 
 
@@ -460,11 +518,14 @@ def expand_includes(
         return "\n".join(out_lines) + "\n"
 
     result_src = _walk(entry_rel_path, source, [entry_rel_path], is_root=True)
+    result_src, san_warnings = _sanitize_preprocessor_directives(result_src)
+    warnings.extend(san_warnings)
     dedup_includes = list(dict.fromkeys(included_files))
     return PreprocessResult(
         source=result_src,
         included_files=dedup_includes,
         missing_includes=missing_includes,
         cycles=cycles,
+        directives_sanitized=len(san_warnings),
         warnings=warnings,
     )

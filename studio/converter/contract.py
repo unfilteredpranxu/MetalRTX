@@ -21,6 +21,41 @@ SUPPORTED_OPTION_TYPES = ("bool", "float", "int", "enum")
 SUPPORTED_OPTION_BINDINGS = ("uniform", "constant")
 SUPPORTED_PIXEL_FORMATS = ("rgba16f", "bgra8")
 CANONICAL_PROFILE_ORDER = ("Potato", "Very Low", "Low", "Medium", "High", "Ultra", "Extreme")
+MAX_METAL_COLOR_ATTACHMENTS = 8
+DEFAULT_DEVICE_TARGET = "ipad_a16"
+
+DEVICE_TARGETS: dict[str, dict[str, object]] = {
+    "ipad_a16": {
+        "id": "ipad_a16",
+        "label": "iPad A16 (6 GB)",
+        "gpu_family": "Apple8",
+        "metal_version": "2.4",
+        "ram_gb": 6,
+        "default_profile": "High",
+        "buffer_scale": 1.0,
+        "max_active_passes": 24,
+    },
+    "ios_4gb": {
+        "id": "ios_4gb",
+        "label": "iPhone & Older iPad (4 GB)",
+        "gpu_family": "Apple7",
+        "metal_version": "2.4",
+        "ram_gb": 4,
+        "default_profile": "Low",
+        "buffer_scale": 0.75,
+        "max_active_passes": 14,
+    },
+    "apple_m_series": {
+        "id": "apple_m_series",
+        "label": "M-Series iPad & Mac",
+        "gpu_family": "Apple9",
+        "metal_version": "2.4",
+        "ram_gb": 8,
+        "default_profile": "Ultra",
+        "buffer_scale": 1.0,
+        "max_active_passes": 32,
+    },
+}
 
 # Exact field order, MSL type, byte offset, and byte size matching
 # metalrtx::MRTXFrameUniforms in runtime/Sources/MetalRTX/MetalRTXShaders.h
