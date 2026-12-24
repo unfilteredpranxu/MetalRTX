@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 3 — `MetalRTX v0.8.0` + **`Studio v0.6.0`** (Live `[[buffer(1)]] MRTXExtendedUniforms` `592 B` + `[[buffer(2)]] MRTXShadowUniforms` `256 B`, `.vsh` Varying Lifter, Software `shadow2D` Depth Compare, `gdepthtex`→`depthtex0` R32F Parity, `noisetex` Repeat Wrap, `seus_spheremap`; Hero Pack: `SEUS-Renewed-v1.0.1` **8/8 passes converted, 0 failed**)
-- **Last updated:** 2026-12-24 (Prompt 031 — **`Studio v0.6.0`**, `studio/` ONLY, `git diff runtime/` = 0 B: root-caused `SEUS-Renewed-v1.0.1` collapse on iPad v0.8.0, wired `[[buffer(1)]]`/`[[buffer(2)]]` matching `MetalRTXShaders.h` verbatim via `107` `clang++ -std=c++17 -Wall -Wextra -Werror` `static_assert`s, added `vsh_lifter.py` lifting `skySHR/G/B` + `timeNoon` + `avgSkyBrightness` + celestial vectors, fixed `gdepthtex`→`depthtex0` (`texture2d<float>` on `v0.8`), added `_mrtx_shadow2D` refZ compare + `vv_shadow_linear_ortho` + `noisetex` `fract()` wrap + `seus_spheremap` detection; reconverted `SEUS-Renewed-v1_0_1.mclpack.zip` (`6.6M`, 8/8 converted, 4 MRT, 0 bad `.metal` files), **`Ran 22 tests — OK`**)
+- **Active phase:** Phase 1 — Plan B Standard RenderChunk Hook
+- **Last updated:** 2026-12-25 (Prompt 032 — Plan B setup and `docs/PLAN_B_STANDARD_SPEC.md` verified from `/tmp/audit_plan_b.out`, zero `runtime/`/`studio/` changes on `plan-b-gbuffers`)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -440,6 +440,12 @@
   - Full test suite: `python3 -m unittest discover -s studio/tests -v` → **`Ran 22 tests in 25.133s — OK`**.
 - [x] Write handoff log `docs/agent_logs/2026-12-24_031_gemini-helium-high_studio_v060_seus_renewed.md`
 - [ ] Transfer `build/converted/SEUS-Renewed-v1_0_1.mclpack.zip` via **LocalSend → LiveContainer** onto iPad A16 (`MetalRTX v0.8.0`) and verify live `composite` `C4`, `composite2` `C6`, `[[buffer(2)]]` shadows, and `depthtex0` `texture2d<float>`.
+
+### Prompt 032 — Plan B Setup & Standard RenderChunk Spec
+
+- [x] Created `docs/PLAN_B_STANDARD_SPEC.md` from `/tmp/audit_plan_b.out` (`SANITY checked=13842 mismatches=0`) covering standard `RenderChunk`, `Sky`/`SunMoon`/`Stars`/`Clouds`/`Actor`/`ActorTint`/`ItemInHandColor`/`Particle`/`UI` tables, zero-false-positive classifier (`P03`/`P04`/`P10` vs `P13` UI), Shadow Feasibility, and Phase 1 Hook Blueprint.
+- [x] Verified `.opencode/commands/verify.md` already has `mkdir -p /tmp/opencode` before `abi_check.cpp`.
+- [x] Created handoff log `docs/agent_logs/2026-12-25_032_plan_b_setup_and_spec.md`.
 
 ## Exact Next Step
 
