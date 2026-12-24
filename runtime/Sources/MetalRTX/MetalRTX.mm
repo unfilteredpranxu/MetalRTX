@@ -1,4 +1,4 @@
-// MetalRTX.mm — Phase 1+2+3 Custom Metal Runtime, 16-Slot MRT Pool, Pack-Aware Synth G-Buffer, SS Shadows & Deep GPU Probe (v0.6.1)
+// MetalRTX.mm — Phase 1+2+3 Custom Metal Runtime, 16-Slot MRT Pool, Pack-Aware Synth G-Buffer, SS Shadows & Deep GPU Probe (v0.6.2)
 //
 // Features:
 //   - Zero Vibrant Visuals dependency.
@@ -296,6 +296,53 @@ struct PassGraphEntry {
     bool isInternal = false;
 };
 
+struct VVProbeActiveEnc {
+    __weak id<MTLCommandBuffer> cmdBuf = nil;
+    id<MTLTexture> c0 = nil;
+    id<MTLTexture> c1 = nil;
+    id<MTLTexture> c2 = nil;
+    id<MTLTexture> depth = nil;
+    NSUInteger colorCount = 0;
+    MTLPixelFormat c0Fmt = MTLPixelFormatInvalid;
+    MTLPixelFormat c1Fmt = MTLPixelFormatInvalid;
+    MTLPixelFormat c2Fmt = MTLPixelFormatInvalid;
+    MTLPixelFormat dFmt = MTLPixelFormatInvalid;
+    MTLStoreAction c0Store = MTLStoreActionUnknown;
+    MTLStoreAction c1Store = MTLStoreActionUnknown;
+    MTLStoreAction c2Store = MTLStoreActionUnknown;
+    MTLStoreAction dStore = MTLStoreActionUnknown;
+    NSUInteger cW = 0, cH = 0;
+    NSUInteger dW = 0, dH = 0;
+    uint32_t drawCount = 0;
+};
+
+struct VVProbeCaptureData {
+    std::string tag;
+    bool seenShadow0 = false;
+    bool hasOpaque = false;
+    bool hasShadow0 = false;
+    bool hasPostWater = false;
+    bool frameFinished = false;
+    bool flushed = false;
+    int pendingCmdBufs = 0;
+    std::unordered_set<uintptr_t> attachedCmdBufs;
+
+    id<MTLBuffer> opaqueC0Buf = nil;
+    id<MTLBuffer> opaqueC1Buf = nil;
+    id<MTLBuffer> opaqueC2Buf = nil;
+    id<MTLBuffer> opaqueDepthBuf = nil;
+    id<MTLBuffer> postWaterDepthBuf = nil;
+    id<MTLBuffer> shadow0Buf = nil;
+
+    NSUInteger opaqueW = 0, opaqueH = 0;
+    NSUInteger shadowW = 0, shadowH = 0;
+    NSUInteger postWaterW = 0, postWaterH = 0;
+    uint32_t opaqueDraws = 0, shadowDraws = 0, postWaterDraws = 0;
+    std::string opaqueNote;
+    std::string shadowNote;
+    std::string postWaterNote;
+};
+
 struct RedirectedEncoderInfo {
     NSUInteger renderW = 0;
     NSUInteger renderH = 0;
@@ -373,7 +420,15 @@ std::vector<PassGraphEntry> &passGraphEntries() { static auto *v = new std::vect
 std::unordered_map<uintptr_t, size_t> &passGraphEncMap() { static auto *v = new std::unordered_map<uintptr_t, size_t>(); return *v; }
 std::string &passGraphTag() { static auto *v = new std::string(); return *v; }
 
+std::atomic<bool> &vvProbeArmed() { static auto *v = new std::atomic<bool>(false); return *v; }
+std::atomic<bool> &vvProbeRecording() { static auto *v = new std::atomic<bool>(false); return *v; }
+std::mutex &vvProbeMutex() { static auto *v = new std::mutex(); return *v; }
+std::shared_ptr<VVProbeCaptureData> &vvProbeCurrentData() { static auto *v = new std::shared_ptr<VVProbeCaptureData>(); return *v; }
+std::unordered_map<uintptr_t, VVProbeActiveEnc> &vvProbeEncMap() { static auto *v = new std::unordered_map<uintptr_t, VVProbeActiveEnc>(); return *v; }
+
 // Trivially initialized globals ONLY.
+static bool g_vvProbeAutoArmed = false;
+static uint32_t g_vvPresentCount = 0;
 static bool g_cametalLayerSwizzled = false;
 static bool g_finalizeOnNextEmptyEncoders = false;
 static bool g_sessionDrawableLogged = false;
@@ -1245,6 +1300,443 @@ static void flushOrArmPassGraphOnPresent() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Read-Only 1-Frame [VV_GBUF_PROBE] (strictly diagnostic; zero Vibrant Visuals
+// dependency — only active during first-frame probe or manual Dump Frame).
+// ---------------------------------------------------------------------------
+
+static constexpr uint32_t kVVGridX = 16;
+static constexpr uint32_t kVVGridY = 12;
+static constexpr uint32_t kVVSamples = kVVGridX * kVVGridY; // 192
+static constexpr NSUInteger kVVStride = 16;                 // 16B per sample slot
+
+static inline float vvHalfToFloat(uint16_t h) {
+    uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
+    uint32_t exp  = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x03FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            exp = 1;
+            while ((mant & 0x0400u) == 0) { mant <<= 1; exp--; }
+            mant &= 0x03FFu;
+            bits = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+static inline bool vvStoreReadable(MTLStoreAction sa) {
+    return (sa == MTLStoreActionStore || sa == MTLStoreActionStoreAndMultisampleResolve);
+}
+
+// Blits 16x12 individual 1x1 pixels into a tiny 3 KB MTLStorageModeShared staging buffer
+// (NEVER targets a CAMetalDrawable; safely skips Memoryless/non-stored textures).
+static id<MTLBuffer> vvSampleTexture16x12ToBuffer(id<MTLCommandBuffer> cmdBuf,
+                                                  id<MTLTexture> tex,
+                                                  MTLStoreAction storeAct,
+                                                  MTLBlitOption blitOpts,
+                                                  NSString *slotLabel,
+                                                  std::string &noteOut) {
+    if (!cmdBuf || !tex || tex.width == 0 || tex.height == 0) {
+        noteOut += fromNSString(slotLabel) + "=nil ";
+        return nil;
+    }
+    if (tex.storageMode == MTLStorageModeMemoryless) {
+        noteOut += fromNSString(slotLabel) + "=Memoryless ";
+        return nil;
+    }
+    if (!vvStoreReadable(storeAct)) {
+        noteOut += fromNSString([NSString stringWithFormat:@"%@=Store:%@ ", slotLabel, storeActionName(storeAct)]);
+        return nil;
+    }
+    id<MTLBuffer> buf = [cmdBuf.device newBufferWithLength:(kVVSamples * kVVStride)
+                                                   options:MTLResourceStorageModeShared];
+    if (!buf) {
+        noteOut += fromNSString(slotLabel) + "=allocFail ";
+        return nil;
+    }
+    std::memset(buf.contents, 0, kVVSamples * kVVStride);
+    id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
+    if (!blit) {
+        noteOut += fromNSString(slotLabel) + "=blitNil ";
+        return nil;
+    }
+    blit.label = [NSString stringWithFormat:@"MRTX_VVProbe_%@", slotLabel];
+    const NSUInteger w = tex.width;
+    const NSUInteger h = tex.height;
+    for (uint32_t iy = 0; iy < kVVGridY; ++iy) {
+        NSUInteger sy = std::min<NSUInteger>(static_cast<NSUInteger>(((iy + 0.5) / kVVGridY) * h), h - 1);
+        for (uint32_t ix = 0; ix < kVVGridX; ++ix) {
+            NSUInteger sx = std::min<NSUInteger>(static_cast<NSUInteger>(((ix + 0.5) / kVVGridX) * w), w - 1);
+            NSUInteger dstOff = (static_cast<NSUInteger>(iy) * kVVGridX + ix) * kVVStride;
+            [blit copyFromTexture:tex
+                      sourceSlice:0
+                      sourceLevel:0
+                     sourceOrigin:MTLOriginMake(sx, sy, 0)
+                       sourceSize:MTLSizeMake(1, 1, 1)
+                         toBuffer:buf
+                destinationOffset:dstOff
+           destinationBytesPerRow:kVVStride
+         destinationBytesPerImage:kVVStride
+                          options:blitOpts];
+        }
+    }
+    [blit endEncoding];
+    return buf;
+}
+
+static void vvEmitProbeReportAsync(std::shared_ptr<VVProbeCaptureData> data) {
+    if (!data || !g_ioQueue) return;
+    dispatch_async(g_ioQueue, ^{
+        @autoreleasepool {
+            if (!data->hasOpaque && !data->hasShadow0 && !data->hasPostWater) {
+                MRTXSessionLogAppend(@"[VV_GBUF_PROBE] mode=Standard (no deferred G-Buffer)");
+                return;
+            }
+            NSMutableString *out = [NSMutableString stringWithFormat:
+                @"\n[VV_GBUF_PROBE %s] opaque=%d(%lux%lu,draws=%u) shadow0=%d(%lux%lu,draws=%u) postWater=%d(%lux%lu,draws=%u)\n",
+                data->tag.empty() ? "frame" : data->tag.c_str(),
+                data->hasOpaque ? 1 : 0, (unsigned long)data->opaqueW, (unsigned long)data->opaqueH, data->opaqueDraws,
+                data->hasShadow0 ? 1 : 0, (unsigned long)data->shadowW, (unsigned long)data->shadowH, data->shadowDraws,
+                data->hasPostWater ? 1 : 0, (unsigned long)data->postWaterW, (unsigned long)data->postWaterH, data->postWaterDraws];
+            if (!data->opaqueNote.empty()) [out appendFormat:@"  opaqueNote: %s\n", data->opaqueNote.c_str()];
+            if (!data->shadowNote.empty()) [out appendFormat:@"  shadowNote: %s\n", data->shadowNote.c_str()];
+            if (!data->postWaterNote.empty()) [out appendFormat:@"  postWaterNote: %s\n", data->postWaterNote.c_str()];
+
+            // Determine sky mask from opaqueDepthBuf (supports both standard-Z sky=1 and reversed-Z sky=0).
+            bool isSky[kVVSamples] = {};
+            bool reversedZ = false;
+            float opD[kVVSamples] = {};
+            bool haveOpD = (data->opaqueDepthBuf && data->opaqueDepthBuf.contents);
+            if (haveOpD) {
+                const uint8_t *base = static_cast<const uint8_t *>(data->opaqueDepthBuf.contents);
+                float minD = 1e30f, maxD = -1e30f, sumD = 0.0f;
+                int lowCnt = 0, highCnt = 0;
+                for (uint32_t i = 0; i < kVVSamples; ++i) {
+                    float d = *reinterpret_cast<const float *>(base + i * kVVStride);
+                    opD[i] = d;
+                    if (std::isfinite(d)) {
+                        minD = std::min(minD, d);
+                        maxD = std::max(maxD, d);
+                        sumD += d;
+                        if (d <= 0.0005f) lowCnt++;
+                        if (d >= 0.9995f) highCnt++;
+                    }
+                }
+                reversedZ = (lowCnt > highCnt && maxD < 0.9995f);
+                int skyCnt = 0, terrCnt = 0;
+                for (uint32_t i = 0; i < kVVSamples; ++i) {
+                    isSky[i] = reversedZ ? (opD[i] <= 0.0005f) : (opD[i] >= 0.9995f);
+                    if (isSky[i]) skyCnt++; else terrCnt++;
+                }
+                [out appendFormat:@"  VV_OpaqueDepth (D32F_S8 %s): min=%.5f max=%.5f avg=%.5f sky=%.1f%% terr=%.1f%%\n",
+                                  reversedZ ? "revZ" : "stdZ", minD, maxD, sumD / kVVSamples,
+                                  100.0f * skyCnt / kVVSamples, 100.0f * terrCnt / kVVSamples];
+            }
+            if (data->postWaterDepthBuf && data->postWaterDepthBuf.contents) {
+                const uint8_t *base = static_cast<const uint8_t *>(data->postWaterDepthBuf.contents);
+                float minD = 1e30f, maxD = -1e30f, sumD = 0.0f;
+                int skyCnt = 0, terrCnt = 0, diffCnt = 0;
+                for (uint32_t i = 0; i < kVVSamples; ++i) {
+                    float d = *reinterpret_cast<const float *>(base + i * kVVStride);
+                    if (std::isfinite(d)) {
+                        minD = std::min(minD, d);
+                        maxD = std::max(maxD, d);
+                        sumD += d;
+                        if (reversedZ ? (d <= 0.0005f) : (d >= 0.9995f)) skyCnt++; else terrCnt++;
+                        if (haveOpD && std::fabs(d - opD[i]) > 1e-6f) diffCnt++;
+                    }
+                }
+                [out appendFormat:@"  VV_PostWaterDepth (D32F_S8): min=%.5f max=%.5f avg=%.5f sky=%.1f%% terr=%.1f%% diffFromOpaque=%.1f%%\n",
+                                  minD, maxD, sumD / kVVSamples,
+                                  100.0f * skyCnt / kVVSamples, 100.0f * terrCnt / kVVSamples,
+                                  100.0f * diffCnt / kVVSamples];
+            }
+            if (data->opaqueC0Buf && data->opaqueC0Buf.contents) {
+                const uint8_t *base = static_cast<const uint8_t *>(data->opaqueC0Buf.contents);
+                uint32_t mn[4] = {0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF}, mx[4] = {0, 0, 0, 0};
+                double sum[4] = {0, 0, 0, 0};
+                NSMutableArray<NSString *> *skySamp = [NSMutableArray array];
+                NSMutableArray<NSString *> *terrSamp = [NSMutableArray array];
+                for (uint32_t i = 0; i < kVVSamples; ++i) {
+                    const uint16_t *p = reinterpret_cast<const uint16_t *>(base + i * kVVStride);
+                    for (int c = 0; c < 4; ++c) {
+                        mn[c] = std::min<uint32_t>(mn[c], p[c]);
+                        mx[c] = std::max<uint32_t>(mx[c], p[c]);
+                        sum[c] += p[c];
+                    }
+                    if (isSky[i] && skySamp.count < 4) {
+                        [skySamp addObject:[NSString stringWithFormat:@"(0x%04X,0x%04X,0x%04X,0x%04X)", p[0], p[1], p[2], p[3]]];
+                    } else if (!isSky[i] && terrSamp.count < 4) {
+                        [terrSamp addObject:[NSString stringWithFormat:@"(0x%04X,0x%04X,0x%04X,0x%04X)", p[0], p[1], p[2], p[3]]];
+                    }
+                }
+                [out appendFormat:@"  VV_Gbuf_C0 (RGBA16Uint): min=(0x%04X,0x%04X,0x%04X,0x%04X) max=(0x%04X,0x%04X,0x%04X,0x%04X) avg=(%.1f,%.1f,%.1f,%.1f)\n"
+                                  @"    sky=[%@] terr=[%@]\n",
+                                  mn[0], mn[1], mn[2], mn[3], mx[0], mx[1], mx[2], mx[3],
+                                  sum[0] / kVVSamples, sum[1] / kVVSamples, sum[2] / kVVSamples, sum[3] / kVVSamples,
+                                  [skySamp componentsJoinedByString:@" "], [terrSamp componentsJoinedByString:@" "]];
+            }
+            if (data->opaqueC1Buf && data->opaqueC1Buf.contents) {
+                const uint8_t *base = static_cast<const uint8_t *>(data->opaqueC1Buf.contents);
+                float sMin[4] = {2, 2, 2, 2}, sMax[4] = {-1, -1, -1, -1}, sSum[4] = {0, 0, 0, 0}; int sCnt = 0;
+                float tMin[4] = {2, 2, 2, 2}, tMax[4] = {-1, -1, -1, -1}, tSum[4] = {0, 0, 0, 0}; int tCnt = 0;
+                NSMutableArray<NSString *> *sSamp = [NSMutableArray array];
+                NSMutableArray<NSString *> *tSamp = [NSMutableArray array];
+                for (uint32_t i = 0; i < kVVSamples; ++i) {
+                    const uint8_t *p = base + i * kVVStride;
+                    float v[4] = {p[0] / 255.0f, p[1] / 255.0f, p[2] / 255.0f, p[3] / 255.0f};
+                    if (isSky[i]) {
+                        for (int c = 0; c < 4; ++c) { sMin[c] = std::min(sMin[c], v[c]); sMax[c] = std::max(sMax[c], v[c]); sSum[c] += v[c]; }
+                        sCnt++;
+                        if (sSamp.count < 4) [sSamp addObject:[NSString stringWithFormat:@"(%.3f,%.3f,%.3f,%.3f)", v[0], v[1], v[2], v[3]]];
+                    } else {
+                        for (int c = 0; c < 4; ++c) { tMin[c] = std::min(tMin[c], v[c]); tMax[c] = std::max(tMax[c], v[c]); tSum[c] += v[c]; }
+                        tCnt++;
+                        if (tSamp.count < 4) [tSamp addObject:[NSString stringWithFormat:@"(%.3f,%.3f,%.3f,%.3f)", v[0], v[1], v[2], v[3]]];
+                    }
+                }
+                float sd = std::max(sCnt, 1), td = std::max(tCnt, 1);
+                [out appendFormat:@"  VV_Gbuf_C1 (RGBA8Unorm): skyAvg=(%.3f,%.3f,%.3f,%.3f) min=(%.3f,%.3f,%.3f,%.3f) max=(%.3f,%.3f,%.3f,%.3f) samples=[%@]\n"
+                                  @"    terrAvg=(%.3f,%.3f,%.3f,%.3f) min=(%.3f,%.3f,%.3f,%.3f) max=(%.3f,%.3f,%.3f,%.3f) samples=[%@]\n",
+                                  sSum[0]/sd, sSum[1]/sd, sSum[2]/sd, sSum[3]/sd,
+                                  sCnt?sMin[0]:0, sCnt?sMin[1]:0, sCnt?sMin[2]:0, sCnt?sMin[3]:0,
+                                  sCnt?sMax[0]:0, sCnt?sMax[1]:0, sCnt?sMax[2]:0, sCnt?sMax[3]:0,
+                                  [sSamp componentsJoinedByString:@" "],
+                                  tSum[0]/td, tSum[1]/td, tSum[2]/td, tSum[3]/td,
+                                  tCnt?tMin[0]:0, tCnt?tMin[1]:0, tCnt?tMin[2]:0, tCnt?tMin[3]:0,
+                                  tCnt?tMax[0]:0, tCnt?tMax[1]:0, tCnt?tMax[2]:0, tCnt?tMax[3]:0,
+                                  [tSamp componentsJoinedByString:@" "]];
+            }
+            if (data->opaqueC2Buf && data->opaqueC2Buf.contents) {
+                const uint8_t *base = static_cast<const uint8_t *>(data->opaqueC2Buf.contents);
+                float sMin[4] = {1e30f, 1e30f, 1e30f, 1e30f}, sMax[4] = {-1e30f, -1e30f, -1e30f, -1e30f}, sSum[4] = {0, 0, 0, 0}; int sCnt = 0;
+                float tMin[4] = {1e30f, 1e30f, 1e30f, 1e30f}, tMax[4] = {-1e30f, -1e30f, -1e30f, -1e30f}, tSum[4] = {0, 0, 0, 0}; int tCnt = 0;
+                NSMutableArray<NSString *> *sSamp = [NSMutableArray array];
+                NSMutableArray<NSString *> *tSamp = [NSMutableArray array];
+                for (uint32_t i = 0; i < kVVSamples; ++i) {
+                    const uint16_t *p = reinterpret_cast<const uint16_t *>(base + i * kVVStride);
+                    float v[4] = {vvHalfToFloat(p[0]), vvHalfToFloat(p[1]), vvHalfToFloat(p[2]), vvHalfToFloat(p[3])};
+                    if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2]) || !std::isfinite(v[3])) continue;
+                    if (isSky[i]) {
+                        for (int c = 0; c < 4; ++c) { sMin[c] = std::min(sMin[c], v[c]); sMax[c] = std::max(sMax[c], v[c]); sSum[c] += v[c]; }
+                        sCnt++;
+                        if (sSamp.count < 4) [sSamp addObject:[NSString stringWithFormat:@"(%.3f,%.3f,%.3f,%.3f)", v[0], v[1], v[2], v[3]]];
+                    } else {
+                        for (int c = 0; c < 4; ++c) { tMin[c] = std::min(tMin[c], v[c]); tMax[c] = std::max(tMax[c], v[c]); tSum[c] += v[c]; }
+                        tCnt++;
+                        if (tSamp.count < 4) [tSamp addObject:[NSString stringWithFormat:@"(%.3f,%.3f,%.3f,%.3f)", v[0], v[1], v[2], v[3]]];
+                    }
+                }
+                float sd = std::max(sCnt, 1), td = std::max(tCnt, 1);
+                [out appendFormat:@"  VV_Gbuf_C2 (RGBA16Float): skyAvg=(%.3f,%.3f,%.3f,%.3f) min=(%.3f,%.3f,%.3f,%.3f) max=(%.3f,%.3f,%.3f,%.3f) samples=[%@]\n"
+                                  @"    terrAvg=(%.3f,%.3f,%.3f,%.3f) min=(%.3f,%.3f,%.3f,%.3f) max=(%.3f,%.3f,%.3f,%.3f) samples=[%@]\n",
+                                  sSum[0]/sd, sSum[1]/sd, sSum[2]/sd, sSum[3]/sd,
+                                  sCnt?sMin[0]:0, sCnt?sMin[1]:0, sCnt?sMin[2]:0, sCnt?sMin[3]:0,
+                                  sCnt?sMax[0]:0, sCnt?sMax[1]:0, sCnt?sMax[2]:0, sCnt?sMax[3]:0,
+                                  [sSamp componentsJoinedByString:@" "],
+                                  tSum[0]/td, tSum[1]/td, tSum[2]/td, tSum[3]/td,
+                                  tCnt?tMin[0]:0, tCnt?tMin[1]:0, tCnt?tMin[2]:0, tCnt?tMin[3]:0,
+                                  tCnt?tMax[0]:0, tCnt?tMax[1]:0, tCnt?tMax[2]:0, tCnt?tMax[3]:0,
+                                  [tSamp componentsJoinedByString:@" "]];
+            }
+            if (data->shadow0Buf && data->shadow0Buf.contents) {
+                const uint8_t *base = static_cast<const uint8_t *>(data->shadow0Buf.contents);
+                float minD = 1e30f, maxD = -1e30f, sumD = 0.0f;
+                int casterCnt = 0, validCnt = 0;
+                for (uint32_t i = 0; i < kVVSamples; ++i) {
+                    float d = *reinterpret_cast<const float *>(base + i * kVVStride);
+                    if (std::isfinite(d)) {
+                        minD = std::min(minD, d);
+                        maxD = std::max(maxD, d);
+                        sumD += d;
+                        if (d < 0.999999f) casterCnt++;
+                        validCnt++;
+                    }
+                }
+                float vd = std::max(validCnt, 1);
+                [out appendFormat:@"  VV_ShadowCascade0 (2048x2048 Depth32Float): min=%.5f max=%.5f avg=%.5f casters=%.1f%%\n",
+                                  validCnt ? minD : 0.0f, validCnt ? maxD : 0.0f, sumD / vd,
+                                  100.0f * casterCnt / vd];
+            }
+            MRTXSessionLogAppend(out);
+        }
+    });
+}
+
+static void vvProbeMaybeFlushLocked(const std::shared_ptr<VVProbeCaptureData> &data) {
+    if (data && data->frameFinished && data->pendingCmdBufs == 0 && !data->flushed) {
+        data->flushed = true;
+        vvEmitProbeReportAsync(data);
+    }
+}
+
+static void vvProbeRegisterEncoder(id<MTLCommandBuffer> cmdBuf,
+                                   MTLRenderPassDescriptor *rpd,
+                                   id<MTLRenderCommandEncoder> enc) {
+    if (!vvProbeRecording().load(std::memory_order_relaxed) || !cmdBuf || !rpd || !enc) return;
+    NSUInteger cCount = 0;
+    for (NSUInteger i = 0; i < 8; ++i) {
+        MTLRenderPassColorAttachmentDescriptor *ca = rpd.colorAttachments[i];
+        if (ca && ca.texture) cCount++;
+    }
+    MTLRenderPassColorAttachmentDescriptor *ca0 = rpd.colorAttachments[0];
+    MTLRenderPassColorAttachmentDescriptor *ca1 = rpd.colorAttachments[1];
+    MTLRenderPassColorAttachmentDescriptor *ca2 = rpd.colorAttachments[2];
+    MTLRenderPassDepthAttachmentDescriptor *da = rpd.depthAttachment;
+    if (!da || !da.texture) return;
+
+    const bool isGbufSig =
+        (cCount == 3 && ca0 && ca0.texture && ca1 && ca1.texture && ca2 && ca2.texture &&
+         ca0.texture.pixelFormat == MTLPixelFormatRGBA16Uint &&
+         ca1.texture.pixelFormat == MTLPixelFormatRGBA8Unorm &&
+         ca2.texture.pixelFormat == MTLPixelFormatRGBA16Float &&
+         da.texture.pixelFormat == MTLPixelFormatDepth32Float_Stencil8);
+    const bool isShadow0Sig =
+        (cCount == 0 && da.texture.pixelFormat == MTLPixelFormatDepth32Float &&
+         da.texture.width == 2048 && da.texture.height == 2048);
+    if (!isGbufSig && !isShadow0Sig) return;
+
+    VVProbeActiveEnc entry;
+    entry.cmdBuf = cmdBuf;
+    entry.colorCount = cCount;
+    entry.dFmt = da.texture.pixelFormat;
+    entry.dStore = da.storeAction;
+    entry.dW = da.texture.width;
+    entry.dH = da.texture.height;
+    entry.depth = da.texture;
+    if (isGbufSig) {
+        entry.c0 = ca0.texture; entry.c0Fmt = ca0.texture.pixelFormat; entry.c0Store = ca0.storeAction;
+        entry.c1 = ca1.texture; entry.c1Fmt = ca1.texture.pixelFormat; entry.c1Store = ca1.storeAction;
+        entry.c2 = ca2.texture; entry.c2Fmt = ca2.texture.pixelFormat; entry.c2Store = ca2.storeAction;
+        entry.cW = ca0.texture.width; entry.cH = ca0.texture.height;
+    }
+    std::lock_guard<std::mutex> lock(vvProbeMutex());
+    vvProbeEncMap()[reinterpret_cast<uintptr_t>((__bridge void *)enc)] = std::move(entry);
+}
+
+static inline void vvProbeRecordDraw(id enc) {
+    if (!vvProbeRecording().load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> lock(vvProbeMutex());
+    auto &map = vvProbeEncMap();
+    auto it = map.find(reinterpret_cast<uintptr_t>((__bridge void *)enc));
+    if (it != map.end()) it->second.drawCount++;
+}
+
+static void vvProbeOnEndEncoding(id enc) {
+    if (!vvProbeRecording().load(std::memory_order_relaxed)) return;
+    VVProbeActiveEnc entry;
+    std::shared_ptr<VVProbeCaptureData> data;
+    bool captureOpaque = false;
+    bool captureShadow0 = false;
+    bool capturePostWater = false;
+    {
+        std::lock_guard<std::mutex> lock(vvProbeMutex());
+        auto &map = vvProbeEncMap();
+        auto it = map.find(reinterpret_cast<uintptr_t>((__bridge void *)enc));
+        if (it == map.end()) return;
+        entry = std::move(it->second);
+        map.erase(it);
+        data = vvProbeCurrentData();
+        if (!data || entry.drawCount < 10) return;
+
+        const bool isGbufSig = (entry.colorCount == 3 && entry.c0 && entry.c1 && entry.c2 && entry.depth);
+        const bool isShadow0Sig = (entry.colorCount == 0 && entry.depth && entry.dFmt == MTLPixelFormatDepth32Float &&
+                                   entry.dW == 2048 && entry.dH == 2048);
+        if (isShadow0Sig && !data->hasShadow0) {
+            data->hasShadow0 = true;
+            data->seenShadow0 = true;
+            data->shadowW = entry.dW; data->shadowH = entry.dH; data->shadowDraws = entry.drawCount;
+            captureShadow0 = true;
+        } else if (isGbufSig && !data->seenShadow0 && !data->hasOpaque) {
+            data->hasOpaque = true;
+            data->opaqueW = entry.cW; data->opaqueH = entry.cH; data->opaqueDraws = entry.drawCount;
+            captureOpaque = true;
+        } else if (isGbufSig && data->seenShadow0 && !data->hasPostWater) {
+            data->hasPostWater = true;
+            data->postWaterW = entry.cW; data->postWaterH = entry.cH; data->postWaterDraws = entry.drawCount;
+            capturePostWater = true;
+        } else {
+            return;
+        }
+    }
+
+    id<MTLCommandBuffer> cmdBuf = entry.cmdBuf;
+    if (!cmdBuf || !data) return;
+
+    std::string note;
+    if (captureOpaque) {
+        data->opaqueC0Buf = vvSampleTexture16x12ToBuffer(cmdBuf, entry.c0, entry.c0Store, MTLBlitOptionNone, @"opaqueC0", note);
+        data->opaqueC1Buf = vvSampleTexture16x12ToBuffer(cmdBuf, entry.c1, entry.c1Store, MTLBlitOptionNone, @"opaqueC1", note);
+        data->opaqueC2Buf = vvSampleTexture16x12ToBuffer(cmdBuf, entry.c2, entry.c2Store, MTLBlitOptionNone, @"opaqueC2", note);
+        data->opaqueDepthBuf = vvSampleTexture16x12ToBuffer(cmdBuf, entry.depth, entry.dStore, MTLBlitOptionDepthFromDepthStencil, @"opaqueDepth", note);
+        if (!note.empty()) { std::lock_guard<std::mutex> lock(vvProbeMutex()); data->opaqueNote = note; }
+    } else if (captureShadow0) {
+        data->shadow0Buf = vvSampleTexture16x12ToBuffer(cmdBuf, entry.depth, entry.dStore, MTLBlitOptionNone, @"shadow0", note);
+        if (!note.empty()) { std::lock_guard<std::mutex> lock(vvProbeMutex()); data->shadowNote = note; }
+    } else if (capturePostWater) {
+        data->postWaterDepthBuf = vvSampleTexture16x12ToBuffer(cmdBuf, entry.depth, entry.dStore, MTLBlitOptionDepthFromDepthStencil, @"postWaterDepth", note);
+        if (!note.empty()) { std::lock_guard<std::mutex> lock(vvProbeMutex()); data->postWaterNote = note; }
+    }
+
+    bool needHandler = false;
+    uintptr_t cbKey = reinterpret_cast<uintptr_t>((__bridge const void *)cmdBuf);
+    {
+        std::lock_guard<std::mutex> lock(vvProbeMutex());
+        if (data->attachedCmdBufs.insert(cbKey).second) {
+            data->pendingCmdBufs++;
+            needHandler = true;
+        }
+    }
+    if (needHandler) {
+        std::shared_ptr<VVProbeCaptureData> captured = data;
+        [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> _cb) {
+            (void)_cb;
+            std::lock_guard<std::mutex> lock(vvProbeMutex());
+            if (captured->pendingCmdBufs > 0) captured->pendingCmdBufs--;
+            vvProbeMaybeFlushLocked(captured);
+        }];
+    }
+}
+
+static void flushOrArmVVProbeOnPresent() {
+    if (!g_vvProbeAutoArmed) {
+        if (++g_vvPresentCount >= 120) {
+            g_vvProbeAutoArmed = true;
+            vvProbeArmed().store(true, std::memory_order_release);
+        }
+    }
+    if (vvProbeRecording().load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(vvProbeMutex());
+        vvProbeEncMap().clear();
+        vvProbeRecording().store(false, std::memory_order_release);
+        auto data = vvProbeCurrentData();
+        vvProbeCurrentData().reset();
+        if (data) {
+            data->frameFinished = true;
+            vvProbeMaybeFlushLocked(data);
+        }
+        return;
+    }
+    if (vvProbeArmed().exchange(false, std::memory_order_acq_rel)) {
+        std::lock_guard<std::mutex> lock(vvProbeMutex());
+        vvProbeEncMap().clear();
+        auto fresh = std::make_shared<VVProbeCaptureData>();
+        fresh->tag = "frame";
+        vvProbeCurrentData() = fresh;
+        vvProbeRecording().store(true, std::memory_order_release);
+    }
+}
+
 void encodeFullscreenPass(id<MTLCommandBuffer> cmdBuf,
                           id<MTLTexture> target,
                           id<MTLRenderPipelineState> pso,
@@ -2076,6 +2568,10 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
             passGraphTag() = fromNSString([NSString stringWithFormat:@"%@/%@", probePackLabel, probeProfileLabel]);
         }
         passGraphArmed().store(true, std::memory_order_release);
+        if (!g_vvProbeAutoArmed) {
+            g_vvProbeAutoArmed = true;
+            vvProbeArmed().store(true, std::memory_order_release);
+        }
     }
 
     // If a converted pack's final pass failed to compile (e.g. skippedPassCount > 0 && !hasFinalPass),
@@ -3236,6 +3732,7 @@ void mrx_setFragmentTexturesRange(id self, SEL _cmd, const id<MTLTexture> __unsa
 void mrx_drawPrimitives(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger vs, NSUInteger vc) {
     clearPendingPass3IfMatch(self);
     recordPassGraphDraw(self);
+    vvProbeRecordDraw(self);
     if (isCapturingFrame().load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(captureMutex());
         recordDrawLocked(self, false, static_cast<NSUInteger>(t), vc, 0, 1, static_cast<int64_t>(vs), 0);
@@ -3247,6 +3744,7 @@ void mrx_drawPrimitives(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger vs, NS
 void mrx_drawPrimitivesInst(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger vs, NSUInteger vc, NSUInteger ic) {
     clearPendingPass3IfMatch(self);
     recordPassGraphDraw(self);
+    vvProbeRecordDraw(self);
     if (isCapturingFrame().load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(captureMutex());
         recordDrawLocked(self, false, static_cast<NSUInteger>(t), vc, 0, ic, static_cast<int64_t>(vs), 0);
@@ -3258,6 +3756,7 @@ void mrx_drawPrimitivesInst(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger vs
 void mrx_drawPrimitivesInstBase(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger vs, NSUInteger vc, NSUInteger ic, NSUInteger bi) {
     clearPendingPass3IfMatch(self);
     recordPassGraphDraw(self);
+    vvProbeRecordDraw(self);
     if (isCapturingFrame().load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(captureMutex());
         recordDrawLocked(self, false, static_cast<NSUInteger>(t), vc, 0, ic, static_cast<int64_t>(vs), bi);
@@ -3269,6 +3768,7 @@ void mrx_drawPrimitivesInstBase(id self, SEL _cmd, MTLPrimitiveType t, NSUIntege
 void mrx_drawIndexed(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger count, MTLIndexType it, id<MTLBuffer> ib, NSUInteger off) {
     clearPendingPass3IfMatch(self);
     recordPassGraphDraw(self);
+    vvProbeRecordDraw(self);
     if (isCapturingFrame().load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(captureMutex());
         recordDrawLocked(self, true, static_cast<NSUInteger>(t), count, static_cast<NSUInteger>(it), 1, 0, 0);
@@ -3280,6 +3780,7 @@ void mrx_drawIndexed(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger count, MT
 void mrx_drawIndexedInst(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger count, MTLIndexType it, id<MTLBuffer> ib, NSUInteger off, NSUInteger ic) {
     clearPendingPass3IfMatch(self);
     recordPassGraphDraw(self);
+    vvProbeRecordDraw(self);
     if (isCapturingFrame().load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(captureMutex());
         recordDrawLocked(self, true, static_cast<NSUInteger>(t), count, static_cast<NSUInteger>(it), ic, 0, 0);
@@ -3291,6 +3792,7 @@ void mrx_drawIndexedInst(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger count
 void mrx_drawIndexedInstBase(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger count, MTLIndexType it, id<MTLBuffer> ib, NSUInteger off, NSUInteger ic, NSInteger bv, NSUInteger bi) {
     clearPendingPass3IfMatch(self);
     recordPassGraphDraw(self);
+    vvProbeRecordDraw(self);
     if (isCapturingFrame().load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(captureMutex());
         recordDrawLocked(self, true, static_cast<NSUInteger>(t), count, static_cast<NSUInteger>(it), ic, static_cast<int64_t>(bv), bi);
@@ -3328,6 +3830,8 @@ void mrx_endEncoding(id self, SEL _cmd) {
     }
     IMP orig = getOrigImp(self, _cmd);
     if (orig) reinterpret_cast<void (*)(id, SEL)>(orig)(self, _cmd);
+    // Run read-only 1-frame [VV_GBUF_PROBE] blit copy AFTER the render encoder ends.
+    vvProbeOnEndEncoding(self);
 }
 
 // ---------------------------------------------------------------------------
@@ -3355,6 +3859,7 @@ bool isDrawableColorTarget(id<MTLTexture> tex) {
 void onFrameBoundaryPresent() {
     MetalRTXMenuNotifyFramePresented();
     flushOrArmPassGraphOnPresent();
+    flushOrArmVVProbeOnPresent();
 
     // Reset stuck world state if Pass 11 did not fire this frame (e.g. menu/loading screens).
     pendingPass3EncoderPtr().store(0, std::memory_order_release);
@@ -3536,6 +4041,7 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
     registerRenderEncoderClass(encoder);
     if (descriptor) {
         recordPassGraphDescriptor(descriptor, encoder.label, encoder, false, 0);
+        vvProbeRegisterEncoder(cmdBuf, descriptor, encoder);
     }
 
     if (markPass3EncoderPending) {
@@ -3779,8 +4285,10 @@ static id<MTLDevice> getActiveMetalDevice(void) {
 extern "C" void MetalRTXRequestFrameDump(void) {
     manualCaptureRequested().store(true, std::memory_order_release);
     manualProbeRequested().store(true, std::memory_order_release);
+    vvProbeArmed().store(true, std::memory_order_release);
+    g_vvProbeAutoArmed = true;
     MetalRTXMenuSetDumpStatus(@"Armed...");
-    NSLog(@"[MetalRTX] Manual 1-frame dump + GPU probe armed");
+    NSLog(@"[MetalRTX] Manual 1-frame dump + GPU probe + VV probe armed");
 }
 
 __attribute__((constructor))
@@ -3793,7 +4301,7 @@ static void MetalRTXInit(void) {
             NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier] ?: @"unknown";
             NSString *appVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?";
             NSString *banner = [NSString stringWithFormat:
-                @"=== MetalRTX v0.6.1 Session Log ===\n"
+                @"=== MetalRTX v0.6.2 Session Log ===\n"
                 @"Started: %@\n"
                 @"Device:  %@\n"
                 @"iOS:     %ld.%ld.%ld\n"
@@ -3824,7 +4332,7 @@ static void MetalRTXInit(void) {
                 }
             };
             int rc = rebind_symbols(rebs, 1);
-            NSLog(@"[MetalRTX v0.6.1] initialized (fishhook rc=%d)", rc);
+            NSLog(@"[MetalRTX v0.6.2] initialized (fishhook rc=%d)", rc);
 
             MetalRTXMenuInstallWithRetry(15, MetalRTXRequestFrameDump, getActiveMetalDevice);
         }

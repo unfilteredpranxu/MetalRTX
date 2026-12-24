@@ -3,7 +3,7 @@
 
 #include <cstdint>
 
-// Embedded Metal Shading Language (MSL) pipelines for MetalRTX v0.6.1.
+// Embedded Metal Shading Language (MSL) pipelines for MetalRTX v0.6.2.
 // Compiled once on-device via newLibraryWithSource: and cached in MTLBinaryArchive.
 // Strictly TBDR-friendly: full-screen triangle, zero ShaderWrite compute barriers,
 // zero raw blit-to-drawable, all working textures are Private (RenderTarget | ShaderRead).
@@ -48,7 +48,7 @@ struct MRTXFrameUniforms {
 static_assert(sizeof(MRTXFrameUniforms) == 368, "MRTXFrameUniforms must stay 368 bytes");
 
 // Extended live lighting, weather, and camera matrix block bound at [[buffer(1)]]
-// for MetalRTX v0.6.1 shaders (leaves [[buffer(0)]] 368-byte ABI untouched).
+// for MetalRTX v0.6.2 shaders (leaves [[buffer(0)]] 368-byte ABI untouched).
 struct MRTXExtendedUniforms {
     float gbufferProjection[16];
     float gbufferProjectionInverse[16];
@@ -545,7 +545,7 @@ struct SynthGBufferOut {
     float4 outMaterial [[color(3)]]; // mapped dynamically to colortex[materialSlot]
 };
 
-// Pack-aware synthetic G-buffer pre-pass (v0.6.1).
+// Pack-aware synthetic G-buffer pre-pass (v0.6.2).
 // Writes real live scene color into sceneColorSlot, real outdoor skylight + blocklight into
 // lightmapSlot/lightmapChannels, smooth reconstructed view/world/octahedral normals into normalSlot,
 // and sky/terrain material mask into materialSlot.
@@ -636,7 +636,12 @@ fragment SynthGBufferOut mrtx_synth_gbuffer_frag(
         normOut = float4(safeN * 0.5 + 0.5, 1.0);
     }
 
-    float4 matOut = float4(waterMask * 0.8, 0.0, isSky ? 1.0 : 0.0, 1.0);
+    // Material ID encoding (SEUS-Renewed colortex3): 0 = sky, 1 = land/terrain, 6 = water.
+    // Never write 0.0 on terrain (SEUS-Renewed treats matID == 0 as sky and overwrites terrain with clouds).
+    // For water, .g carries skylight because SEUS-Renewed reads composite.g as water's mcLightmap.g.
+    float matIdNorm = isSky ? 0.0 : ((waterMask > 0.5) ? (6.0 / 255.0) : (1.0 / 255.0));
+    float matGreen  = (waterMask > 0.5) ? sl : 0.0;
+    float4 matOut = float4(waterMask * 0.8, matGreen, matIdNorm, 1.0);
 
     SynthGBufferOut out;
     out.outScene = float4(shadedCol, 1.0);

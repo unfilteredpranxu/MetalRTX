@@ -490,7 +490,7 @@ class EndToEndConversionTests(unittest.TestCase):
             self.assertTrue(res.success, f"{zp.name} failed: {res.validation.errors} / {res.report['passes']}")
             self.assertEqual(res.validation.error_count if hasattr(res.validation, "error_count") else len(res.validation.errors), 0)
             self.assertEqual(res.manifest["device_target"]["id"], target)
-            self.assertEqual(res.report["studio_version"], "0.5.1")
+            self.assertEqual(res.report["studio_version"], "0.5.2")
             self.assertEqual(res.manifest["runtime_target"], "v0.6")
             self.assertIn("gbufferContract", res.manifest)
 
@@ -819,7 +819,7 @@ class EndToEndConversionTests(unittest.TestCase):
         )
         res = convert_pack(pack_root, self.tmpdir / "out_fp16_mrt", make_zip=False, runtime_target="v0.6")
         self.assertTrue(res.success, f"Conversion failed: {res.validation.errors}")
-        self.assertEqual(res.report["studio_version"], "0.5.1")
+        self.assertEqual(res.report["studio_version"], "0.5.2")
         msl = (Path(res.output_dir) / "shaders" / "composite.metal").read_text(encoding="utf-8")
         for token in (
             "as_type<uint4>",
@@ -833,6 +833,57 @@ class EndToEndConversionTests(unittest.TestCase):
         ):
             self.assertIn(token, msl, f"Missing {token} in generated composite.metal")
         self.assertGreaterEqual(msl.count("_mrtx_finite4("), 2)
+
+    def test_v052_comp_af_error_inicecaves_and_seus_matid_tolerance(self) -> None:
+        # 1. Complementary-style: #ifdef MC_ANISOTROPIC_FILTERING must NOT trigger,
+        #    and an in-body `float inIceCaves = 0.0;` must not collide with fallback globals.
+        comp = self.tmpdir / "comp_v052"
+        (comp / "shaders").mkdir(parents=True)
+        (comp / "shaders" / "final.fsh").write_text(
+            "#version 130\n"
+            "uniform sampler2D colortex0;\n"
+            "uniform float inIceCaves;\n"
+            "in vec2 texcoord;\n"
+            "#ifdef MC_ANISOTROPIC_FILTERING\n"
+            "#error Should never trigger when AF is disabled!\n"
+            "#endif\n"
+            "float inIceCaves = 0.0;\n"
+            "void main() {\n"
+            "    vec3 c = texture2D(colortex0, texcoord).rgb + vec3(inIceCaves);\n"
+            "    gl_FragColor = vec4(c, 1.0);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        res_c = convert_pack(comp, self.tmpdir / "out_comp_v052", make_zip=False, runtime_target="v0.6")
+        self.assertTrue(res_c.success, f"comp v052 errors: {res_c.validation.errors} / {res_c.report['passes']}")
+        self.assertEqual(res_c.report["studio_version"], "0.5.2")
+        self.assertEqual(res_c.report["passes"][0]["status"], "converted")
+
+        # 2. SEUS-Renewed-style: `if (matID == ID)` rewritten to float-tolerance check.
+        sr = self.tmpdir / "seus_v052"
+        (sr / "shaders").mkdir(parents=True)
+        (sr / "shaders" / "final.fsh").write_text(
+            "#version 120\n"
+            "uniform sampler2D colortex0;\n"
+            "uniform sampler2D colortex3;\n"
+            "varying vec2 texcoord;\n"
+            "float GetMaterialMask(const in int ID, in float matID) {\n"
+            "    if (matID > 254.0) matID = 0.0;\n"
+            "    if (matID == ID) return 1.0;\n"
+            "    else return 0.0;\n"
+            "}\n"
+            "void main() {\n"
+            "    vec3 c = texture2D(colortex0, texcoord).rgb;\n"
+            "    float land = GetMaterialMask(1, texture2D(colortex3, texcoord).b * 255.0);\n"
+            "    gl_FragColor = vec4(c * land, 1.0);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        res_s = convert_pack(sr, self.tmpdir / "out_seus_v052", make_zip=False, runtime_target="v0.6")
+        self.assertTrue(res_s.success, f"seus v052 errors: {res_s.validation.errors} / {res_s.report['passes']}")
+        self.assertIn("matid_float_tolerance", res_s.report["passes"][0]["compatibility_tags"])
+        sr_msl = (Path(res_s.output_dir) / "shaders" / "final.metal").read_text(encoding="utf-8")
+        self.assertIn("0.5", sr_msl)
 
 
 class WebServerTests(unittest.TestCase):
@@ -862,7 +913,7 @@ class WebServerTests(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             health = json.loads(resp.read().decode("utf-8"))
             self.assertTrue(health["toolchain"]["ready"])
-            self.assertEqual(health["studio_version"], "0.5.1")
+            self.assertEqual(health["studio_version"], "0.5.2")
             self.assertIn("glslang_version", health["toolchain"])
             self.assertEqual(len(health["device_targets"]), 3)
             self.assertEqual(health["runtime_targets"], ["v0.6", "v0.5", "v0.4"])

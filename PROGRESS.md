@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 3 — `MetalRTX v0.6.1` + `MetalRTX Studio v0.5.1` (MRT ping-pong RW hazard fix, `writesColortexPool` RGBA16F PSO fix, fast-math-proof bitmask/FP16 sanitizer, `fastMathEnabled=YES`, `SS Shadows` default OFF, 1-frame `[PASS_GRAPH]`)
-- **Last updated:** 2026-12-24 (Prompt 022 — `Studio v0.5.1` + `MetalRTX v0.6.1`: `19/19` tests OK in `35.362s`, 5-pack sweep `0` errors + bitmask/FP16 clamp in every `.metal`, runtime static audit clean, `PP=48/Frame=368/Ext=592/Synth=64`)
+- **Active phase:** Phase 3 — `MetalRTX v0.6.2` + `MetalRTX Studio v0.5.2` (Complementary AF error + `composite5`/`deferred1` full-screen fix, SEUS-Renewed `matID=1`/`matid_float_tolerance` terrain fix, read-only 1-frame `[VV_GBUF_PROBE]`)
+- **Last updated:** 2026-12-24 (Prompt 023 — `Studio v0.5.2` + `MetalRTX v0.6.2`: `20/20` tests OK in `38.344s`, 5-pack sweep `0` errors / `0` regressions with `Complementary` `5→7` & `SEUS-Renewed` `8/8`, runtime audit `0` errors, `PP=48/Frame=368/Ext=592/Synth=64`)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -312,7 +312,16 @@
 - [x] **Defaults & Probe (`MetalRTXMenu.mm`, `MetalRTX.mm`):** defaulted `SS Shadows` to `NO` (one-shot migration `com.metalrtx.v061SSDefaulted`), suppressed false `BLOWN_OUT` on `ss_shadow`, and added zero-overhead 1-frame `[PASS_GRAPH]` recorder covering MCPE + internal `MRTX_*` passes
 - [x] Verification: `ABI: PP=48 Frame=368 Ext=592 Synth=64` (0 warnings), hard-rule audit clean (2 historical comments only), **`19/19` tests OK** (`35.362s`), 5-pack real sweep **`0` failures / `0` validator errors** with bitmask+FP16 sanitizer in every `.metal`
 - [x] Write handoff log `docs/agent_logs/2026-12-24_022_v061_fix_mrt_pingpong_hazard_fastmath_pass_graph.md`
-- [ ] Push `main`, re-convert all 5 packs with `Studio v0.5.1` (`--runtime-target v0.6`), inject `build/MetalRTX-v0.6.1.ipa`, and verify `Documents/metalrtx_session_log.txt` on iPad A16
+- [x] Push `main`, re-convert all 5 packs with `Studio v0.5.1` (`--runtime-target v0.6`), inject `build/MetalRTX-v0.6.1.ipa`, and verify `Documents/metalrtx_session_log.txt` on iPad A16 — confirmed `HAZARD_RW_SAME_TEX=0`, `HAS_NAN=0`, `HAS_INF=0`, `MakeUp-UltraFast` 60 FPS & `SEUS-v11.0` 52–60 FPS clean, `photon-src` 26/26 clean; isolated `Complementary` AF error/`composite5` skip and `SEUS-Renewed` `matID=0` terrain wipe (fixed in Prompt 023)
+
+### Prompt 023 — `MetalRTX v0.6.2` & `Studio v0.5.2` (Complementary Full-Screen Fix, SEUS-Renewed Terrain Fix & `[VV_GBUF_PROBE]`)
+
+- [x] **Complementary Reimagined (`glsl_patcher.py`):** removed `#define MC_ANISOTROPIC_FILTERING 0` (eliminated `OPTIFINE_AF_ERROR` / upside-down `beginTextM`, `final.metal` `19,607 → 9,682 B`, `860.0` gone); added `_is_declared_in_active_branch()` (`MC_VERSION=12104` + `brace_depth==0`, killed `inIceCaves` redefinition without breaking `MakeUp` `ditherShift` or `photon` `light_dir`); expanded `_VARYING_DECL_RE` for comma-separated `flat in vec3 upVec, sunVec, eastVec;` (unlocked `deferred1` + `composite5`, **`5 → 7` converted**, `composite6` reads full-screen `colortex3_composite5` instead of `composite4` bloom atlas)
+- [x] **SEUS-Renewed (`MetalRTXShaders.h`, `glsl_patcher.py`):** fixed `matOut` (`matID=1/255` land, `6/255` water with `.g=sl`, `0.0` sky — killed sky/cloud terrain wipe) and rewrote `if (matID == ID)` → `if (abs(matID - float(ID)) < 0.5)` (`matid_float_tolerance` on both `composite` & `composite2`)
+- [x] **Read-Only `[VV_GBUF_PROBE]` (`MetalRTX.mm`):** zero-dependency 1-frame diagnostic probe sampling `16×12` pixels via `3 KB` staging `MTLBuffer`s for `C0 (RGBA16Uint hex)`, `C1 (RGBA8Unorm)`, `C2 (RGBA16Float)`, `OpaqueDepth` vs `PostWaterDepth`, and `ShadowCascade0 (2048×2048 Depth32Float)` — safely skips `Memoryless`/non-`Store`, logs `mode=Standard (no deferred G-Buffer)` on Standard/Fancy
+- [x] Verification: `ABI: PP=48 Frame=368 Ext=592 Synth=64`, `vvHalfToFloat` OK, audit `0` errors (`6` runtime files + zero stale `v0.6.1`/`0.5.1`), **`20/20` tests OK** (`38.344s`), final 5-pack sweep **`0` failures / `0` validator errors / `0` regressions** (`Complementary` `7`, `SEUS-Renewed` `8/8`, `SEUS-v11` `3`, `MakeUp` `5`, `photon-src` `26`)
+- [x] Write handoff log `docs/agent_logs/2026-12-24_023_v062_comp_seus_fixes_and_vv_gbuf_probe.md`
+- [ ] Push `main`, re-convert packs with `Studio v0.5.2` (`--runtime-target v0.6`), inject `build/MetalRTX-v0.6.2.ipa`, and test on iPad A16
 
 - [ ] Frame graph core with strict memoryless (`MTLStorageModeMemoryless`) vs private (`MTLStorageModePrivate`) texture policy
 - [ ] G-buffer pass
@@ -347,6 +356,6 @@
 
 ## Exact Next Step
 
-**Review & push `main` to build `MetalRTX v0.6.1` and retest all 5 packs on iPad A16:**
-1. After review, run `git push origin main` — `build-runtime` builds `MetalRTX.dylib` **`v0.6.1`** and `verify-studio-tests` runs `19/19` tests + 5-family conversions on `ubuntu-latest`.
-2. Re-convert all 5 packs with **`Studio v0.5.1`** (`--runtime-target v0.6`), inject `build/MetalRTX-v0.6.1.ipa`, transfer via **LocalSend → LiveContainer**, and confirm in `Documents/metalrtx_session_log.txt`: `0` `[HAZARD_RW_SAME_TEX]`, `0` `HAS_NAN`/`HAS_INF`, restored FPS with `fastMath=1` + `ssShadows=0` default, and `[PASS_GRAPH]` captured for `v0.7.0` planning.
+**Review & push `main` to build `MetalRTX v0.6.2` and verify Complementary, SEUS-Renewed & `[VV_GBUF_PROBE]` on iPad A16:**
+1. After review, run `git push origin main` — `build-runtime` builds `MetalRTX.dylib` **`v0.6.2`** and `verify-studio-tests` runs `20/20` tests on `ubuntu-latest`.
+2. Re-convert `ComplementaryReimagined_r5.10.1.zip` and `SEUS-Renewed-v1.0.1.zip` (plus remaining packs) with **`Studio v0.5.2`** (`--runtime-target v0.6`), inject `build/MetalRTX-v0.6.2.ipa`, transfer via **LocalSend → LiveContainer**, and confirm full-screen Complementary (no AF error), real SEUS-Renewed 3D terrain, and `[VV_GBUF_PROBE]` output in `Documents/metalrtx_session_log.txt`.

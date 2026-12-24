@@ -62,7 +62,7 @@ _UNBOUND_SAMPLER_LINE_RE = re.compile(
 _VARYING_DECL_RE = re.compile(
     r"^[ \t]*(?:(flat|smooth|noperspective|centroid)[ \t]+)?(?:varying|in)[ \t]+"
     r"(?:lowp|mediump|highp)?[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]+"
-    r"([A-Za-z_][A-Za-z0-9_]*)[ \t]*;[ \t]*(?://.*)?$"
+    r"([A-Za-z_][A-Za-z0-9_]*(?:[ \t]*,[ \t]*[A-Za-z_][A-Za-z0-9_]*)*)[ \t]*;[ \t]*(?://.*)?$"
 )
 _CUSTOM_FALLBACK_VALUES: dict[str, str] = {
     "light_dir": "vec3(0.38, 0.80, 0.46)",
@@ -181,6 +181,10 @@ def _default_for_varying(vtype: str, vname: str) -> str:
         return ""  # custom struct: emit zero-initialized global declaration
     low = vname.lower()
     if vtype == "vec3":
+        if "eastvec" in low or "rightvec" in low:
+            return "vec3(1.0, 0.0, 0.0)"
+        if "sunvec" in low:
+            return "vec3(0.38, 0.80, 0.46)"
         if "up" in low:
             return "vec3(0.0, 1.0, 0.0)"
         if "sun" in low:
@@ -968,13 +972,16 @@ def patch_fragment_pass(
             cleaned_lines.append(f"// [MRTX legacy attribute] {line.strip()}")
             continue
 
-        # Strip varying / in declarations from vertex stage and record for mapping.
+        # Strip varying / in declarations from vertex stage and record for mapping
+        # (including comma-separated lists like `flat in vec3 upVec, sunVec, eastVec;`).
         varm = _VARYING_DECL_RE.match(line)
         if varm:
             qual = varm.group(1) or ""
             vtype = varm.group(2)
-            vname = varm.group(3)
-            kept_varyings.append((qual, vtype, vname))
+            for raw_vn in varm.group(3).split(","):
+                vname = raw_vn.strip()
+                if vname:
+                    kept_varyings.append((qual, vtype, vname))
             continue
 
         cleaned_lines.append(line)
@@ -1100,9 +1107,64 @@ def patch_fragment_pass(
         alias_map = {nm: f"vec4({texcoord_name}, 0.0, 1.0)" for nm in vec4_texcoord_aliases}
         body, _ = _replace_uniform_identifiers_safe(body, alias_map)
 
-    # Append fallback globals for unmapped custom Iris uniforms (deduplicated across varyings/includes).
+    # Append fallback globals for unmapped custom Iris uniforms (deduplicated across varyings/includes
+    # and skipped only when the shader body already declares that variable in an active MC_VERSION branch,
+    # e.g. Complementary's `float inIceCaves = 0.0;` under `#if MC_VERSION >= 260400 ... #else`, while
+    # preserving MakeUp's `ditherShift` fallback whose non-uniform decl lives under inactive `#if MC_VERSION < 11300`).
+    def _is_declared_in_active_branch(src_no_comments: str, var_name: str, mc_ver: int = 12104) -> bool:
+        decl_re = re.compile(
+            rf"^[ \t]*(?:const\s+|lowp\s+|mediump\s+|highp\s+)?(?:float|int|uint|bool|[iu]?vec[234]|mat[234])\s+{re.escape(var_name)}\s*(?:=|;|\[)"
+        )
+        mc_cmp_re = re.compile(r"MC_VERSION\s*(>=|<=|>|<|==|!=)\s*(\d+)")
+        ops = {
+            ">=": lambda a, b: a >= b,
+            "<=": lambda a, b: a <= b,
+            ">": lambda a, b: a > b,
+            "<": lambda a, b: a < b,
+            "==": lambda a, b: a == b,
+            "!=": lambda a, b: a != b,
+        }
+        # Stack entries: (branch_state: True/False/None, is_mc_version: bool)
+        stack: list[tuple[bool | None, bool]] = []
+        brace_depth = 0
+        for raw_ln in src_no_comments.split("\n"):
+            st = raw_ln.strip()
+            if st.startswith("#"):
+                if re.match(r"^#\s*if\b", st):
+                    m_mc = mc_cmp_re.search(st)
+                    if m_mc and st.count("&&") == 0 and st.count("||") == 0:
+                        val = ops[m_mc.group(1)](mc_ver, int(m_mc.group(2)))
+                        stack.append((val, True))
+                    else:
+                        stack.append((None, False))
+                elif re.match(r"^#\s*if(?:n?def)\b", st):
+                    stack.append((None, False))
+                elif re.match(r"^#\s*elif\b", st) and stack:
+                    m_mc = mc_cmp_re.search(st)
+                    if m_mc and st.count("&&") == 0 and st.count("||") == 0 and stack[-1][1]:
+                        prev = stack[-1][0]
+                        val = (not prev) and ops[m_mc.group(1)](mc_ver, int(m_mc.group(2)))
+                        stack[-1] = (val, True)
+                    else:
+                        stack[-1] = (None, False)
+                elif re.match(r"^#\s*else\b", st) and stack:
+                    prev, is_mc = stack[-1]
+                    stack[-1] = ((not prev) if (is_mc and prev is not None) else None, is_mc)
+                elif re.match(r"^#\s*endif\b", st) and stack:
+                    stack.pop()
+                continue
+            if brace_depth == 0 and not any(state is False for state, _ in stack):
+                if decl_re.match(raw_ln):
+                    return True
+            brace_depth = max(0, brace_depth + raw_ln.count("{") - raw_ln.count("}"))
+        return False
+
+    body_no_comments_for_decl = _strip_comments_keep_newlines(body)
     for utype, uname, expr in custom_uniform_fallbacks:
         if uname in seen_fallback_names:
+            continue
+        if _is_declared_in_active_branch(body_no_comments_for_decl, uname):
+            seen_fallback_names.add(uname)
             continue
         seen_fallback_names.add(uname)
         if utype in _BUILTIN_VARYING_TYPES:
@@ -1413,10 +1475,22 @@ def patch_fragment_pass(
         optifine_const_decls.append(f"const {ctype} {cname} = {cval}; // OptiFine directive constant")
         seen_fallback_names.add(cname)
 
+    # Tolerance-safe float material ID comparison for RGBA16Float G-buffers (e.g. SEUS-Renewed
+    # GetMaterialMask uses `if (matID == ID)` which relies on 8-bit UNORM rounding of `(id + 0.1) / 255.0`).
+    matid_eq_re = re.compile(r"\bif\s*\(\s*matID\s*==\s*ID\s*\)")
+    if matid_eq_re.search(_strip_comments_keep_newlines(body)):
+        body = _sub_outside_comments_and_strings(
+            body,
+            matid_eq_re,
+            lambda _m: "if (abs(matID - float(ID)) < 0.5)",
+        )
+        if "matid_float_tolerance" not in compat_tags:
+            compat_tags.append("matid_float_tolerance")
+
     # Assemble final Vulkan GLSL 450 source.
     header_parts: list[str] = [
         "#version 450",
-        f"// Patched by MetalRTX Studio v0.5.1 (pass: {pass_name}, source GLSL: {source_version}, target: {runtime_target})",
+        f"// Patched by MetalRTX Studio v0.5.2 (pass: {pass_name}, source GLSL: {source_version}, target: {runtime_target})",
         "",
         "// Standard Iris / OptiFine built-in preprocessor macros",
         "#ifndef MC_VERSION",
@@ -1437,9 +1511,9 @@ def patch_fragment_pass(
         "#ifndef MC_SHADOW_QUALITY",
         "#define MC_SHADOW_QUALITY 1.0",
         "#endif",
-        "#ifndef MC_ANISOTROPIC_FILTERING",
-        "#define MC_ANISOTROPIC_FILTERING 0",
-        "#endif",
+        # Note: Do NOT define MC_ANISOTROPIC_FILTERING when AF is disabled — OptiFine/Iris only
+        # defines it when AF > 0, and packs like Complementary test `#ifdef MC_ANISOTROPIC_FILTERING`
+        # to trigger their red "Important Error: disable Anisotropic Filtering" overlay.
         "#ifndef MC_FXAA_LEVEL",
         "#define MC_FXAA_LEVEL 0",
         "#endif",
