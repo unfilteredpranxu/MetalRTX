@@ -3,7 +3,7 @@
 
 #include <cstdint>
 
-// Embedded Metal Shading Language (MSL) pipelines for MetalRTX v0.7.1.
+// Embedded Metal Shading Language (MSL) pipelines for MetalRTX v0.7.2.
 // Compiled once on-device via newLibraryWithSource: and cached in MTLBinaryArchive.
 // Strictly TBDR-friendly: full-screen triangle, zero ShaderWrite compute barriers,
 // zero raw blit-to-drawable, all working textures are Private (RenderTarget | ShaderRead).
@@ -48,7 +48,7 @@ struct MRTXFrameUniforms {
 static_assert(sizeof(MRTXFrameUniforms) == 368, "MRTXFrameUniforms must stay 368 bytes");
 
 // Extended live lighting, weather, and camera matrix block bound at [[buffer(1)]]
-// for MetalRTX v0.7.1 shaders (leaves [[buffer(0)]] 368-byte ABI untouched).
+// for MetalRTX v0.7.2 shaders (leaves [[buffer(0)]] 368-byte ABI untouched).
 struct MRTXExtendedUniforms {
     float gbufferProjection[16];
     float gbufferProjectionInverse[16];
@@ -545,7 +545,7 @@ struct SynthGBufferOut {
     float4 outMaterial [[color(3)]]; // mapped dynamically to colortex[materialSlot]
 };
 
-// Pack-aware synthetic G-buffer pre-pass (v0.7.1).
+// Pack-aware synthetic G-buffer pre-pass (v0.7.2).
 // Writes real live scene color into sceneColorSlot, real outdoor skylight + blocklight into
 // lightmapSlot/lightmapChannels, smooth reconstructed view/world/octahedral normals into normalSlot,
 // and sky/terrain material mask into materialSlot.
@@ -651,7 +651,7 @@ fragment SynthGBufferOut mrtx_synth_gbuffer_frag(
     return out;
 }
 
-// Optional Vibrant Visuals G-buffer bridge pre-pass (v0.7.1).
+// Optional Vibrant Visuals G-buffer bridge pre-pass (v0.7.2).
 // Used ONLY when VV opaque G-buffer (c0=RGBA16Uint, c1=RGBA8Unorm, c2=RGBA16Float) is active.
 // Standard (Fancy) mode continues using mrtx_synth_gbuffer_frag untouched.
 // View-space basis rows are passed via a separate 48-byte float4[3] buffer at [[buffer(1)]] so
@@ -746,7 +746,7 @@ fragment SynthGBufferOut mrtx_vv_gbuffer_bridge_frag(
     return out;
 }
 
-// Vibrant Visuals X-Ray debug shader (v0.7.1).
+// Vibrant Visuals X-Ray debug shader (v0.7.2).
 // mode (stored in u.exposure): 1=Albedo, 2=Normals, 3=Depth, 4=Shadow0, 5=Lit/Alb.
 // Uses PostProcessUniforms (48 B) unchanged so all ABIs remain untouched.
 fragment float4 mrtx_vv_debug_view_frag(
@@ -754,7 +754,7 @@ fragment float4 mrtx_vv_debug_view_frag(
     texture2d<float> vvC1Albedo [[texture(0)]],
     texture2d<float> vvC2Normal [[texture(1)]],
     texture2d<float> vvPostWaterDepth [[texture(2)]],
-    depth2d<float> vvShadow0 [[texture(3)]],
+    texture2d<float> vvShadow0 [[texture(3)]],
     texture2d<float> vvLitHDR [[texture(4)]],
     sampler linSamp [[sampler(0)]],
     sampler nearSamp [[sampler(1)]],
@@ -789,8 +789,8 @@ fragment float4 mrtx_vv_debug_view_frag(
         return float4(vis, vis, vis, 1.0);
     }
     if (mode == 4) {
-        float sd = vvShadow0.sample(nearSamp, uvC);
-        float v = isfinite(sd) ? clamp(sd, 0.0, 1.0) : 0.0;
+        float sd = vvShadow0.sample(nearSamp, uvC).r;
+        float v = isfinite(sd) ? clamp((sd - 0.5) * 2.5, 0.0, 1.0) : 0.0;
         return float4(v, v, v, 1.0);
     }
     if (mode == 5) {

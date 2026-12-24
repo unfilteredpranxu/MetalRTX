@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 3 — `MetalRTX v0.7.1` (VV `P71`→`P72` execution trigger, `VV Debug View` X-ray mode, `MRTX_*` frame-dump recording; `Studio v0.5.3` untouched)
-- **Last updated:** 2026-12-24 (Prompt 026 — `MetalRTX v0.7.1`: wired VV `P71` single-draw drawable blit → `P72` UI interception, `VV Debug View` 6-mode X-ray shader + Performance-tab control, VV-aware probe depth + `Lit/Alb` P38 snapshot, and `MRTX_*` recording in `metal_frame_dump.json`; `studio/` untouched; runtime audit `0` real errors, `ABI OK: PP=48 Frame=368 Ext=592 Synth=64`, `draw_hooks=6/6`, zero stale `v0.7.0`. Previous: Prompt 025 reconverted all 5 packs with `Studio v0.5.3`; local `v0.7.1` dylib build awaits CI — Pond OS lacks `swift`/`xtool`/`xcrun`)
+- **Active phase:** Phase 3 — `MetalRTX v0.7.2` (full-res VV G-buffer lock, `P47` 2-output `Shadow0` slice-0 `R32Float` capture + contrast stretch, `depthtex0` → `MRTX_VVPostWaterDepth_R32F`, `P78` `vvLitHDR`; `Studio v0.5.3` untouched)
+- **Last updated:** 2026-12-24 (Prompt 027 — `MetalRTX v0.7.2`: locked `VV_Gbuf_C0/C1/C2` strictly to full-res `2D` G-buffer textures (`isExactVVGbuf2D`, blocking `P60` `32×32`/`390×271 2DArray` overwrites), fixed `P47` 2-output `RG11B10Float` + `vvLightingActive` `Shadow0` `2048×2048 Depth32Float 2DArray` → `R32Float` copy + `clamp((d - 0.5) * 2.5, 0.0, 1.0)` debug view & `vvShadows=1`, bound `depthtex0` to `MRTX_VVPostWaterDepth_R32F`, and tracked final `P78` `RG11B10Float` for `Lit/Alb`; `studio/` untouched; `AUDIT PASSED: 0 errors across 6 runtime files`, `ABI OK: PP=48 Frame=368 Ext=592 Synth=64`; local `v0.7.2` dylib build awaits CI — Pond OS lacks `swift`/`xtool`/`xcrun`)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -349,7 +349,16 @@
 - [x] Fixed VV `[PROBE]` / `[DEPTH_PROBE]` depth source (`probeDepthTex` using `vvPostWaterDepthRaw` / `vvOpaqueDepthRaw` and `vvOpaqueDepthTex` when `useVVBridge`) and added `recordInternalPassForFrameDump()` so `MRTX_*` passes appear in `metal_frame_dump.json` during `Dump Frame`
 - [x] Bumped runtime version strings cleanly from `v0.7.0` → `v0.7.1` across all 6 runtime files; kept `studio/` and `[Standard]` mode untouched; verified `ABI OK: PP=48 Frame=368 Ext=592 Synth=64` (`clang++ -std=c++17 -Wall -Wextra -Werror`), `MetalRTXSettingsSnapshot fields=16 init_items=16`, `draw_hooks=6 vvP71RecordDraw_calls=6`, `bad_globals=0`, zero ARC-banned `@property` names, zero bare `typeof(`, zero drawable blits, zero stale `v0.7.0`
 - [x] Write handoff log `docs/agent_logs/2026-12-24_025_v071_vv_hook_and_debug_view.md`
-- [ ] Build `MetalRTX.dylib` `v0.7.1` via CI (`macos-15-intel`), inject `build/MetalRTX-v0.7.1.ipa`, transfer via LocalSend → LiveContainer, and verify `[VV Active]` `MRTX_*` passes + `VV Debug View` + `Dump Frame` on iPad A16
+- [x] Build `MetalRTX.dylib` `v0.7.1` via CI (`macos-15-intel`), inject `build/MetalRTX-v0.7.1.ipa`, transfer via LocalSend → LiveContainer, and verify `[VV Active]` `MRTX_*` passes (`P80–P93`) + `Depth` debug view on iPad A16 (uncovered 3 capture bugs fixed in `v0.7.2`)
+
+### Prompt 027 — `MetalRTX v0.7.2` (VV G-Buffer Lock, `Shadow0` `R32Float` Fix, `depthtex0` & `P78` `vvLitHDR`)
+
+- [x] Locked `VV_Gbuf_C0/C1/C2` strictly to full-res `2D` exact-format textures (`isExactVVGbuf2D`: `>=1024×512`, `MTLTextureType2D`, exact `gbufW×gbufH`, exact `RGBA16Uint`/`RGBA8Unorm`/`RGBA16Float`) in both `P06–P11` capture and `vvInspectFragmentTexture()` (called from `mrx_setFragmentTexture` and `mrx_setFragmentTexturesRange`), stopping `P60`'s `32×32 RGBA8Unorm` and `390×271 2DArray` from overwriting `C1`/`C2`
+- [x] Fixed `P47` deferred lighting detection (`2` `RG11B10Float` color outputs were previously skipped by `!descriptor.colorAttachments[1].texture`), added `vvLightingActive()` fast gate to capture the first `2048×2048 Depth32Float 2DArray` cascade (`ensureVVShadowSlice0View` + `ensureVVShadowR32Copy` → `MRTX_VVShadowCascade0_R32F`), switched `mrtx_vv_debug_view_frag` `Shadow0` (`mode == 4`) to `texture2d<float>` with contrast stretch `clamp((sd - 0.5) * 2.5, 0.0, 1.0)`, and ensured `VV Shadow Bridge` ON sets `vvShadows=1` and binds `MRTX_VVShadowCascade0_R32F` to `shadowtex0/1`
+- [x] Bound `depthtex0` in VV mode strictly to `MRTX_VVPostWaterDepth_R32F` (`res.vvPostWaterDepthTex`, fallback `vvOpaqueDepthTex` → `depthWhiteTex`, never raw `D32F_S8`), and tracked the final full-res `RG11B10Float` pass (`P78`, right before `P79` blit) for `Lit/Alb` (`vvDebugView == 5`), removing `vvLitHDREncoderPtr` / `vvMaybeCaptureLitHDROnEnd`
+- [x] Bumped all 6 runtime files to `v0.7.2` (`studio/` and `[Standard]` mode untouched); verified `AUDIT PASSED: 0 errors across 6 runtime files`, `ABI OK: PP=48 Frame=368 Ext=592 Synth=64`, `MetalRTXSettingsSnapshot fields=16 init_items=16`, zero stale `v0.7.1`/`v0.7.0`
+- [x] Write handoff log `docs/agent_logs/2026-12-24_026_v072_vv_gbuffer_shadow_capture_fix.md`
+- [ ] Build `MetalRTX.dylib` `v0.7.2` via CI (`macos-15-intel`), inject `build/MetalRTX-v0.7.2.ipa`, transfer via LocalSend → LiveContainer, and verify `Albedo`, `Normals`, `Depth`, `Shadow0`, `Lit/Alb`, `vvShadows=1`, and `depthtex0=MRTX_VVPostWaterDepth_R32F` on iPad A16
 
 - [ ] Frame graph core with strict memoryless (`MTLStorageModeMemoryless`) vs private (`MTLStorageModePrivate`) texture policy
 - [ ] G-buffer pass
@@ -384,7 +393,7 @@
 
 ## Exact Next Step
 
-**Build `MetalRTX v0.7.1` (when ready to push) and test `[VV Active]` hook + `VV Debug View` on iPad A16:**
-1. Push `main` (when ready — **not** pushed yet) so `.github/workflows/build-runtime.yml` builds `MetalRTX.dylib` **`v0.7.1`** on `macos-15-intel`.
-2. Inject `build/MetalRTX-v0.7.1.ipa` via `scripts/inject_dylib.py` and transfer via **LocalSend → LiveContainer** alongside the 5 `.mclpack.zip` files already built in `build/converted/` (`Studio v0.5.3`).
-3. In `[VV Active]` mode, verify: (a) `VV Debug View` renders `Albedo`, `Normals`, `Depth`, `Shadow0`, and `Lit/Alb` cleanly under UI; (b) `Pack Exposure = 0.01` visibly darkens output; (c) `metalrtx_session_log.txt` emits `[PASS_GRAPH]`, `[UNIFORMS_FULL]`, `[PROBE]`, and `[POST_COPY]`; and (d) `metal_frame_dump.json` includes `MRTX_*` passes between `P71` and `P72` — then proceed to Phase 2 (locking VV depth/projection/lightmap onto `MakeUp-UltraFast`).
+**Build `MetalRTX v0.7.2` (when ready to push) and re-verify all 5 `VV Debug View` modes + `[UNIFORMS_FULL]`/`[BIND]` on iPad A16:**
+1. Push `main` (when ready — **not** pushed yet) so `.github/workflows/build-runtime.yml` builds `MetalRTX.dylib` **`v0.7.2`** on `macos-15-intel`.
+2. Inject `build/MetalRTX-v0.7.2.ipa` via `scripts/inject_dylib.py` and transfer via **LocalSend → LiveContainer** alongside the 5 `.mclpack.zip` bundles in `build/converted/`.
+3. In `[VV Active]` mode, verify: (a) `Albedo` (`1557×1082`), `Normals`, `Depth`, `Shadow0` (stretched depth casters, not white), and `Lit/Alb` (clean `P78/C1`) all render cleanly; (b) `VV Shadow Bridge` ON logs `vvShadows=1` and binds `MRTX_VVShadowCascade0_R32F` to `shadowtex0/1`; and (c) `[BIND]` shows `depthtex0=MRTX_VVPostWaterDepth_R32F(1557x1082,R32F)` — then proceed to Phase 2 (locking VV depth/projection/lightmap onto `MakeUp-UltraFast`).

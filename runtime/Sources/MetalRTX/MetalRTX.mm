@@ -1,4 +1,4 @@
-// MetalRTX.mm — Phase 1+2+3 Custom Metal Runtime, 16-Slot MRT Pool, VV P71 Hook + Debug View, SS Shadows & Deep GPU Probe (v0.7.1)
+// MetalRTX.mm — Phase 1+2+3 Custom Metal Runtime, 16-Slot MRT Pool, VV G-Buffer/Shadow/Depth Lock + Debug View, SS Shadows & Deep GPU Probe (v0.7.2)
 //
 // Features:
 //   - Zero Vibrant Visuals dependency.
@@ -365,16 +365,17 @@ struct VVProbeCaptureData {
 struct VVLiveState {
     bool activeThisFrame = false;
     bool seenShadowThisFrame = false;
+    bool p47MatchedThisFrame = false;
+    bool shadow0CapturedThisFrame = false;
     bool opaqueDepthCopied = false;
     bool postWaterDepthCopied = false;
     bool vvPostProcessedThisFrame = false;
-    bool litHDRCapturedThisFrame = false;
-    __weak id<MTLCommandBuffer> litHDRCmdBuf = nil;
     id<MTLTexture> c0 = nil;
     id<MTLTexture> c1 = nil;
     id<MTLTexture> c2 = nil;
     id<MTLTexture> opaqueDepthRaw = nil;
     id<MTLTexture> postWaterDepthRaw = nil;
+    id<MTLTexture> shadowArrayRaw = nil;
     id<MTLTexture> litHDRRaw = nil;
     NSUInteger gbufW = 0, gbufH = 0;
 };
@@ -471,7 +472,7 @@ std::unordered_map<uintptr_t, VVProbeActiveEnc> &vvProbeEncMap() { static auto *
 std::mutex &vvLiveMutex() { static auto *v = new std::mutex(); return *v; }
 VVLiveState &vvLiveState() { static auto *v = new VVLiveState(); return *v; }
 std::atomic<uintptr_t> &vvP38EncoderPtr() { static auto *v = new std::atomic<uintptr_t>(0); return *v; }
-std::atomic<uintptr_t> &vvLitHDREncoderPtr() { static auto *v = new std::atomic<uintptr_t>(0); return *v; }
+std::atomic<bool> &vvLightingActive() { static auto *v = new std::atomic<bool>(false); return *v; }
 std::atomic<bool> &vvP71Armed() { static auto *v = new std::atomic<bool>(false); return *v; }
 std::mutex &vvP71Mutex() { static auto *v = new std::mutex(); return *v; }
 std::unordered_map<uintptr_t, VVP71ActiveEnc> &vvP71EncMap() {
@@ -481,6 +482,7 @@ std::unordered_map<uintptr_t, VVP71ActiveEnc> &vvP71EncMap() {
 
 // Trivially initialized globals ONLY.
 static bool g_vvProbeAutoArmed = false;
+static bool g_vvShadowViewFailLogged = false;
 static uint32_t g_vvPresentCount = 0;
 static bool g_cametalLayerSwizzled = false;
 static bool g_finalizeOnNextEmptyEncoders = false;
@@ -2118,7 +2120,8 @@ void encodeVVDebugView(id<MTLCommandBuffer> cmdBuf,
     id<MTLTexture> c2 = (res.vvGbufC2 && (res.vvGbufC2.usage & MTLTextureUsageShaderRead) != 0)
         ? res.vvGbufC2 : (res.gbufNormalWaterTex ?: res.shadowWhiteTex);
     id<MTLTexture> dR32 = res.vvPostWaterDepthTex ?: (res.vvOpaqueDepthTex ?: res.depthWhiteTex);
-    id<MTLTexture> sh0 = res.vvShadowSlice0View ?: res.worldDepth;
+    id<MTLTexture> sh0 = (res.vvShadowR32Tex && (res.vvShadowR32Tex.usage & MTLTextureUsageShaderRead) != 0)
+        ? res.vvShadowR32Tex : res.depthWhiteTex;
     id<MTLTexture> lit = (res.vvLitHDRCopyTex && (res.vvLitHDRCopyTex.usage & MTLTextureUsageShaderRead) != 0)
         ? res.vvLitHDRCopyTex : c1;
     if (!c1 || !c2 || !dR32 || !sh0 || !lit) return;
@@ -2639,9 +2642,10 @@ id<MTLTexture> resolvePackInputTexture(NSString *inputName,
         return res.shadowWhiteTex ?: res.worldColor;
     }
     if ([lowIn isEqualToString:@"depthtex0"]) {
-        if (useVVDepth && res.vvPostWaterDepthRaw &&
-            (res.vvPostWaterDepthRaw.usage & MTLTextureUsageShaderRead) != 0) {
-            return res.vvPostWaterDepthRaw;
+        if (useVVDepth) {
+            if (res.vvPostWaterDepthTex) return res.vvPostWaterDepthTex;
+            if (res.vvOpaqueDepthTex) return res.vvOpaqueDepthTex;
+            return res.depthWhiteTex ?: res.worldColor;
         }
         return res.worldDepth;
     }
@@ -2938,24 +2942,7 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
     const NSInteger matSlot = (gc && gc.materialSlot >= 0 && gc.materialSlot < 16) ? gc.materialSlot : -1;
 
     const BOOL useVVShadowNow = (useVVBridge && frame.settings.vvShadowBridgeEnabled &&
-                                 res.vvShadowSlice0View != nil && res.depthCopyPSO != nil);
-    if (useVVShadowNow) {
-        if (!res.vvShadowR32Tex || res.vvShadowR32Tex.width != res.vvShadowSlice0View.width ||
-            res.vvShadowR32Tex.height != res.vvShadowSlice0View.height) {
-            res.vvShadowR32Tex = makePrivateTexture(res.device,
-                                                    res.vvShadowSlice0View.width,
-                                                    res.vvShadowSlice0View.height,
-                                                    MTLPixelFormatR32Float,
-                                                    MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead,
-                                                    @"MRTX_VVShadowCascade0_R32F");
-        }
-        if (res.vvShadowR32Tex) {
-            metalrtx::PostProcessUniforms dummy{};
-            encodeFullscreenPass(cmdBuf, res.vvShadowR32Tex, res.depthCopyPSO,
-                                 res.vvShadowSlice0View, nil, nil,
-                                 res.linearSampler, res.nearestSampler, dummy, @"MRTX_VVShadowToR32F");
-        }
-    }
+                                 res.vvShadowR32Tex != nil);
 
     if (pack.needsSynthGBuffer) {
         metalrtx::MRTXSynthGBufferUniforms su{};
@@ -4112,43 +4099,129 @@ void trackFragmentTexture(id self, id<MTLTexture> tex, NSUInteger index) {
     if (it != activeEncoders().end()) it->second.fragmentTextures[index] = std::move(snap);
 }
 
-void mrx_setFragmentTexture(id self, SEL _cmd, id<MTLTexture> texture, NSUInteger index) {
-    if (texture && vvP38EncoderPtr().load(std::memory_order_relaxed) == reinterpret_cast<uintptr_t>((__bridge void *)self)) {
-        if (index == 1 && texture.pixelFormat == MTLPixelFormatRGBA8Unorm) {
+static inline bool isExactVVGbuf2D(id<MTLTexture> tex,
+                                    NSUInteger expectedW,
+                                    NSUInteger expectedH,
+                                    MTLPixelFormat expectedFmt) {
+    return (tex &&
+            tex.textureType == MTLTextureType2D &&
+            tex.pixelFormat == expectedFmt &&
+            expectedW >= 1024 && expectedH >= 512 &&
+            tex.width == expectedW &&
+            tex.height == expectedH);
+}
+
+static void ensureVVShadowSlice0View(id<MTLTexture> arrayTex) {
+    if (!arrayTex || !g_res) return;
+    if (arrayTex.textureType != MTLTextureType2DArray ||
+        arrayTex.pixelFormat != MTLPixelFormatDepth32Float ||
+        arrayTex.width != 2048 || arrayTex.height != 2048) {
+        return;
+    }
+    uintptr_t srcPtr = reinterpret_cast<uintptr_t>((__bridge const void *)arrayTex);
+    if (g_res.vvShadowArraySourcePtr == srcPtr && g_res.vvShadowSlice0View) return;
+
+    if ((arrayTex.usage & MTLTextureUsageShaderRead) == 0) {
+        if (!g_vvShadowViewFailLogged) {
+            g_vvShadowViewFailLogged = true;
+            MRTXSessionLogAppend(@"[VV_SHADOW] cascade array missing MTLTextureUsageShaderRead; cannot create slice-0 view.");
+        }
+        return;
+    }
+    id<MTLTexture> v0 = [arrayTex newTextureViewWithPixelFormat:MTLPixelFormatDepth32Float
+                                                   textureType:MTLTextureType2D
+                                                        levels:NSMakeRange(0, 1)
+                                                        slices:NSMakeRange(0, 1)];
+    if (v0) {
+        v0.label = @"MRTX_VVShadowCascade0_2DView";
+        g_res.vvShadowSlice0View = v0;
+        g_res.vvShadowArraySourcePtr = srcPtr;
+    } else if (!g_vvShadowViewFailLogged) {
+        g_vvShadowViewFailLogged = true;
+        MRTXSessionLogAppend(@"[VV_SHADOW] newTextureViewWithPixelFormat returned nil for 2048x2048 Depth32Float 2DArray.");
+    }
+}
+
+static void ensureVVShadowR32Copy(id<MTLCommandBuffer> cmdBuf) {
+    MRTXRenderResources *res = g_res;
+    if (!cmdBuf || !res || !res.vvShadowSlice0View || !res.depthCopyPSO) return;
+    if ((res.vvShadowSlice0View.usage & MTLTextureUsageShaderRead) == 0) return;
+    if (!res.vvShadowR32Tex ||
+        res.vvShadowR32Tex.width != res.vvShadowSlice0View.width ||
+        res.vvShadowR32Tex.height != res.vvShadowSlice0View.height) {
+        res.vvShadowR32Tex = makePrivateTexture(cmdBuf.device,
+                                                res.vvShadowSlice0View.width,
+                                                res.vvShadowSlice0View.height,
+                                                MTLPixelFormatR32Float,
+                                                MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead,
+                                                @"MRTX_VVShadowCascade0_R32F");
+    }
+    if (res.vvShadowR32Tex) {
+        metalrtx::PostProcessUniforms dummy{};
+        encodeFullscreenPass(cmdBuf, res.vvShadowR32Tex, res.depthCopyPSO,
+                             res.vvShadowSlice0View, nil, nil,
+                             res.linearSampler, res.nearestSampler, dummy, @"MRTX_VVShadowToR32F");
+    }
+}
+
+static void vvInspectFragmentTexture(id self, id<MTLTexture> texture, NSUInteger index) {
+    if (!texture) return;
+    const bool lightingOn = vvLightingActive().load(std::memory_order_relaxed);
+    const bool isP38Enc = (vvP38EncoderPtr().load(std::memory_order_relaxed) == reinterpret_cast<uintptr_t>((__bridge void *)self));
+    if (!lightingOn && !isP38Enc) return;
+
+    // 1. Capture the FIRST 2048x2048 Depth32Float 2DArray shadow cascade seen after shadow passes (P47 fragTex[8]).
+    if (lightingOn &&
+        texture.textureType == MTLTextureType2DArray &&
+        texture.pixelFormat == MTLPixelFormatDepth32Float &&
+        texture.width == 2048 && texture.height == 2048) {
+        bool shouldCapture = false;
+        {
             std::lock_guard<std::mutex> lock(vvLiveMutex());
-            vvLiveState().c1 = texture;
-            if (g_res) g_res.vvGbufC1 = texture;
-        } else if (index == 2 && texture.pixelFormat == MTLPixelFormatRGBA16Uint) {
-            std::lock_guard<std::mutex> lock(vvLiveMutex());
-            vvLiveState().c0 = texture;
-            if (g_res) g_res.vvGbufC0 = texture;
-        } else if (index == 3 && texture.pixelFormat == MTLPixelFormatRGBA16Float) {
-            std::lock_guard<std::mutex> lock(vvLiveMutex());
-            vvLiveState().c2 = texture;
-            if (g_res) g_res.vvGbufC2 = texture;
-        } else if (index == 8 && texture.textureType == MTLTextureType2DArray &&
-                   texture.pixelFormat == MTLPixelFormatDepth32Float &&
-                   texture.width == 2048 && g_res) {
-            uintptr_t srcPtr = reinterpret_cast<uintptr_t>((__bridge const void *)texture);
-            if (g_res.vvShadowArraySourcePtr != srcPtr || !g_res.vvShadowSlice0View) {
-                id<MTLTexture> v0 = [texture newTextureViewWithPixelFormat:MTLPixelFormatDepth32Float
-                                                               textureType:MTLTextureType2D
-                                                                    levels:NSMakeRange(0, 1)
-                                                                    slices:NSMakeRange(0, 1)];
-                if (v0) {
-                    v0.label = @"MRTX_VVShadowCascade0_2DView";
-                    g_res.vvShadowSlice0View = v0;
-                    g_res.vvShadowArraySourcePtr = srcPtr;
-                }
+            VVLiveState &vs = vvLiveState();
+            if (vs.activeThisFrame && vs.seenShadowThisFrame && !vs.shadow0CapturedThisFrame) {
+                vs.shadow0CapturedThisFrame = true;
+                vs.shadowArrayRaw = texture;
+                shouldCapture = true;
             }
         }
+        if (shouldCapture) {
+            ensureVVShadowSlice0View(texture);
+        }
     }
+
+    // 2. Never overwrite full-res G-buffer C0/C1/C2 unless the bound texture is 2D,
+    //    matches the exact P06-P11 G-buffer dimensions (>= 1024), and exact pixel format.
+    if (isP38Enc && texture.textureType == MTLTextureType2D) {
+        std::lock_guard<std::mutex> lock(vvLiveMutex());
+        VVLiveState &vs = vvLiveState();
+        if (index == 1 && isExactVVGbuf2D(texture, vs.gbufW, vs.gbufH, MTLPixelFormatRGBA8Unorm)) {
+            vs.c1 = texture;
+            if (g_res) g_res.vvGbufC1 = texture;
+        } else if (index == 2 && isExactVVGbuf2D(texture, vs.gbufW, vs.gbufH, MTLPixelFormatRGBA16Uint)) {
+            vs.c0 = texture;
+            if (g_res) g_res.vvGbufC0 = texture;
+        } else if (index == 3 && isExactVVGbuf2D(texture, vs.gbufW, vs.gbufH, MTLPixelFormatRGBA16Float)) {
+            vs.c2 = texture;
+            if (g_res) g_res.vvGbufC2 = texture;
+        }
+    }
+}
+
+void mrx_setFragmentTexture(id self, SEL _cmd, id<MTLTexture> texture, NSUInteger index) {
+    vvInspectFragmentTexture(self, texture, index);
     trackFragmentTexture(self, texture, index);
     IMP orig = getOrigImp(self, _cmd);
     if (orig) reinterpret_cast<void (*)(id, SEL, id<MTLTexture>, NSUInteger)>(orig)(self, _cmd, texture, index);
 }
 
 void mrx_setFragmentTexturesRange(id self, SEL _cmd, const id<MTLTexture> __unsafe_unretained *textures, NSRange range) {
+    if (textures && (vvLightingActive().load(std::memory_order_relaxed) ||
+                     vvP38EncoderPtr().load(std::memory_order_relaxed) == reinterpret_cast<uintptr_t>((__bridge void *)self))) {
+        for (NSUInteger i = 0; i < range.length; ++i) {
+            vvInspectFragmentTexture(self, textures[i], range.location + i);
+        }
+    }
     if (isCapturingFrame().load(std::memory_order_acquire) && textures) {
         for (NSUInteger i = 0; i < range.length; ++i) trackFragmentTexture(self, textures[i], range.location + i);
     }
@@ -4166,7 +4239,6 @@ static inline void vvP71RecordDraw(id enc) {
     }
 }
 
-static void vvMaybeCaptureLitHDROnEnd(id enc);
 static void vvMaybeRunOnP71End(id enc);
 
 void mrx_drawPrimitives(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger vs, NSUInteger vc) {
@@ -4283,9 +4355,7 @@ void mrx_endEncoding(id self, SEL _cmd) {
     if (orig) reinterpret_cast<void (*)(id, SEL)>(orig)(self, _cmd);
     // Run read-only 1-frame [VV_GBUF_PROBE] blit copy AFTER the render encoder ends.
     vvProbeOnEndEncoding(self);
-    // Snapshot P38 RG11B10Float HDR output for Lit/Alb debug view (vvDebugView == 5 only).
-    vvMaybeCaptureLitHDROnEnd(self);
-    // Execute MetalRTX bridge + pack graph (or VV Debug View) right after VV P71 blit and before P72 UI.
+    // Execute MetalRTX bridge + pack graph (or VV Debug View) right after VV P79/P71 blit and before UI.
     vvMaybeRunOnP71End(self);
 }
 
@@ -4336,45 +4406,6 @@ static void vvP71RegisterEncoder(id<MTLCommandBuffer> cmdBuf,
     vvP71Armed().store(true, std::memory_order_release);
 }
 
-static void vvMaybeCaptureLitHDROnEnd(id enc) {
-    uintptr_t p = reinterpret_cast<uintptr_t>((__bridge void *)enc);
-    uintptr_t expected = p;
-    if (!vvLitHDREncoderPtr().compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) return;
-
-    id<MTLCommandBuffer> cmdBuf = nil;
-    id<MTLTexture> src = nil;
-    {
-        std::lock_guard<std::mutex> lock(vvLiveMutex());
-        VVLiveState &vs = vvLiveState();
-        cmdBuf = vs.litHDRCmdBuf;
-        src = vs.litHDRRaw;
-        vs.litHDRCmdBuf = nil;
-    }
-    if (!cmdBuf || !src || !g_res || !g_res.rgba16fCopyPSO) return;
-    if (MetalRTXMenuGetSettings().vvDebugView != 5) return;
-    if ((src.usage & MTLTextureUsageShaderRead) == 0) return;
-
-    @try {
-        if (!g_res.vvLitHDRCopyTex ||
-            g_res.vvLitHDRCopyTex.width != src.width ||
-            g_res.vvLitHDRCopyTex.height != src.height) {
-            g_res.vvLitHDRCopyTex = makePrivateTexture(cmdBuf.device,
-                                                       src.width, src.height,
-                                                       MTLPixelFormatRGBA16Float,
-                                                       MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead,
-                                                       @"MRTX_VVLitHDRCopy");
-        }
-        if (g_res.vvLitHDRCopyTex) {
-            metalrtx::PostProcessUniforms dummy{};
-            encodeFullscreenPass(cmdBuf, g_res.vvLitHDRCopyTex, g_res.rgba16fCopyPSO,
-                                 src, nil, nil,
-                                 g_res.linearSampler, nil, dummy, @"MRTX_VVLitHDRCopy");
-        }
-    } @catch (NSException *ex) {
-        NSLog(@"[MetalRTX] VV Lit/Alb snapshot error: %@", ex);
-    }
-}
-
 static void vvMaybeRunOnP71End(id enc) {
     if (!vvP71Armed().load(std::memory_order_acquire)) return;
     VVP71ActiveEnc entry{};
@@ -4387,8 +4418,8 @@ static void vvMaybeRunOnP71End(id enc) {
         map.erase(it);
         if (map.empty()) vvP71Armed().store(false, std::memory_order_release);
     }
-    // Only VV's single-draw fullscreen world-to-drawable blit (P71) triggers here;
-    // skips 0-draw clears and multi-draw P72 UI passes.
+    // Only VV's single-draw fullscreen world-to-drawable blit (P79/P71) triggers here;
+    // skips 0-draw clears and multi-draw UI passes.
     if (entry.drawCount != 1) return;
 
     id<MTLCommandBuffer> cmdBuf = entry.cmdBuf;
@@ -4396,6 +4427,8 @@ static void vvMaybeRunOnP71End(id enc) {
     if (!cmdBuf || !colorTex) return;
 
     id<MTLTexture> c0 = nil, c1 = nil, c2 = nil, opaqueRaw = nil, postWaterRaw = nil;
+    id<MTLTexture> shadowArrayRaw = nil, litHDRRaw = nil;
+    NSUInteger gbufW = 0, gbufH = 0;
     MTLPixelFormat depthFmt = MTLPixelFormatDepth32Float_Stencil8;
     {
         std::lock_guard<std::mutex> lock(vvLiveMutex());
@@ -4407,6 +4440,10 @@ static void vvMaybeRunOnP71End(id enc) {
         c2 = vs.c2;
         opaqueRaw = vs.opaqueDepthRaw;
         postWaterRaw = vs.postWaterDepthRaw;
+        shadowArrayRaw = vs.shadowArrayRaw;
+        litHDRRaw = vs.litHDRRaw;
+        gbufW = vs.gbufW;
+        gbufH = vs.gbufH;
         if (opaqueRaw && opaqueRaw.pixelFormat != MTLPixelFormatInvalid) {
             depthFmt = opaqueRaw.pixelFormat;
         }
@@ -4436,13 +4473,41 @@ static void vvMaybeRunOnP71End(id enc) {
         }
         [[MRTXPackManager shared] ensureDeviceInitialized:cmdBuf.device];
 
-        // Sync same-frame VV texture references in case g_res was lazily allocated on P71 of Frame 1.
+        // Sync strictly verified full-res 2D G-buffer references (handles Frame 1 lazy g_res init too).
         if (g_res) {
-            if (c0) g_res.vvGbufC0 = c0;
-            if (c1) g_res.vvGbufC1 = c1;
-            if (c2) g_res.vvGbufC2 = c2;
+            if (isExactVVGbuf2D(c0, gbufW, gbufH, MTLPixelFormatRGBA16Uint)) g_res.vvGbufC0 = c0;
+            if (isExactVVGbuf2D(c1, gbufW, gbufH, MTLPixelFormatRGBA8Unorm)) g_res.vvGbufC1 = c1;
+            if (isExactVVGbuf2D(c2, gbufW, gbufH, MTLPixelFormatRGBA16Float)) g_res.vvGbufC2 = c2;
             if (opaqueRaw) g_res.vvOpaqueDepthRaw = opaqueRaw;
             if (postWaterRaw) g_res.vvPostWaterDepthRaw = postWaterRaw;
+        }
+
+        // Guarantee slice-0 view + R32Float copy exist whenever VV Shadow Bridge or Shadow0 debug view is active.
+        if (shadowArrayRaw) {
+            ensureVVShadowSlice0View(shadowArrayRaw);
+        }
+        if (settings.vvShadowBridgeEnabled || settings.vvDebugView == 4) {
+            ensureVVShadowR32Copy(cmdBuf);
+        }
+
+        // Snapshot final full-res P78 RG11B10Float HDR output once right before P79 -> Lit/Alb debug view.
+        if (settings.vvDebugView == 5 && litHDRRaw && g_res && g_res.rgba16fCopyPSO &&
+            (litHDRRaw.usage & MTLTextureUsageShaderRead) != 0) {
+            if (!g_res.vvLitHDRCopyTex ||
+                g_res.vvLitHDRCopyTex.width != litHDRRaw.width ||
+                g_res.vvLitHDRCopyTex.height != litHDRRaw.height) {
+                g_res.vvLitHDRCopyTex = makePrivateTexture(cmdBuf.device,
+                                                           litHDRRaw.width, litHDRRaw.height,
+                                                           MTLPixelFormatRGBA16Float,
+                                                           MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead,
+                                                           @"MRTX_VVLitHDRCopy");
+            }
+            if (g_res.vvLitHDRCopyTex) {
+                metalrtx::PostProcessUniforms dummy{};
+                encodeFullscreenPass(cmdBuf, g_res.vvLitHDRCopyTex, g_res.rgba16fCopyPSO,
+                                     litHDRRaw, nil, nil,
+                                     g_res.linearSampler, nil, dummy, @"MRTX_VVLitHDRCopy");
+            }
         }
 
         ActiveWorldFrame vvFrame{};
@@ -4488,6 +4553,7 @@ void onFrameBoundaryPresent() {
             g_res.vvOpaqueDepthRaw = nil;
             g_res.vvPostWaterDepthRaw = nil;
             g_res.vvLitHDRCopyTex = nil;
+            g_res.vvShadowR32Tex = nil;
             g_res.vvShadowSlice0View = nil;
             g_res.vvShadowArraySourcePtr = 0;
         } else if (g_res && MetalRTXMenuGetSettings().vvDebugView != 5) {
@@ -4495,14 +4561,15 @@ void onFrameBoundaryPresent() {
         }
         vs.activeThisFrame = false;
         vs.seenShadowThisFrame = false;
+        vs.p47MatchedThisFrame = false;
+        vs.shadow0CapturedThisFrame = false;
         vs.opaqueDepthCopied = false;
         vs.postWaterDepthCopied = false;
         vs.vvPostProcessedThisFrame = false;
-        vs.litHDRCapturedThisFrame = false;
-        vs.litHDRCmdBuf = nil;
         vs.c0 = nil; vs.c1 = nil; vs.c2 = nil;
         vs.opaqueDepthRaw = nil;
         vs.postWaterDepthRaw = nil;
+        vs.shadowArrayRaw = nil;
         vs.litHDRRaw = nil;
     }
     {
@@ -4510,8 +4577,8 @@ void onFrameBoundaryPresent() {
         vvP71EncMap().clear();
         vvP71Armed().store(false, std::memory_order_release);
     }
+    vvLightingActive().store(false, std::memory_order_release);
     vvP38EncoderPtr().store(0, std::memory_order_release);
-    vvLitHDREncoderPtr().store(0, std::memory_order_release);
 
     // Reset stuck world state if Pass 11 did not fire this frame (e.g. menu/loading screens).
     pendingPass3EncoderPtr().store(0, std::memory_order_release);
@@ -4580,6 +4647,12 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
                 VVLiveState &vs = vvLiveState();
                 if (cCount == 3 && ca0 && ca0.texture && ca1 && ca1.texture && ca2 && ca2.texture &&
                     da && da.texture &&
+                    ca0.texture.textureType == MTLTextureType2D &&
+                    ca1.texture.textureType == MTLTextureType2D &&
+                    ca2.texture.textureType == MTLTextureType2D &&
+                    ca0.texture.width >= 1024 && ca0.texture.height >= 512 &&
+                    ca1.texture.width == ca0.texture.width && ca1.texture.height == ca0.texture.height &&
+                    ca2.texture.width == ca0.texture.width && ca2.texture.height == ca0.texture.height &&
                     ca0.texture.pixelFormat == MTLPixelFormatRGBA16Uint &&
                     ca1.texture.pixelFormat == MTLPixelFormatRGBA8Unorm &&
                     ca2.texture.pixelFormat == MTLPixelFormatRGBA16Float &&
@@ -4609,6 +4682,7 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
                            da.texture.pixelFormat == MTLPixelFormatDepth32Float &&
                            da.texture.width == 2048 && da.texture.height == 2048) {
                     vs.seenShadowThisFrame = true;
+                    vvLightingActive().store(true, std::memory_order_release);
                     if (!vs.postWaterDepthCopied && vs.postWaterDepthRaw &&
                         (vs.postWaterDepthRaw.usage & MTLTextureUsageShaderRead) != 0) {
                         vs.postWaterDepthCopied = true;
@@ -4785,28 +4859,38 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
     registerRenderEncoderClass(encoder);
     if (descriptor) {
         MTLRenderPassColorAttachmentDescriptor *p38ca0 = descriptor.colorAttachments[0];
-        if (p38ca0 && p38ca0.texture && p38ca0.texture.pixelFormat == MTLPixelFormatRG11B10Float &&
-            !descriptor.colorAttachments[1].texture) {
-            bool isVV = false;
-            bool tagLitHDR = false;
+        MTLRenderPassColorAttachmentDescriptor *p38ca1 = descriptor.colorAttachments[1];
+        if (p38ca0 && p38ca0.texture &&
+            p38ca0.texture.textureType == MTLTextureType2D &&
+            p38ca0.texture.pixelFormat == MTLPixelFormatRG11B10Float) {
+            bool isP47LightingPass = false;
             {
                 std::lock_guard<std::mutex> lock(vvLiveMutex());
                 VVLiveState &vs = vvLiveState();
-                isVV = vs.activeThisFrame;
-                if (isVV && vs.seenShadowThisFrame && !vs.litHDRCapturedThisFrame &&
-                    p38ca0.texture.width == vs.gbufW && p38ca0.texture.height == vs.gbufH &&
-                    MetalRTXMenuGetSettings().vvDebugView == 5) {
-                    vs.litHDRCapturedThisFrame = true;
+                if (vs.activeThisFrame && vs.seenShadowThisFrame &&
+                    vs.gbufW >= 1024 && vs.gbufH >= 512 &&
+                    p38ca0.texture.width == vs.gbufW && p38ca0.texture.height == vs.gbufH) {
+                    // Always track the latest full-res RG11B10Float pass output (P78, right before P79 blit).
                     vs.litHDRRaw = p38ca0.texture;
-                    vs.litHDRCmdBuf = cmdBuf;
-                    tagLitHDR = true;
+
+                    // Lock P38/P47 encoder inspection to the deferred lighting pass (2 RG11B10Float outputs
+                    // in Bedrock 26.70 VV, or the first full-res RG11B10Float pass if single-output) so later passes
+                    // like P60 cannot hijack fragTex or fragBuf[0] inspection.
+                    const bool hasSecondRG11 = (p38ca1 && p38ca1.texture &&
+                                                p38ca1.texture.pixelFormat == MTLPixelFormatRG11B10Float &&
+                                                !descriptor.colorAttachments[2].texture);
+                    const bool isSingleOut = (!p38ca1 || !p38ca1.texture);
+                    if (hasSecondRG11 && !vs.p47MatchedThisFrame) {
+                        vs.p47MatchedThisFrame = true;
+                        isP47LightingPass = true;
+                    } else if (isSingleOut && !vs.p47MatchedThisFrame) {
+                        vs.p47MatchedThisFrame = true;
+                        isP47LightingPass = true;
+                    }
                 }
             }
-            if (isVV) {
+            if (isP47LightingPass) {
                 vvP38EncoderPtr().store(reinterpret_cast<uintptr_t>((__bridge void *)encoder), std::memory_order_release);
-            }
-            if (tagLitHDR) {
-                vvLitHDREncoderPtr().store(reinterpret_cast<uintptr_t>((__bridge void *)encoder), std::memory_order_release);
             }
         }
         if (!redirectThisPass) {
@@ -5073,7 +5157,7 @@ static void MetalRTXInit(void) {
             NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier] ?: @"unknown";
             NSString *appVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?";
             NSString *banner = [NSString stringWithFormat:
-                @"=== MetalRTX v0.7.1 Session Log ===\n"
+                @"=== MetalRTX v0.7.2 Session Log ===\n"
                 @"Started: %@\n"
                 @"Device:  %@\n"
                 @"iOS:     %ld.%ld.%ld\n"
@@ -5104,7 +5188,7 @@ static void MetalRTXInit(void) {
                 }
             };
             int rc = rebind_symbols(rebs, 1);
-            NSLog(@"[MetalRTX v0.7.1] initialized (fishhook rc=%d)", rc);
+            NSLog(@"[MetalRTX v0.7.2] initialized (fishhook rc=%d)", rc);
 
             MetalRTXMenuInstallWithRetry(15, MetalRTXRequestFrameDump, getActiveMetalDevice);
         }
