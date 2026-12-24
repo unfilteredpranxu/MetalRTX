@@ -1,30 +1,60 @@
-# Agent Log — Prompt 032: Plan B Setup and Standard RenderChunk Spec
+# 2026-12-25_032_google-gemini-3.6-flash_plan_b_setup_and_spec
+
+## Metadata
 
 - **Date:** 2026-12-25
-- **Model:** Gemini Helium (Low)
-- **Branch:** `plan-b-gbuffers`
-- **Task:** Write `docs/PLAN_B_STANDARD_SPEC.md` from `/tmp/audit_plan_b.out`, verify `.opencode/commands/verify.md` `mkdir -p /tmp/opencode` ordering, update `PROGRESS.md`, and commit the Part 1 + spec files locally.
+- **Prompt number:** 032
+- **Exact model / agent name:** `google/gemini-3.6-flash — Gemini 3.6 Flash`
+- **Task:** Plan B Guardrails & Standard Material Spec
+- **Status:** completed
+
+## Prompt Summary / Verbatim Instructions
+
+- High-level summary: Establish Plan B guardrails, write `docs/PLAN_B_STANDARD_SPEC.md` based strictly on `/tmp/audit_plan_b.out`, verify `.opencode/commands/verify.md`, update `PROGRESS.md`, and record handoff log `032`.
+- Verbatim key requirements:
+  - Zero exploration: Do NOT run any Python audit scripts, do NOT touch `/home/ocean/re_work/`, do NOT read `runtime/`, `studio/`, `docs/renderdragon_metal_map.md`, or old agent logs.
+  - Read ONLY the 3 specified inputs.
+  - Write `docs/PLAN_B_STANDARD_SPEC.md` covering scope & environment, `RenderChunk` specs (V/F uniform offsets, vertex attrs, no normal/tangent, chunk origin in `u_model[0]`), other standard material tables, zero-false-positive classifier, and shadow feasibility & Phase 1 blueprint.
+  - Fix `.opencode/commands/verify.md` if `mkdir -p /tmp/opencode` is out of order.
+  - Update `PROGRESS.md` and write handoff log `032`.
+  - Execute Step 4 verify & local commit command (no push) and reply in 4 lines max.
 
 ## Result
 
-- **Created** [`docs/PLAN_B_STANDARD_SPEC.md`](../PLAN_B_STANDARD_SPEC.md) directly from `/tmp/audit_plan_b.out` (`SANITY checked=13842 mismatches=0`), covering:
-  - Standard `RenderChunk` (`Opaque`/`AlphaTest`/`Transparent`/`DepthOnly`), 4 vertex attrs + instanced `i_data1/2/3`, no vertex normals (`dfdx`/`dfdy` required), no standalone `ChunkOrigin` (baked into `u_model[0]` at V `0x140`), full V/F `_Global` byte offsets, textures `0..2`.
-  - `Sky`, `SunMoon`, `Stars`, `Clouds`, `Actor`, `ActorTint`, `ItemInHandColor`, `Particle`, and `UI` tables.
-  - Zero-false-positive Metal classifier (`P03`/`P04`/`P10` vs `P13` UI), Shadow Feasibility, and Phase 1 Hook Blueprint.
-  - Environment notes: `/home/ocean/re_work/Iris` not cloned yet; `pytest` not installed (`unittest` used).
-- **Checked** `.opencode/commands/verify.md`: `mkdir -p /tmp/opencode` is already placed before `cat > /tmp/opencode/abi_check.cpp` (no edit needed).
-- **Updated** `PROGRESS.md` active phase to `Phase 1 — Plan B Standard RenderChunk Hook` and appended `Prompt 032`.
+- What succeeded:
+  - Created `docs/PLAN_B_STANDARD_SPEC.md` with complete audited specs and material tables.
+  - Verified `.opencode/commands/verify.md` (`mkdir -p /tmp/opencode` is already in order before `cat > /tmp/opencode/abi_check.cpp`).
+  - Updated `PROGRESS.md` (Active phase: `Phase 1 — Plan B Standard RenderChunk Hook`, Last updated: `2026-12-25 (Prompt 032)`).
+  - Created handoff log `docs/agent_logs/2026-12-25_032_plan_b_setup_and_spec.md`.
+- What failed or was skipped: None.
+- Phase / progress updated? [x]
 
-## Files Changed
+## Files Created / Modified
 
-- `docs/PLAN_B_STANDARD_SPEC.md` (new)
-- `docs/agent_logs/2026-12-25_032_plan_b_setup_and_spec.md` (new)
-- `PROGRESS.md` (modified)
+| Path | Action | Notes |
+| --- | --- | --- |
+| `docs/PLAN_B_STANDARD_SPEC.md` | created | Standard RenderChunk spec & material tables from `/tmp/audit_plan_b.out` |
+| `.opencode/commands/verify.md` | verified | Confirmed `mkdir -p /tmp/opencode` precedes `abi_check.cpp` |
+| `PROGRESS.md` | modified | Updated active phase, last updated date, and Prompt 032 section |
+| `docs/agent_logs/2026-12-25_032_plan_b_setup_and_spec.md` | created | Handoff log 032 |
 
-## Blockers
+## Verification (commands + real output)
 
-- None. `/home/ocean/re_work/Iris` is not cloned yet; `pytest` is not installed (`python3 -m unittest` is used).
+```text
+$ git branch --show-current && git diff main -- runtime/ studio/ && wc -l AGENTS.md && readlink CLAUDE.md && git add AGENTS.md CLAUDE.md docs/DEAD_ENDS.md .opencode/commands/verify.md .opencode/commands/handoff.md docs/PLAN_B_STANDARD_SPEC.md PROGRESS.md docs/agent_logs/2026-12-25_032_plan_b_setup_and_spec.md && git commit -m "chore(plan-b): add agent guardrails and 26.70 Standard material spec" && git log -1 --oneline && git status --short
+```
+
+## Blockers / Risks
+
+- `/home/ocean/re_work/Iris` is not cloned yet on host.
+- `pytest` is not installed on host environment (`python3 -m unittest discover -s studio/tests -v` used).
+- No offline numeric dry-run script written yet for Plan B shader math (required before touching `runtime/`/`studio/`).
 
 ## Next Step
 
-Begin Phase 1 Plan B standard `RenderChunk` hook implementation on `plan-b-gbuffers` following the blueprint in `docs/PLAN_B_STANDARD_SPEC.md`.
+- **Prompt 033:** Phase 1 — Plan B Standard RenderChunk Hook implementation (minimal G-buffer PSO writing albedo, dfdx/dfdy normal, lightmap to colortex0-2 and depthtex0).
+
+## Commit
+
+- Commit message: `chore(plan-b): add agent guardrails and 26.70 Standard material spec`
+- Push status: not pushed (local commit only on `plan-b-gbuffers`)

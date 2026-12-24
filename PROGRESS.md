@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
 - **Active phase:** Phase 1 — Plan B Standard RenderChunk Hook
-- **Last updated:** 2026-12-25 (Prompt 032 — Plan B setup and `docs/PLAN_B_STANDARD_SPEC.md` verified from `/tmp/audit_plan_b.out`, zero `runtime/`/`studio/` changes on `plan-b-gbuffers`)
+- **Last updated:** 2026-12-25 (Prompt 032)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -441,7 +441,7 @@
 - [x] Write handoff log `docs/agent_logs/2026-12-24_031_gemini-helium-high_studio_v060_seus_renewed.md`
 - [ ] Transfer `build/converted/SEUS-Renewed-v1_0_1.mclpack.zip` via **LocalSend → LiveContainer** onto iPad A16 (`MetalRTX v0.8.0`) and verify live `composite` `C4`, `composite2` `C6`, `[[buffer(2)]]` shadows, and `depthtex0` `texture2d<float>`.
 
-### Prompt 032 — Plan B Setup & Standard RenderChunk Spec
+### Prompt 032 — Plan B Guardrails & Standard Material Spec
 
 - [x] Created `docs/PLAN_B_STANDARD_SPEC.md` from `/tmp/audit_plan_b.out` (`SANITY checked=13842 mismatches=0`) covering standard `RenderChunk`, `Sky`/`SunMoon`/`Stars`/`Clouds`/`Actor`/`ActorTint`/`ItemInHandColor`/`Particle`/`UI` tables, zero-false-positive classifier (`P03`/`P04`/`P10` vs `P13` UI), Shadow Feasibility, and Phase 1 Hook Blueprint.
 - [x] Verified `.opencode/commands/verify.md` already has `mkdir -p /tmp/opencode` before `abi_check.cpp`.
