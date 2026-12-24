@@ -1,4 +1,4 @@
-// MetalRTXMenu.mm — Lightweight v0.7.3 iOS/iPadOS UI for MetalRTX.
+// MetalRTXMenu.mm — Lightweight v0.7.4 iOS/iPadOS UI for MetalRTX.
 // Plain UIKit controls only (zero blur views, zero system popup menus),
 // draggable "MRTX · FPS" capsule pill, inline collapsible pack switcher,
 // horizontally scrollable profile bar, live v0.5 telemetry footer,
@@ -12,8 +12,8 @@
 #import <UIKit/UIKit.h>
 #import <os/lock.h>
 
-static NSString *const kMRTXVersionBanner = @"MetalRTX v0.7.3";
-static NSString *const kMRTXVersionBadge  = @"v0.7.3";
+static NSString *const kMRTXVersionBanner = @"MetalRTX v0.7.4";
+static NSString *const kMRTXVersionBadge  = @"v0.7.4";
 
 static os_unfair_lock g_settingsLock = OS_UNFAIR_LOCK_INIT;
 static MetalRTXSettingsSnapshot g_settings = {

@@ -36,7 +36,7 @@ void MetalRTXMenuLoadSettings(void);
 /// Snapshot current settings (lock-protected, safe from render thread).
 MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void);
 
-/// Install the draggable "MRTX · FPS [Standard/VV Active]" pill and lightweight v0.7.3 panel.
+/// Install the draggable "MRTX · FPS [Standard/VV Active]" pill and lightweight v0.7.4 panel.
 void MetalRTXMenuInstallWithRetry(int remainingAttempts,
                                   MetalRTXDumpCallback dumpCallback,
                                   MetalRTXDeviceCallback deviceCallback);

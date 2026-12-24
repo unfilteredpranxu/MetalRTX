@@ -21,7 +21,7 @@ void MRTXSessionLogAppend(NSString *text);
 }
 #endif
 
-// Universal Native Metal `.mclpack` Loader, 16-Slot MRT Ping-Pong Pool, LUT Loader & Async Compiler (v0.7.3).
+// Universal Native Metal `.mclpack` Loader, 16-Slot MRT Ping-Pong Pool, LUT Loader & Async Compiler (v0.7.4).
 // ARC-safety rule: NO @property names starting with copy/new/alloc/mutableCopy + [A-Z].
 
 @interface MRTXGBufferContract : NSObject
@@ -103,6 +103,10 @@ void MRTXSessionLogAppend(NSString *text);
 @property (nonatomic, assign) uint32_t referencedColortexMask; // bits 0..15 for colortex0..colortex15
 @property (nonatomic, assign) uint32_t seedColorMask;          // bits 0..15 read before any active pass writes them
 @property (nonatomic, assign) uint32_t mipmappedColortexMask;  // bits 0..15 sampled with explicit mip level()
+@property (nonatomic, assign) uint32_t persistentColortexMask; // bits 0..15 marked clear=false (temporal/history buffers)
+@property (nonatomic, assign) uint32_t persistentClearedMask;  // bits 0..15 already initialized once
+@property (nonatomic, assign) uint16_t persistentPingFlipMask; // persisted ping-pong read side per slot 0..15
+@property (nonatomic, assign) int lastDimensionId;             // resets persistent history when dimension changes
 @property (nonatomic, assign) uint64_t compileToken;           // monotonic id triggering 1-frame GPU probe
 @property (nonatomic, assign) BOOL needsSynthGBuffer;
 @property (nonatomic, assign) BOOL fastMathUsed;
