@@ -1,5 +1,5 @@
 // MRTXPackManager.mm — Universal Native Metal `.mclpack` Loader, 8-Target MRT Ping-Pong Pool,
-// Native 2D/3D LUT Loader, 16-Slot MRT Pool, Async Compiler & Bundled MetalRTX_Cinema v2.1.0 (v0.7.4).
+// Native 2D/3D LUT Loader, 16-Slot MRT Pool, Async Compiler & Bundled MetalRTX_Cinema v2.1.0 (v0.8.0).
 //
 // Strictly ARC-safe, zero non-trivial C++ global constructors, zero UI-thread stalls,
 // sandbox-relative paths via NSSearchPathForDirectoriesInDomains only.
@@ -784,7 +784,7 @@ extern "C" void MRTXSessionLogReset(NSString *banner) {
     os_unfair_lock_lock(&g_sessionLogLock);
     NSString *path = sessionLogPath();
     if (path) {
-        NSString *payload = [NSString stringWithFormat:@"%@\n", banner ?: @"=== MetalRTX v0.7.4 Session Log ==="];
+        NSString *payload = [NSString stringWithFormat:@"%@\n", banner ?: @"=== MetalRTX v0.8.0 Session Log ==="];
         [payload writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
     }
     os_unfair_lock_unlock(&g_sessionLogLock);

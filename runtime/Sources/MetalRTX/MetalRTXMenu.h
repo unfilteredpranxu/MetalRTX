@@ -25,6 +25,7 @@ typedef struct MetalRTXSettingsSnapshot {
     int dimensionOverride;       // 0=Auto, 1=Overworld, 2=Nether, 3=End
     BOOL vvShadowBridgeEnabled;  // default NO (experimental VV cascade 0 shadowtex0/1 binding)
     int vvDebugView;             // 0=Off, 1=Albedo, 2=Normals, 3=Depth, 4=Shadow0, 5=Lit/Alb
+    BOOL skipRedundantVVPasses;  // default NO (signature-based skip of P39-P41/P44-P56/P57-P68; NEVER skips P42/P43/P71-P73)
 } MetalRTXSettingsSnapshot;
 
 typedef void (*MetalRTXDumpCallback)(void);
@@ -36,7 +37,7 @@ void MetalRTXMenuLoadSettings(void);
 /// Snapshot current settings (lock-protected, safe from render thread).
 MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void);
 
-/// Install the draggable "MRTX · FPS [Standard/VV Active]" pill and lightweight v0.7.4 panel.
+/// Install the draggable "MRTX · FPS [Standard/VV Active]" pill and lightweight v0.8.0 panel.
 void MetalRTXMenuInstallWithRetry(int remainingAttempts,
                                   MetalRTXDumpCallback dumpCallback,
                                   MetalRTXDeviceCallback deviceCallback);

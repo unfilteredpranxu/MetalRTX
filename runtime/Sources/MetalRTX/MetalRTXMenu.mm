@@ -1,4 +1,4 @@
-// MetalRTXMenu.mm — Lightweight v0.7.4 iOS/iPadOS UI for MetalRTX.
+// MetalRTXMenu.mm — Lightweight v0.8.0 iOS/iPadOS UI for MetalRTX.
 // Plain UIKit controls only (zero blur views, zero system popup menus),
 // draggable "MRTX · FPS" capsule pill, inline collapsible pack switcher,
 // horizontally scrollable profile bar, live v0.5 telemetry footer,
@@ -12,8 +12,8 @@
 #import <UIKit/UIKit.h>
 #import <os/lock.h>
 
-static NSString *const kMRTXVersionBanner = @"MetalRTX v0.7.4";
-static NSString *const kMRTXVersionBadge  = @"v0.7.4";
+static NSString *const kMRTXVersionBanner = @"MetalRTX v0.8.0";
+static NSString *const kMRTXVersionBadge  = @"v0.8.0";
 
 static os_unfair_lock g_settingsLock = OS_UNFAIR_LOCK_INIT;
 static MetalRTXSettingsSnapshot g_settings = {
@@ -32,7 +32,8 @@ static MetalRTXSettingsSnapshot g_settings = {
     NO,    // ssShadowsEnabled (default OFF for java_converted packs; toggleable in Performance tab)
     0,     // dimensionOverride (Auto)
     NO,    // vvShadowBridgeEnabled (default OFF until P38 shadow matrix offset verified)
-    0      // vvDebugView (0=Off, 1=Albedo, 2=Normals, 3=Depth, 4=Shadow0, 5=Lit/Alb)
+    0,     // vvDebugView (0=Off, 1=Albedo, 2=Normals, 3=Depth, 4=Shadow0, 5=Lit/Alb)
+    NO     // skipRedundantVVPasses (default OFF for safe ON/OFF iPad A/B testing)
 };
 static BOOL g_settingsLoaded = NO;
 static MetalRTXDumpCallback g_dumpCallback = nullptr;
@@ -62,6 +63,7 @@ static NSString *const kKeyV061SSDefaulted   = @"com.metalrtx.v061SSDefaulted";
 static NSString *const kKeyDimensionOverride = @"com.metalrtx.dimensionOverride";
 static NSString *const kKeyVVShadowBridge    = @"com.metalrtx.vvShadowBridgeEnabled";
 static NSString *const kKeyVVDebugView       = @"com.metalrtx.vvDebugView";
+static NSString *const kKeySkipRedundantVV   = @"com.metalrtx.skipRedundantVVPasses";
 
 static inline float clampf(float v, float lo, float hi) {
     if (v < lo) return lo;
@@ -116,6 +118,7 @@ static void saveSettingsLocked(const MetalRTXSettingsSnapshot *s) {
     [ud setInteger:s->dimensionOverride forKey:kKeyDimensionOverride];
     [ud setBool:s->vvShadowBridgeEnabled forKey:kKeyVVShadowBridge];
     [ud setInteger:s->vvDebugView forKey:kKeyVVDebugView];
+    [ud setBool:s->skipRedundantVVPasses forKey:kKeySkipRedundantVV];
 }
 
 static MetalRTXSettingsSnapshot defaultSettingsSnapshot(void) {
@@ -135,7 +138,8 @@ static MetalRTXSettingsSnapshot defaultSettingsSnapshot(void) {
         NO,    // ssShadowsEnabled (default OFF for java_converted packs)
         0,     // dimensionOverride (Auto)
         NO,    // vvShadowBridgeEnabled (default OFF)
-        0      // vvDebugView (0=Off)
+        0,     // vvDebugView (0=Off)
+        NO     // skipRedundantVVPasses (default OFF)
     };
     return d;
 }
@@ -195,6 +199,9 @@ extern "C" void MetalRTXMenuLoadSettings(void) {
                 if ([ud objectForKey:kKeyVVDebugView]) {
                     NSInteger vdv = [ud integerForKey:kKeyVVDebugView];
                     g_settings.vvDebugView = (vdv >= 0 && vdv <= 5) ? (int)vdv : 0;
+                }
+                if ([ud objectForKey:kKeySkipRedundantVV]) {
+                    g_settings.skipRedundantVVPasses = [ud boolForKey:kKeySkipRedundantVV];
                 }
             }
         }
@@ -260,6 +267,7 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
 @property (nonatomic, weak) UISwitch *packSoftTonemapSwitch;
 @property (nonatomic, weak) UISwitch *ssShadowsSwitch;
 @property (nonatomic, weak) UISwitch *vvShadowSwitch;
+@property (nonatomic, weak) UISwitch *skipRedundantVVSwitch;
 @property (nonatomic, weak) UISegmentedControl *vvDebugControl;
 @property (nonatomic, weak) UISegmentedControl *dimensionControl;
 @property (nonatomic, weak) UIButton *dumpButton;
@@ -1394,6 +1402,16 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
                                                    outSwitch:&vvSw]];
     self.vvShadowSwitch = vvSw;
 
+    UISwitch *skipVVSw = nil;
+    [perfTab addArrangedSubview:[self makeSwitchRowWithTitle:@"Skip Redundant VV"
+                                                    subtitle:@"Skip deferred/bloom when Java pack active"
+                                                        isOn:s.skipRedundantVVPasses
+                                                       scale:0.80
+                                                      action:@selector(onSkipRedundantVVChanged:)
+                                                         tag:0
+                                                   outSwitch:&skipVVSw]];
+    self.skipRedundantVVSwitch = skipVVSw;
+
     UIView *vvDbgSection = [[UIView alloc] init];
     vvDbgSection.translatesAutoresizingMaskIntoConstraints = NO;
     UILabel *vvDbgLbl = [self makeLabel:@"VV Debug View"
@@ -1770,6 +1788,13 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     os_unfair_lock_unlock(&g_settingsLock);
 }
 
+- (void)onSkipRedundantVVChanged:(UISwitch *)sender {
+    os_unfair_lock_lock(&g_settingsLock);
+    g_settings.skipRedundantVVPasses = sender.on;
+    saveSettingsLocked(&g_settings);
+    os_unfair_lock_unlock(&g_settingsLock);
+}
+
 - (void)onVVDebugViewChanged:(UISegmentedControl *)sender {
     int idx = (int)sender.selectedSegmentIndex;
     if (idx < 0 || idx > 5) idx = 0;
@@ -1835,6 +1860,7 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     if (self.packSoftTonemapSwitch) self.packSoftTonemapSwitch.on = defs.packSoftTonemap;
     if (self.ssShadowsSwitch) self.ssShadowsSwitch.on = defs.ssShadowsEnabled;
     if (self.vvShadowSwitch) self.vvShadowSwitch.on = defs.vvShadowBridgeEnabled;
+    if (self.skipRedundantVVSwitch) self.skipRedundantVVSwitch.on = defs.skipRedundantVVPasses;
     if (self.vvDebugControl) self.vvDebugControl.selectedSegmentIndex = defs.vvDebugView;
     if (self.dimensionControl) self.dimensionControl.selectedSegmentIndex = defs.dimensionOverride;
 

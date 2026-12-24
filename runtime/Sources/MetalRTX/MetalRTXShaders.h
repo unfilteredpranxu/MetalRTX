@@ -3,7 +3,7 @@
 
 #include <cstdint>
 
-// Embedded Metal Shading Language (MSL) pipelines for MetalRTX v0.7.4.
+// Embedded Metal Shading Language (MSL) pipelines for MetalRTX v0.8.0.
 // Compiled once on-device via newLibraryWithSource: and cached in MTLBinaryArchive.
 // Strictly TBDR-friendly: full-screen triangle, zero ShaderWrite compute barriers,
 // zero raw blit-to-drawable, all working textures are Private (RenderTarget | ShaderRead).
@@ -48,7 +48,7 @@ struct MRTXFrameUniforms {
 static_assert(sizeof(MRTXFrameUniforms) == 368, "MRTXFrameUniforms must stay 368 bytes");
 
 // Extended live lighting, weather, and camera matrix block bound at [[buffer(1)]]
-// for MetalRTX v0.7.4 shaders (leaves [[buffer(0)]] 368-byte ABI untouched).
+// for MetalRTX v0.8.0 shaders (leaves [[buffer(0)]] 368-byte ABI untouched).
 struct MRTXExtendedUniforms {
     float gbufferProjection[16];
     float gbufferProjectionInverse[16];
@@ -100,7 +100,7 @@ struct MRTXSynthGBufferUniforms {
     float sunViewZ;
     float _pad0;
     int32_t lightmapChannelsMode; // 0=rg, 1=gb, 2=ba, 3=a
-    int32_t normalEncodingMode;   // 0=view_01, 1=world_01, 2=octahedral
+    int32_t normalEncodingMode;   // 0=view_01, 1=world_01, 2=octahedral, 3=seus_spheremap
     int32_t dimensionId;          // 0=Overworld, -1=Nether, 1=End
     float _pad1;
 };
@@ -501,6 +501,71 @@ static inline float2 mrtxEncodeOctahedral(float3 n) {
     return clamp(enc * 0.5 + 0.5, 0.0, 1.0);
 }
 
+static inline float2 mrtxEncodeSEUSSpheremap(float3 n) {
+    float p = sqrt(max(n.z * 8.0 + 8.0, 1e-4));
+    return clamp(n.xy / p + 0.5, 0.0, 1.0);
+}
+
+// ---------------------------------------------------------------------------
+// Verified Bedrock 26.70 VV G-Buffer Decoder (METALRTX_V2_RE_SPEC.md Section 2)
+// ---------------------------------------------------------------------------
+struct VVGBufferDecoded {
+    float3 albedo;        // unlit sRGB/linear albedo from C1.rgb
+    float3 worldNormal;   // normalized world-space normal from C2.xy
+    float3 viewNormal;    // normalized view-space normal
+    float2 motionUV;      // currUV - prevUV from C2.zw
+    float  roughness;     // [0, 1] from C0.x >> 8
+    float  emissive;      // [0, 1] from C0.x & 0xFF
+    float  metalness;     // [0, 1] from C1.a > 0.5019608
+    float  subsurface;    // [0, 1] from C1.a < 0.4980392
+    float  skyLight;      // [0, 1] from C0.w & 0xFF
+    float3 blockLightRGB; // HDR-ish block light color from C0.yz
+};
+
+inline float3 decodeOctahedralNormal(float2 oct) {
+    float3 n = float3(oct, 1.0 - abs(oct.x) - abs(oct.y));
+    if (n.z < 0.0) {
+        n.xy = (1.0 - abs(n.yx)) * (step(0.0, n.xy) * 2.0 - 1.0);
+    }
+    return fast::normalize(n);
+}
+
+inline VVGBufferDecoded decodeVVGBuffer(
+    uint4 c0,
+    float4 c1,
+    float4 c2,
+    float4x4 u_view)
+{
+    VVGBufferDecoded g;
+    g.albedo = c1.rgb;
+
+    // C0.x: (roughness << 8) | emissive
+    g.roughness = float((c0.x >> 8u) & 255u) / 255.0;
+    g.emissive  = float(c0.x & 255u) / 255.0;
+
+    // C0.yz: RGBM block light (scaled by 1/6 on encode)
+    float m = float(c0.z & 255u) / 255.0;
+    float3 rgbm_rgb = float3(
+        float((c0.y >> 8u) & 255u),
+        float(c0.y & 255u),
+        float((c0.z >> 8u) & 255u)
+    ) / 255.0;
+    g.blockLightRGB = rgbm_rgb * (m * 6.0);
+
+    // C0.w: bits 0..7 = skyLight
+    g.skyLight = float(c0.w & 255u) / 255.0;
+
+    // C1.a: > 128/255 = metalness, <= 127/255 = subsurface
+    g.metalness  = fast::clamp(2.007874012 * (c1.a - 0.501960814), 0.0, 1.0);
+    g.subsurface = fast::clamp(2.007874012 * (0.498039216 - c1.a), 0.0, 1.0);
+
+    // C2.xy: octahedral world-space normal; C2.zw: UV motion
+    g.worldNormal = decodeOctahedralNormal(c2.xy);
+    g.viewNormal  = fast::normalize((u_view * float4(g.worldNormal, 0.0)).xyz);
+    g.motionUV    = c2.zw;
+    return g;
+}
+
 // Lightweight half-res Screen-Space Directional Shadow raymarcher (10 steps with noise jitter).
 fragment float4 mrtx_synth_shadow_frag(
     FullscreenOut in [[stage_in]],
@@ -558,7 +623,7 @@ struct SynthGBufferOut {
     float4 outMaterial [[color(3)]]; // mapped dynamically to colortex[materialSlot]
 };
 
-// Pack-aware synthetic G-buffer pre-pass (v0.7.4).
+// Pack-aware synthetic G-buffer pre-pass (v0.8.0).
 // Writes real live scene color into sceneColorSlot, real outdoor skylight + blocklight into
 // lightmapSlot/lightmapChannels, smooth reconstructed view/world/octahedral normals into normalSlot,
 // and sky/terrain material mask into materialSlot.
@@ -664,11 +729,15 @@ fragment SynthGBufferOut mrtx_synth_gbuffer_frag(
     return out;
 }
 
-// Optional Vibrant Visuals G-buffer bridge pre-pass (v0.7.4).
-// Used ONLY when VV opaque G-buffer (c0=RGBA16Uint, c1=RGBA8Unorm, c2=RGBA16Float) is active.
+// Verified Vibrant Visuals G-buffer bridge pre-pass (v0.8.0).
+// Used ONLY when VV opaque G-buffer (C0=RGBA16Uint, C1=RGBA8Unorm, C2=RGBA16Float) is active.
 // Standard (Fancy) mode continues using mrtx_synth_gbuffer_frag untouched.
-// View-space basis rows + expGain (mvRows[0].w) + hasLitHDR flag (mvRows[2].w) are passed via
-// a separate 48-byte float4[3] buffer at [[buffer(1)]] so MRTXSynthGBufferUniforms (64 B) stays intact.
+// Uses exact decodeVVGBuffer() / decodeOctahedralNormal() from METALRTX_V2_RE_SPEC.md:
+//   C1.rgb -> true unlit albedo, C1.a -> metalness / subsurface
+//   C2.xy  -> octahedral world-space normal (-> view normal via u_view), C2.zw -> motionUV
+//   C0.x   -> roughness (>>8) & emissive (&0xFF), C0.yz -> RGBM blockLightRGB, C0.w&0xFF -> skyLight
+// bridgeMeta ([[buffer(2)]]): x=expGain, y=hasC1, z=hasC0, w=hasMCEntity.
+// All 5 public uniform ABIs (PP=48, Frame=368, Ext=592, Synth=64, Shadow=256) remain untouched.
 fragment SynthGBufferOut mrtx_vv_gbuffer_bridge_frag(
     FullscreenOut in [[stage_in]],
     texture2d<uint> vvGbufC0 [[texture(0)]],
@@ -677,31 +746,48 @@ fragment SynthGBufferOut mrtx_vv_gbuffer_bridge_frag(
     texture2d<float> vvOpaqueDepth [[texture(3)]],
     texture2d<float> vvPostWaterDepth [[texture(4)]],
     texture2d<float> vvLitHDR [[texture(5)]],
+    texture2d<uint> vvMCEntity [[texture(6)]],
     sampler linSamp [[sampler(0)]],
     sampler nearSamp [[sampler(1)]],
     constant MRTXSynthGBufferUniforms &su [[buffer(0)]],
-    constant float4 *mvRows [[buffer(1)]]
+    constant float4x4 &u_view [[buffer(1)]],
+    constant float4 &bridgeMeta [[buffer(2)]]
 ) {
     float2 uvC = clamp(in.uv, 0.0, 1.0);
-    // Raw unlit albedo from VV C1 (RGBA8Unorm).
-    float3 rawAlbedo = vvGbufC1.sample(linSamp, uvC).rgb;
-    float3 cleanAlbedo = float3(
-        isfinite(rawAlbedo.r) ? clamp(rawAlbedo.r, 0.0, 4.0) : 0.0,
-        isfinite(rawAlbedo.g) ? clamp(rawAlbedo.g, 0.0, 4.0) : 0.0,
-        isfinite(rawAlbedo.b) ? clamp(rawAlbedo.b, 0.0, 4.0) : 0.0
+    // Exact integer texel reads prevent linear interpolation from corrupting packed C0 bitfields,
+    // C1.a metalness/subsurface split at 0.5, or C2.xy octahedral wrap boundaries.
+    uint2 c0Size = uint2(max(vvGbufC0.get_width(), 1u), max(vvGbufC0.get_height(), 1u));
+    uint2 c1Size = uint2(max(vvGbufC1.get_width(), 1u), max(vvGbufC1.get_height(), 1u));
+    uint2 c2Size = uint2(max(vvGbufC2.get_width(), 1u), max(vvGbufC2.get_height(), 1u));
+    uint2 mcSize = uint2(max(vvMCEntity.get_width(), 1u), max(vvMCEntity.get_height(), 1u));
+
+    uint2 c0Coord = uint2(min(uint(uvC.x * float(c0Size.x)), c0Size.x - 1u),
+                          min(uint(uvC.y * float(c0Size.y)), c0Size.y - 1u));
+    uint2 c1Coord = uint2(min(uint(uvC.x * float(c1Size.x)), c1Size.x - 1u),
+                          min(uint(uvC.y * float(c1Size.y)), c1Size.y - 1u));
+    uint2 c2Coord = uint2(min(uint(uvC.x * float(c2Size.x)), c2Size.x - 1u),
+                          min(uint(uvC.y * float(c2Size.y)), c2Size.y - 1u));
+    uint2 mcCoord = uint2(min(uint(uvC.x * float(mcSize.x)), mcSize.x - 1u),
+                          min(uint(uvC.y * float(mcSize.y)), mcSize.y - 1u));
+
+    bool hasC1 = (bridgeMeta.y > 0.5);
+    bool hasC0 = (bridgeMeta.z > 0.5);
+    bool hasMC = (bridgeMeta.w > 0.5);
+
+    uint4  c0Px = vvGbufC0.read(c0Coord);
+    float4 c1Px = hasC1 ? vvGbufC1.read(c1Coord) : vvLitHDR.sample(linSamp, uvC);
+    float4 c2Raw = vvGbufC2.read(c2Coord);
+    float2 octSafe = (isfinite(c2Raw.x) && isfinite(c2Raw.y)) ? clamp(c2Raw.xy, -1.0, 1.0) : float2(0.0, 1.0);
+    float2 motSafe = (isfinite(c2Raw.z) && isfinite(c2Raw.w)) ? c2Raw.zw : float2(0.0, 0.0);
+    float4 c2Px = float4(octSafe, motSafe);
+    float4 c1Safe = float4(
+        isfinite(c1Px.r) ? clamp(c1Px.r, 0.0, 4.0) : 0.0,
+        isfinite(c1Px.g) ? clamp(c1Px.g, 0.0, 4.0) : 0.0,
+        isfinite(c1Px.b) ? clamp(c1Px.b, 0.0, 4.0) : 0.0,
+        isfinite(c1Px.a) ? clamp(c1Px.a, 0.0, 1.0) : 0.5
     );
 
-    // Final full-res pre-blit VV HDR scene color (P74 RG11B10Float -> RGBA16Float)
-    // scaled by flicker-free adaptive exposure gain (mvRows[0].w, clamped [1.0, 14.0])
-    // to bring Bedrock's ~10x darker pre-exposure linear HDR into Iris-expected radiance.
-    float hasLitHDR = mvRows[2].w;
-    float expGain = isfinite(mvRows[0].w) ? clamp(mvRows[0].w, 1.0, 14.0) : 1.0;
-    float3 rawLit = (hasLitHDR > 0.5) ? (vvLitHDR.sample(linSamp, uvC).rgb * expGain) : cleanAlbedo;
-    float3 cleanLit = float3(
-        isfinite(rawLit.r) ? clamp(rawLit.r, 0.0, 65000.0) : 0.0,
-        isfinite(rawLit.g) ? clamp(rawLit.g, 0.0, 65000.0) : 0.0,
-        isfinite(rawLit.b) ? clamp(rawLit.b, 0.0, 65000.0) : 0.0
-    );
+    VVGBufferDecoded g = decodeVVGBuffer(c0Px, c1Safe, c2Px, u_view);
 
     float dOpaque = clamp(normalizeDepth(vvOpaqueDepth.sample(nearSamp, uvC).r, su.isDepthReversed), 0.0, 1.0);
     float dPostW  = clamp(normalizeDepth(vvPostWaterDepth.sample(nearSamp, uvC).r, su.isDepthReversed), 0.0, 1.0);
@@ -709,62 +795,49 @@ fragment SynthGBufferOut mrtx_vv_gbuffer_bridge_frag(
     bool isWater = (!isSky && abs(dPostW - dOpaque) > 1e-6 && dPostW < dOpaque);
     float waterMask = isWater ? 1.0 : 0.0;
 
-    // Verified from [VV_GBUF_PROBE]: VV C2 terrAvg=(0.053,0.924,0,0) -> world-space [-1,1] (+Y up).
-    float3 rawWorldN = vvGbufC2.sample(nearSamp, uvC).xyz;
-    float wLenSq = dot(rawWorldN, rawWorldN);
-    float3 worldN = (isSky || !isfinite(wLenSq) || wLenSq <= 1e-6)
-        ? float3(0.0, 1.0, 0.0)
-        : (rawWorldN * rsqrt(wLenSq));
+    // Exact unlit albedo from C1.rgb (never replaced with post-lit HDR when C1 is valid).
+    float3 cleanAlbedo = g.albedo;
 
-    // Sample C0 (RGBA16Uint) to keep binding valid for future bitfield decoding.
-    uint2 c0Size = uint2(max(vvGbufC0.get_width(), 1u), max(vvGbufC0.get_height(), 1u));
-    uint2 c0Coord = uint2(min(uint(uvC.x * float(c0Size.x)), c0Size.x - 1u),
-                          min(uint(uvC.y * float(c0Size.y)), c0Size.y - 1u));
-    uint4 c0Px = vvGbufC0.read(c0Coord);
-    (void)c0Px;
-
-    // Exposure-normalized per-pixel lightmap estimate.
-    // In Iris, skyLight represents sky openness (~0.55..1.0 outdoors even at night), not day brightness.
-    float litLum = max(luminance(cleanLit), 0.0);
-    float albLum = max(luminance(cleanAlbedo), 0.04);
-    float normRatio = clamp(litLum / albLum, 0.0, 2.0);
-    float upBias = clamp(worldN.y * 0.5 + 0.5, 0.0, 1.0);
-    float ratioSky = smoothstep(0.05, 1.10, normRatio);
-    float baseOpen = mix(0.45, 0.92, upBias);
-    float rawSky = mix(baseOpen * clamp(normRatio * 2.2, 0.15, 1.0), 1.0, ratioSky * 0.85);
-    float sl = isSky ? 1.0 : clamp(rawSky, 0.10, 1.0);
-
-    // Conservative warm-excess + high-peak blockLight estimate (gated so dim night noise stays 0).
-    float litWarm = cleanLit.r - cleanLit.b;
-    float albWarm = cleanAlbedo.r - cleanAlbedo.b;
-    float warmExcess = (litLum > 0.15) ? max(litWarm - albWarm * normRatio, 0.0) : 0.0;
-    float peakEmissive = smoothstep(1.2, 2.8, litLum);
-    float bl = isSky ? 0.0 : clamp(max(warmExcess * 1.4, peakEmissive), 0.0, 1.0);
-    float emissive = isSky ? 0.0 : clamp(max(smoothstep(1.1, 2.2, litLum), bl * 0.85), 0.0, 1.0);
+    // Exact decoded material & lighting channels from C0 + C1.a (with clean fallback if C0 missing).
+    float roughness  = hasC0 ? clamp(g.roughness, 0.0, 1.0) : 0.5;
+    float smoothness = isWater ? max(1.0 - roughness, 0.8) : clamp(1.0 - roughness, 0.0, 1.0);
+    float emissive   = (!isSky && hasC0) ? clamp(g.emissive, 0.0, 1.0) : 0.0;
+    float metallic   = hasC1 ? clamp(g.metalness, 0.0, 1.0) : 0.0;
+    float subsurface = hasC1 ? clamp(g.subsurface, 0.0, 1.0) : 0.0;
+    float sl         = isSky ? 1.0 : (hasC0 ? clamp(g.skyLight, 0.0, 1.0) : clamp(su.skyLightLevel, 0.1, 1.0));
+    float blkMax     = max(g.blockLightRGB.r, max(g.blockLightRGB.g, g.blockLightRGB.b));
+    float bl         = (!isSky && hasC0 && isfinite(blkMax)) ? clamp(blkMax, 0.0, 1.0) : 0.0;
 
     float4 lmOut;
     if (su.lightmapChannelsMode == 1) {
+        // "gb" (SEUS-v11: .r=matID, .g=blockLight, .b=skyLight, .a=1.0)
         lmOut = float4(isSky ? 1.0 : 0.0, bl, sl, 1.0);
     } else if (su.lightmapChannelsMode == 2) {
-        lmOut = float4(waterMask * 0.8, 0.0, sl, 1.0);
+        // "ba" (Complementary: .r=smoothness, .g=materialMask, .b=skyLightFactor, .a=1.0)
+        lmOut = float4(smoothness, 0.0, sl, 1.0);
     } else if (su.lightmapChannelsMode == 3) {
+        // "a"
         lmOut = float4(emissive, bl, waterMask, sl);
     } else {
+        // "rg" (SEUS-Renewed: .r=blockLight, .g=skyLight, .b=emissive, .a=parallaxShadow)
         lmOut = float4(bl, sl, emissive, 1.0);
     }
 
-    float3 viewN = float3(
-        dot(mvRows[0].xyz, worldN),
-        dot(mvRows[1].xyz, worldN),
-        dot(mvRows[2].xyz, worldN)
-    );
-    float vLenSq = dot(viewN, viewN);
+    float wLenSq = dot(g.worldNormal, g.worldNormal);
+    float3 worldN = (isSky || !isfinite(wLenSq) || wLenSq <= 1e-6)
+        ? float3(0.0, 1.0, 0.0)
+        : (g.worldNormal * rsqrt(wLenSq));
+    float vLenSq = dot(g.viewNormal, g.viewNormal);
     float3 safeViewN = (isSky || !isfinite(vLenSq) || vLenSq <= 1e-6)
         ? float3(0.0, 0.0, -1.0)
-        : (viewN * rsqrt(vLenSq));
+        : (g.viewNormal * rsqrt(vLenSq));
 
     float4 normOut;
-    if (su.normalEncodingMode == 2) {
+    if (su.normalEncodingMode == 3) {
+        // SEUS-Renewed spheremap encoding on viewNormal (matches Common.inc DecodeNormal).
+        float2 sp = mrtxEncodeSEUSSpheremap(safeViewN);
+        normOut = float4(sp.x, sp.y, bl, 1.0);
+    } else if (su.normalEncodingMode == 2) {
         float2 oct = mrtxEncodeOctahedral(worldN);
         normOut = float4(oct.x, oct.y, bl, 1.0);
     } else if (su.normalEncodingMode == 1) {
@@ -773,12 +846,28 @@ fragment SynthGBufferOut mrtx_vv_gbuffer_bridge_frag(
         normOut = float4(safeViewN * 0.5 + 0.5, 1.0);
     }
 
-    float matIdNorm = isSky ? 0.0 : (isWater ? (6.0 / 255.0) : (1.0 / 255.0));
-    float matGreen  = isWater ? sl : 0.0;
-    float4 matOut = float4(waterMask * 0.8, matGreen, matIdNorm, 1.0);
+    // Pass-level mc_Entity tagging mapped to SEUS-Renewed-v1.0.1 composite2.fsh IDs:
+    //   0=sky, 1=terrain (P06), 2=foliage/grass (P07), 5=entity (P08), 6=water (P42/P43).
+    uint mcTag = hasMC ? vvMCEntity.read(mcCoord).r : 0u;
+    float matId;
+    if (isSky) {
+        matId = 0.0;
+    } else if (isWater || mcTag == 6u) {
+        matId = 6.0;
+    } else if (mcTag == 5u) {
+        matId = 5.0;
+    } else if (mcTag == 2u || subsurface > 0.05) {
+        matId = 2.0;
+    } else {
+        matId = 1.0;
+    }
+    // SEUS-Renewed reads colortex3.g as water skyLight on water pixels and metallic on opaque land.
+    float matGreen = isWater ? sl : metallic;
+    float matIdNorm = (matId > 0.0) ? ((matId + 0.1) / 255.0) : 0.0;
+    float4 matOut = float4(smoothness, matGreen, matIdNorm, 1.0);
 
     SynthGBufferOut out;
-    out.outScene = float4(cleanLit, 1.0);
+    out.outScene = float4(cleanAlbedo, 1.0);
     out.outLightmap = lmOut;
     out.outNormal = normOut;
     out.outMaterial = matOut;
@@ -830,7 +919,7 @@ kernel void mrtx_vv_exposure_cs(
     outStats[1] = float4(skyCnt / totalCnt, terrCnt, skyCnt, sumWarm / td);
 }
 
-// Vibrant Visuals X-Ray debug shader (v0.7.4).
+// Vibrant Visuals X-Ray debug shader (v0.8.0).
 // mode (stored in u.exposure): 1=Albedo, 2=Normals, 3=Depth, 4=Shadow0, 5=Lit/Alb.
 // Uses PostProcessUniforms (48 B) unchanged so all ABIs remain untouched.
 fragment float4 mrtx_vv_debug_view_frag(
