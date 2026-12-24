@@ -122,17 +122,24 @@ class EndToEndConversionTests(unittest.TestCase):
         self.assertIn("gbuffers_terrain", deferred)
         self.assertIn("shadow", deferred)
 
-        # Verify generated MSL contains exact MRTXFrameUniforms fields, FullscreenOut, depth2d<float>.
+        # Verify generated MSL contains exact MRTXFrameUniforms fields, FullscreenOut,
+        # MRTXExtendedUniforms [[buffer(1)]], and v0.8 R32Float texture2d<float> depthtex0.
         comp_msl = (pack_dir / "shaders" / "composite.metal").read_text(encoding="utf-8")
-        self.assertIn("depth2d<float>", comp_msl)
+        self.assertIn("texture2d<float> _mrtx_tex_depthtex0", comp_msl)
         self.assertIn("[[function_constant(", comp_msl)
         self.assertIn("[[buffer(0)]]", comp_msl)
+        self.assertIn("[[buffer(1)]]", comp_msl)
         self.assertIn("mrtx_fullscreen_vs", comp_msl)
         self.assertIn("customParams[", comp_msl)
         self.assertNotIn("customParamsVec", comp_msl)
         for fname, ftype, _off, _sz in FRAME_UNIFORMS_STRUCT_FIELDS:
             needle = "float customParams[32];" if fname == "customParams" else f"{ftype} {fname};"
             self.assertIn(needle, comp_msl)
+        # Verify v0.6 Standard-mode target still binds depth2d<float> for depthtex0.
+        res_v06 = convert_pack(zpath, self.tmpdir / "out_v06", make_zip=False, runtime_target="v0.6")
+        self.assertTrue(res_v06.success, f"v0.6 failed: {res_v06.validation.errors}")
+        comp_v06 = (Path(res_v06.output_dir) / "shaders" / "composite.metal").read_text(encoding="utf-8")
+        self.assertIn("depth2d<float> _mrtx_tex_depthtex0", comp_v06)
 
         # Verify zip layout contains MiniVibrant.mclpack/...
         with zipfile.ZipFile(res.zip_path, "r") as zf:
@@ -490,8 +497,8 @@ class EndToEndConversionTests(unittest.TestCase):
             self.assertTrue(res.success, f"{zp.name} failed: {res.validation.errors} / {res.report['passes']}")
             self.assertEqual(res.validation.error_count if hasattr(res.validation, "error_count") else len(res.validation.errors), 0)
             self.assertEqual(res.manifest["device_target"]["id"], target)
-            self.assertEqual(res.report["studio_version"], "0.5.3")
-            self.assertEqual(res.manifest["runtime_target"], "v0.6")
+            self.assertEqual(res.report["studio_version"], "0.6.0")
+            self.assertEqual(res.manifest["runtime_target"], "v0.8")
             self.assertIn("gbufferContract", res.manifest)
 
             if "MakeUp" in zp.name:
@@ -819,7 +826,7 @@ class EndToEndConversionTests(unittest.TestCase):
         )
         res = convert_pack(pack_root, self.tmpdir / "out_fp16_mrt", make_zip=False, runtime_target="v0.6")
         self.assertTrue(res.success, f"Conversion failed: {res.validation.errors}")
-        self.assertEqual(res.report["studio_version"], "0.5.3")
+        self.assertEqual(res.report["studio_version"], "0.6.0")
         msl = (Path(res.output_dir) / "shaders" / "composite.metal").read_text(encoding="utf-8")
         for token in (
             "as_type<uint4>",
@@ -856,7 +863,7 @@ class EndToEndConversionTests(unittest.TestCase):
         )
         res_c = convert_pack(comp, self.tmpdir / "out_comp_v052", make_zip=False, runtime_target="v0.6")
         self.assertTrue(res_c.success, f"comp v052 errors: {res_c.validation.errors} / {res_c.report['passes']}")
-        self.assertEqual(res_c.report["studio_version"], "0.5.3")
+        self.assertEqual(res_c.report["studio_version"], "0.6.0")
         self.assertEqual(res_c.report["passes"][0]["status"], "converted")
 
         # 2. SEUS-Renewed-style: `if (matID == ID)` rewritten to float-tolerance check.
@@ -934,7 +941,7 @@ class EndToEndConversionTests(unittest.TestCase):
         )
         res_c = convert_pack(comp, self.tmpdir / "out_comp_v053", make_zip=False, runtime_target="v0.6")
         self.assertTrue(res_c.success, f"comp v053 failed: {res_c.validation.errors}")
-        self.assertEqual(res_c.report["studio_version"], "0.5.3")
+        self.assertEqual(res_c.report["studio_version"], "0.6.0")
         self.assertIn("bloom_mix_clamped", res_c.report["passes"][0]["compatibility_tags"])
         bloom_opts = [o for o in res_c.manifest["options"] if "bloom_strength" in o["id"].lower()]
         if bloom_opts:
@@ -968,6 +975,106 @@ class EndToEndConversionTests(unittest.TestCase):
         self.assertIn("vec3 fog_transmittance = vec3(1.0);", p_ph.glsl_source)
         self.assertIn("vec3 fog_scattering = vec3(0.0);", p_ph.glsl_source)
 
+    def test_v060_live_ubos_vsh_lift_shadow2d_gdepthtex_and_seus_spheremap(self) -> None:
+        from studio.converter.contract import (
+            EXTENDED_UNIFORMS_SIZE,
+            FRAME_UNIFORMS_SIZE,
+            SHADOW_UNIFORMS_SIZE,
+        )
+
+        self.assertEqual((FRAME_UNIFORMS_SIZE, EXTENDED_UNIFORMS_SIZE, SHADOW_UNIFORMS_SIZE), (368, 592, 256))
+
+        pack_root = self.tmpdir / "seus_like_v060"
+        (pack_root / "shaders").mkdir(parents=True)
+        (pack_root / "shaders" / "Common.inc").write_text(
+            "vec2 EncodeNormal(vec3 normal) { float p = sqrt(normal.z * 8.0 + 8.0); return vec2(normal.xy / p + 0.5); }\n"
+            "vec3 DecodeNormal(vec2 enc) { vec2 fenc = enc * 4.0 - 2.0; float f = dot(fenc, fenc); float g = sqrt(1.0 - f / 4.0); return vec3(fenc * g, 1.0 - f / 2.0); }\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "composite.vsh").write_text(
+            "#version 120\n"
+            "varying vec4 texcoord;\n"
+            "varying float timeNoon;\n"
+            "varying vec3 worldSunVector;\n"
+            "uniform mat4 shadowModelViewInverse;\n"
+            "uniform vec3 upPosition;\n"
+            "uniform vec3 sunPosition;\n"
+            "float clamp01(float x)\n{\n    return clamp(x, 0.0, 1.0);\n}\n"
+            "void main() {\n"
+            "    gl_Position = ftransform();\n"
+            "    texcoord = gl_MultiTexCoord0;\n"
+            "    texcoord.x *= 0.51;\n"
+            "    worldSunVector = normalize((shadowModelViewInverse * vec4(0.0, 0.0, 1.0, 0.0)).xyz);\n"
+            "    timeNoon = clamp01(dot(normalize(upPosition), normalize(sunPosition)));\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "composite.fsh").write_text(
+            "#version 120\n"
+            '#include "Common.inc"\n'
+            "/* DRAWBUFFERS:46 */\n"
+            "uniform sampler2D colortex0;\n"
+            "uniform sampler2D gnormal;\n"
+            "uniform sampler2D gdepthtex;\n"
+            "uniform sampler2D noisetex;\n"
+            "uniform sampler2DShadow shadow;\n"
+            "uniform sampler2D shadowtex1;\n"
+            "uniform mat4 gbufferModelViewInverse;\n"
+            "uniform mat4 shadowModelView;\n"
+            "uniform mat4 shadowProjection;\n"
+            "varying vec4 texcoord;\n"
+            "varying float timeNoon;\n"
+            "varying vec3 worldSunVector;\n"
+            "void main() {\n"
+            "    vec3 n = DecodeNormal(texture2D(gnormal, texcoord.st).xy);\n"
+            "    float d = texture2D(gdepthtex, texcoord.st).x;\n"
+            "    float noise = texture2D(noisetex, texcoord.st * 2.5).x;\n"
+            "    vec4 worldposition = gbufferModelViewInverse * vec4(texcoord.st * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);\n"
+            "    worldposition = shadowModelView * worldposition;\n"
+            "    worldposition = shadowProjection * worldposition;\n"
+            "    worldposition /= max(worldposition.w, 1e-4);\n"
+            "    float distortFactor = 0.5;\n"
+            "    worldposition.xy *= 0.95f / distortFactor;\n"
+            "    worldposition.z = mix(worldposition.z, 0.5, 0.8);\n"
+            "    worldposition = worldposition * 0.5 + 0.5;\n"
+            "    float sh = shadow2D(shadow, worldposition.xyz).x;\n"
+            "    float sh1 = texture2D(shadowtex1, worldposition.xy).x;\n"
+            "    vec3 lit = texture2D(colortex0, texcoord.st).rgb * (0.2 + 0.8 * sh * timeNoon) * (0.9 + 0.1 * sh1);\n"
+            "    gl_FragData[0] = vec4(n.xy, noise, 1.0);\n"
+            "    gl_FragData[1] = vec4(lit * max(dot(n, worldSunVector), 0.1), 1.0);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "final.fsh").write_text(
+            "#version 120\n"
+            "uniform sampler2D colortex6;\n"
+            "varying vec4 texcoord;\n"
+            "void main() { gl_FragColor = vec4(texture2D(colortex6, texcoord.st).rgb, 1.0); }\n",
+            encoding="utf-8",
+        )
+        res = convert_pack(pack_root, self.tmpdir / "out_v060", make_zip=True, runtime_target="v0.8")
+        self.assertTrue(res.success, f"v0.6.0 test failed: {res.validation.errors} / {res.report['passes']}")
+        self.assertEqual(res.manifest["gbufferContract"]["normalEncoding"], "seus_spheremap")
+        comp_pass = next(p for p in res.manifest["passes"] if p["name"] == "composite")
+        comp_rep = next(p for p in res.report["passes"] if p["name"] == "composite")
+        self.assertIn("depthtex0", comp_pass["inputs"])
+        self.assertIn("shadowtex0", comp_pass["inputs"])
+        self.assertIn("shadowtex1", comp_pass["inputs"])
+        self.assertTrue(comp_rep["uses_extended_uniforms"])
+        self.assertTrue(comp_rep["uses_shadow_uniforms"])
+        self.assertIn("timeNoon", comp_rep["vsh_varyings_lifted"])
+        self.assertIn("worldSunVector", comp_rep["vsh_varyings_lifted"])
+        for tag in ("shadow2d_sw_compare", "vsh_varyings_lifted", "noisetex_repeat_wrap", "vv_shadow_linear_ortho"):
+            self.assertIn(tag, comp_rep["compatibility_tags"])
+        comp_msl = (Path(res.output_dir) / "shaders" / "composite.metal").read_text(encoding="utf-8")
+        self.assertIn("[[buffer(0)]]", comp_msl)
+        self.assertIn("[[buffer(1)]]", comp_msl)
+        self.assertIn("[[buffer(2)]]", comp_msl)
+        self.assertIn("struct MRTXExtendedUniforms", comp_msl)
+        self.assertIn("struct MRTXShadowUniforms", comp_msl)
+        self.assertIn("texture2d<float> _mrtx_tex_depthtex0", comp_msl)
+        self.assertIn("fract(", comp_msl)
+
 
 class WebServerTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -996,10 +1103,10 @@ class WebServerTests(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             health = json.loads(resp.read().decode("utf-8"))
             self.assertTrue(health["toolchain"]["ready"])
-            self.assertEqual(health["studio_version"], "0.5.3")
+            self.assertEqual(health["studio_version"], "0.6.0")
             self.assertIn("glslang_version", health["toolchain"])
             self.assertEqual(len(health["device_targets"]), 3)
-            self.assertEqual(health["runtime_targets"], ["v0.6", "v0.5", "v0.4"])
+            self.assertEqual(health["runtime_targets"], ["v0.8", "v0.6", "v0.5", "v0.4"])
 
         # POST two multipart uploads (device_target=ipad_a16) and test /api/download + /api/download-batch.
         def upload(fname: str, raw: bytes, target: str, runtime_target: str = "v0.5") -> dict:

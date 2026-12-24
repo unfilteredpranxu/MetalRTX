@@ -9,6 +9,8 @@ import re
 from typing import Any
 
 from .contract import (
+    EXTENDED_UNIFORMS_BUFFER_SLOT,
+    EXTENDED_UNIFORMS_STRUCT_FIELDS,
     FORBIDDEN_GLSL_LEFTOVERS,
     FORBIDDEN_MSL_PATTERNS,
     FORMAT_VERSION,
@@ -18,6 +20,9 @@ from .contract import (
     MAX_UNIFORM_SLOTS,
     MRTX_MRT_STRUCT_NAME,
     RUNTIME_TEXTURES,
+    SHADOW_TRIGGER_SAMPLERS,
+    SHADOW_UNIFORMS_BUFFER_SLOT,
+    SHADOW_UNIFORMS_STRUCT_FIELDS,
     SUPPORTED_OPTION_BINDINGS,
     SUPPORTED_OPTION_TYPES,
     SUPPORTED_PACK_TYPES,
@@ -156,21 +161,30 @@ def _check_fragment_safety(clean_msl: str, sig: str, body_open: int, file_label:
                 )
 
 
-def _validate_uniforms_struct(clean_src: str, file_label: str, errors: list[str]) -> None:
-    m = re.search(r"\bstruct\s+MRTXFrameUniforms\s*\{(.*?)\}\s*;", clean_src, re.DOTALL)
+def _validate_named_struct(
+    clean_src: str,
+    struct_name: str,
+    expected_fields: tuple[tuple[str, str, int, int], ...],
+    file_label: str,
+    errors: list[str],
+    *,
+    required: bool = True,
+) -> None:
+    m = re.search(rf"\bstruct\s+{re.escape(struct_name)}\s*\{{(.*?)\}}\s*;", clean_src, re.DOTALL)
     if not m:
-        errors.append(f"{file_label}: missing 'struct MRTXFrameUniforms' definition.")
+        if required:
+            errors.append(f"{file_label}: missing 'struct {struct_name}' definition.")
         return
     body = m.group(1)
     decls = [ln.strip().rstrip(";") for ln in body.split(";") if ln.strip()]
-    if len(decls) != len(FRAME_UNIFORMS_STRUCT_FIELDS):
+    if len(decls) != len(expected_fields):
         errors.append(
-            f"{file_label}: MRTXFrameUniforms field count mismatch "
-            f"(got {len(decls)}, expected {len(FRAME_UNIFORMS_STRUCT_FIELDS)})."
+            f"{file_label}: {struct_name} field count mismatch "
+            f"(got {len(decls)}, expected {len(expected_fields)})."
         )
         return
     for idx, (decl, (exp_name, exp_type, _off, _sz)) in enumerate(
-        zip(decls, FRAME_UNIFORMS_STRUCT_FIELDS)
+        zip(decls, expected_fields)
     ):
         norm = re.sub(r"\s+", " ", decl)
         if exp_name == "customParams":
@@ -179,9 +193,29 @@ def _validate_uniforms_struct(clean_src: str, file_label: str, errors: list[str]
             expected = f"{exp_type} {exp_name}"
         if norm != expected:
             errors.append(
-                f"{file_label}: MRTXFrameUniforms field #{idx} mismatch "
+                f"{file_label}: {struct_name} field #{idx} mismatch "
                 f"(got '{norm}', expected '{expected}')."
             )
+
+
+def _validate_uniforms_struct(clean_src: str, file_label: str, errors: list[str]) -> None:
+    _validate_named_struct(clean_src, "MRTXFrameUniforms", FRAME_UNIFORMS_STRUCT_FIELDS, file_label, errors, required=True)
+    _validate_named_struct(
+        clean_src,
+        "MRTXExtendedUniforms",
+        EXTENDED_UNIFORMS_STRUCT_FIELDS,
+        file_label,
+        errors,
+        required=(f"[[buffer({EXTENDED_UNIFORMS_BUFFER_SLOT})]]" in clean_src),
+    )
+    _validate_named_struct(
+        clean_src,
+        "MRTXShadowUniforms",
+        SHADOW_UNIFORMS_STRUCT_FIELDS,
+        file_label,
+        errors,
+        required=(f"[[buffer({SHADOW_UNIFORMS_BUFFER_SLOT})]]" in clean_src),
+    )
 
 
 def _validate_manifest(manifest: Any, pack_dir: Path, errors: list[str], warnings: list[str]) -> list[dict[str, Any]]:
@@ -420,6 +454,22 @@ def validate_mclpack(pack_dir: str | Path) -> ValidationResult:
         if f"[[buffer({FRAME_UNIFORMS_BUFFER_SLOT})]]" not in sig:
             errors.append(f"{sf}: pass '{pass_name}' missing MRTXFrameUniforms [[buffer({FRAME_UNIFORMS_BUFFER_SLOT})]].")
 
+        # Require [[buffer(2)]] MRTXShadowUniforms for v0.8+ passes that sample shadow maps.
+        rt_target = str(manifest.get("runtime_target", ""))
+        if rt_target != "v0.4" and any(in_name in SHADOW_TRIGGER_SAMPLERS for in_name in inputs):
+            if f"[[buffer({SHADOW_UNIFORMS_BUFFER_SLOT})]]" not in sig:
+                errors.append(
+                    f"{sf}: pass '{pass_name}' samples shadow maps but is missing "
+                    f"MRTXShadowUniforms [[buffer({SHADOW_UNIFORMS_BUFFER_SLOT})]]."
+                )
+
+        # Reject constant zero stub returns in composite* / final passes.
+        if pass_name.lower().startswith("composite") or p.get("is_final") is True:
+            body_close_stub = _find_matching_brace(clean_msl, fm.end() - 1)
+            fb_stub = clean_msl[fm.end() : body_close_stub] if body_close_stub != -1 else ""
+            if re.search(r"\breturn\s+(?:_mrtx_finite4\s*\(\s*)?float4\s*\(\s*0(?:\.0+)?\s*\)\s*\)?\s*;", fb_stub):
+                errors.append(f"{sf}: pass '{pass_name}' contains stubbed return float4(0).")
+
         # Hard check on final pass: reject constant-black outputs or passes with 0 used texture inputs.
         if p.get("is_final") is True:
             all_tex_vars = re.findall(
@@ -463,6 +513,8 @@ def validate_mclpack(pack_dir: str | Path) -> ValidationResult:
                 errors.append(f"{sf}: pass '{pass_name}' missing [[texture({idx})]] for input '{in_name}'.")
                 continue
             expected_kind = RUNTIME_TEXTURES.get(in_name)
+            if in_name == "depthtex0" and rt_target == "v0.8":
+                expected_kind = "texture2d<float>"
             if expected_kind and bound_by_slot[idx] != expected_kind:
                 errors.append(
                     f"{sf}: pass '{pass_name}' slot [[texture({idx})]] ('{in_name}') has type "

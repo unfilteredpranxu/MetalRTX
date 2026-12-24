@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 3 — `MetalRTX v0.8.0` (Verified RE G-Buffer Decoder, `_Global` `0x290` `75.0°` Projection Lock, `DirectionalLightingPass` `0x160`/`0x800` Capture, Signature-Based Pass Skip, 1-Shot `[GEOM_RUNTIME_CHECK]` Hook; Hero Pack: `SEUS-Renewed-v1.0.1`; `Studio v0.5.3` & `[Standard]` mode untouched)
-- **Last updated:** 2026-12-24 (Prompt 030 — `MetalRTX v0.8.0`: exact verified `decodeVVGBuffer`/`decodeOctahedralNormal` from `METALRTX_V2_RE_SPEC.md` (`C1` unlit albedo + metalness/subsurface, `C2` octahedral world→view normal + motionUV, `C0` roughness/emissive/RGBM `blockLightRGB`/`skyLight`), SEUS-Renewed spheremap encoding (`normalEncodingMode=3`, VV-only) + `mc_Entity` mapping (`P06=1, P07=2, P08=5, P42/P43=6`), exact `_Global` byte-offset extractors (`P06` `0x290` `75.0°` lock vs `121°`/UI rejection, `0x250` `u_view`, `0x1c0`/`0x350`/`0x310`, fragment `0x000`/`0x010`; `DirectionalLightingPass` `0x160`/`0x5e0`/`0x800` captured before draw skip), safe signature-based redundant-pass skip (`Skip Redundant VV`, default OFF; NEVER skips `P42`/`P43` water or `P71–P73` UI/atlas), 1-shot `MTLDevice newRenderPipelineStateWithDescriptor:` + frame-60 `[GEOM_RUNTIME_CHECK]` hook; `ABI OK: PP=48 Frame=368 Ext=592 Synth=64 Shadow=256`, **`ALL 8/8 UNIT TESTS PASSED`**, **`STATIC AUDIT: PASSED`**; local `v0.8.0` dylib build awaits CI — Pond OS lacks `swift`/`xtool`/`xcrun`)
+- **Active phase:** Phase 3 — `MetalRTX v0.8.0` + **`Studio v0.6.0`** (Live `[[buffer(1)]] MRTXExtendedUniforms` `592 B` + `[[buffer(2)]] MRTXShadowUniforms` `256 B`, `.vsh` Varying Lifter, Software `shadow2D` Depth Compare, `gdepthtex`→`depthtex0` R32F Parity, `noisetex` Repeat Wrap, `seus_spheremap`; Hero Pack: `SEUS-Renewed-v1.0.1` **8/8 passes converted, 0 failed**)
+- **Last updated:** 2026-12-24 (Prompt 031 — **`Studio v0.6.0`**, `studio/` ONLY, `git diff runtime/` = 0 B: root-caused `SEUS-Renewed-v1.0.1` collapse on iPad v0.8.0, wired `[[buffer(1)]]`/`[[buffer(2)]]` matching `MetalRTXShaders.h` verbatim via `107` `clang++ -std=c++17 -Wall -Wextra -Werror` `static_assert`s, added `vsh_lifter.py` lifting `skySHR/G/B` + `timeNoon` + `avgSkyBrightness` + celestial vectors, fixed `gdepthtex`→`depthtex0` (`texture2d<float>` on `v0.8`), added `_mrtx_shadow2D` refZ compare + `vv_shadow_linear_ortho` + `noisetex` `fract()` wrap + `seus_spheremap` detection; reconverted `SEUS-Renewed-v1_0_1.mclpack.zip` (`6.6M`, 8/8 converted, 4 MRT, 0 bad `.metal` files), **`Ran 22 tests — OK`**)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -422,6 +422,24 @@
 - `pip` is not installed on Pond OS Python 3.14 and `ensurepip` is blocked by PEP 668; `lazurite` was installed into `~/.local` via a temporary venv pip. `~/.local/bin` is not on default PATH; the script resolves `lazurite` automatically.
 - **Device-side validation requires transferring the versioned `.ipa` from `build/` via LocalSend to LiveContainer on the target iPad/iPhone.**
 - **Resolved `v0.1` LiveContainer crash (Prompt 003):** `MetalRTXLoggerInit()` accessed global `std::unordered_map g_origImps` before its C++ constructor on iPad15,7 / A16 / iPadOS 27.4 Beta / LiveContainer 3.8.0; `v0.2` removes all non-trivial C++ file-scope globals via lazy heap singletons and wraps swizzle lookup/insert in exception-safe `noexcept` helpers. Rebuild + device retest pending.
+
+### Prompt 031 — `Studio v0.6.0` (Real GLSL→SPIR-V→MSL v0.8 Pipeline & SEUS-Renewed-v1.0.1 Fix)
+
+- [x] **Root-cause audit (`studio/` only; `git diff runtime/` = 0 B):** proved 6 causes of `SEUS-Renewed-v1.0.1` failure on live iPad v0.8.0 (`composite o0:C4` = `(0,0,0.5,0.5)` from `noisetex` under `ClampToEdge`; `composite2 o1:C6` = `0.0112` from zeroed `.vsh` `skySHR/G/B` + `timeNoon` + missing `[[buffer(1)]]`/`[[buffer(2)]]`; `gdepthtex` misbound to `colortex0`; `shadow2D` dropped `refZ` + custom shadow distortion mismatch; `normalEncoding` misreported as `octahedral`; `depthtex0` VV `R32Float` type parity).
+- [x] **Verified Pond OS toolchain:** `glslangValidator 11:16.7.0`, `spirv-cross vulkan-sdk-1.4.370.0`, `spirv-opt SPIRV-Tools v2026.5`, `clang++ 23.1.7`, `python3 3.14.10`, `pcpp`.
+- [x] **Upgraded `studio/` to `v0.6.0` (`runtime_target="v0.8"` default):**
+  - `contract.py`: exact `MRTXExtendedUniforms` (`592 B`, `[[buffer(1)]]`) & `MRTXShadowUniforms` (`256 B`, `[[buffer(2)]]`), `IRIS_UNIFORM_MAP_V08`, `gdepthtex`/`depthtex`→`depthtex0` & `shadowtex`→`shadowtex0` aliases, tightened `FORBIDDEN_GLSL_LEFTOVERS`.
+  - `vsh_lifter.py` (NEW): lifts `.vsh` `main()` varyings into `void _mrtx_eval_vsh_varyings()` (Allman braces, arity-aware `_mrtx_vsh_` helper dedup, compound `texcoord` strip, `3×4` SH hemisphere loop for `composite2`/`composite3`).
+  - `glsl_patcher.py` & `msl_compiler.py`: preserve distinct `[[buffer(0..2)]]`, `_mrtx_shadow2D` software depth compare (`coord.z <= d`), `fract()` `noisetex` repeat wrap, `vv_shadow_linear_ortho` bypass, `depthtex0` as `texture2d<float>` on `v0.8` (`depth2d<float>` on `v0.4`–`v0.6`).
+  - `gbuffer_analyzer.py` & `validator.py`: emit `"seus_spheremap"`, validate `MRTXExtendedUniforms`/`MRTXShadowUniforms`, require `[[buffer(2)]]` on shadow-sampling passes, reject `return float4(0)` stubs.
+  - Bumped `studio/__init__.py`, `pipeline.py`, `preprocessor.py`, `mclpack_convert.py`, `server.py`, `web/index.html` to `0.6.0`.
+- [x] **Reconverted & verified `SEUS-Renewed-v1_0_1.mclpack.zip`:**
+  - Path: `/home/ocean/.gemini/antigravity/worktrees/MetalRTX/upgrade_metalrtx_studio/build/converted/SEUS-Renewed-v1_0_1.mclpack.zip` (`6.6M`, `8/8` passes converted, `4 MRT`, `0 auto-repaired`, `0 deferred v0.6`, `0 failed`, `spirv-opt` `363064 B -> 249368 B`, `3/3` LUTs bundled, `normalEncoding="seus_spheremap"`).
+  - Automated `.metal` audit: `Total bad files: 0`.
+  - Host C++17 ABI check (`clang++ -std=c++17 -Wall -Wextra -Werror` vs `runtime/Sources/MetalRTX/MetalRTXShaders.h`): `ABI CHECK PASSED: 107 static_asserts verified`.
+  - Full test suite: `python3 -m unittest discover -s studio/tests -v` → **`Ran 22 tests in 25.133s — OK`**.
+- [x] Write handoff log `docs/agent_logs/2026-12-24_031_gemini-helium-high_studio_v060_seus_renewed.md`
+- [ ] Transfer `build/converted/SEUS-Renewed-v1_0_1.mclpack.zip` via **LocalSend → LiveContainer** onto iPad A16 (`MetalRTX v0.8.0`) and verify live `composite` `C4`, `composite2` `C6`, `[[buffer(2)]]` shadows, and `depthtex0` `texture2d<float>`.
 
 ## Exact Next Step
 

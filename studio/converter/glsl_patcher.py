@@ -10,12 +10,27 @@ from .contract import (
     BUFFER_ALIASES,
     DEFAULT_RUNTIME_TARGET,
     IRIS_UNIFORM_MAP,
+    IRIS_UNIFORM_MAP_V08,
     MAX_METAL_COLOR_ATTACHMENTS,
+    MRTX_EXTENDED_UNIFORMS_GLSL,
     MRTX_FRAME_UNIFORMS_GLSL,
+    MRTX_SHADOW_UNIFORMS_GLSL,
     OPTIFINE_DEFAULT_CONSTANTS,
     RUNTIME_TEXTURES,
+    SHADOW_TRIGGER_SAMPLERS,
+    SHADOW_TRIGGER_UNIFORMS,
 )
 from .properties_parser import ManifestOption
+from .vsh_lifter import lift_vsh_varyings
+
+_MRTX_SHADOW2D_HELPER_GLSL = """vec4 _mrtx_shadow2D(sampler2D _s, vec3 _c) {
+    if (_c.x < 0.0 || _c.x > 1.0 || _c.y < 0.0 || _c.y > 1.0 || _c.z <= 0.0 || _c.z >= 1.0) {
+        return vec4(1.0);
+    }
+    float _d = texture(_s, _c.xy).r;
+    float _lit = (_c.z <= _d) ? 1.0 : 0.0;
+    return vec4(_lit, _lit, _lit, 1.0);
+}"""
 
 _CORE_IN_450_EXTENSIONS = {
     "GL_ARB_explicit_attrib_location",
@@ -130,6 +145,9 @@ class PatchResult:
     unsupported_extensions: list[str]
     compatibility_tags: list[str] = field(default_factory=list)
     sampler3d_names: list[str] = field(default_factory=list)
+    uses_extended_uniforms: bool = False
+    uses_shadow_uniforms: bool = False
+    vsh_varyings_lifted: list[str] = field(default_factory=list)
     is_compute_deferred: bool = False
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
@@ -551,8 +569,10 @@ def _replace_identifier_map(code: str, mapping: dict[str, str]) -> tuple[str, se
     return new_code, used
 
 
-def _rewrite_compat_samplers(code: str) -> str:
-    # Lower legacy GLSL 120 shadow2D*(s, vec3, ...) to 2D .xy lookups for sampler2D bindings.
+def _rewrite_compat_samplers(code: str) -> tuple[str, bool]:
+    # Lower legacy GLSL 120 shadow2D(s, vec3(uv, refZ)) using real depth comparison helper
+    # (runtime binds shadowtex0/1 as R32Float texture2d<float>, NOT hardware depth2d).
+    uses_shadow2d_cmp = False
     shadow_call_re = re.compile(r"\b(shadow2DLod|shadow2DProj|shadow2D)\s*\(")
     parts: list[str] = []
     pos = 0
@@ -579,12 +599,14 @@ def _rewrite_compat_samplers(code: str) -> str:
             break
         args = _split_top_level_args(code[open_p + 1 : close_p])
         if fn == "shadow2D" and len(args) >= 2:
-            extra = f", {', '.join(args[2:])}" if len(args) > 2 else ""
-            parts.append(f"texture({args[0]}, ({args[1]}).xy{extra})")
+            uses_shadow2d_cmp = True
+            parts.append(f"_mrtx_shadow2D({args[0]}, {args[1]})")
         elif fn == "shadow2DLod" and len(args) >= 3:
-            parts.append(f"textureLod({args[0]}, ({args[1]}).xy, {args[2]})")
+            uses_shadow2d_cmp = True
+            parts.append(f"_mrtx_shadow2D({args[0]}, {args[1]})")
         elif fn == "shadow2DProj" and len(args) >= 2:
-            parts.append(f"textureProj({args[0]}, {args[1]})")
+            uses_shadow2d_cmp = True
+            parts.append(f"_mrtx_shadow2D({args[0]}, ({args[1]}).xyz / max(({args[1]}).w, 1e-5))")
         else:
             parts.append(code[m.start() : close_p + 1])
         pos = close_p + 1
@@ -607,7 +629,58 @@ def _rewrite_compat_samplers(code: str) -> str:
     cur = code
     for pat, r in pat_list:
         cur = _sub_outside_comments_and_strings(cur, pat, lambda _m, rep=r: rep, skip_preprocessor=True)
-    return cur
+    return cur, uses_shadow2d_cmp
+
+
+def _wrap_noisetex_repeat_coords(code: str, noise_var: str = "_mrtx_tex_noisetex") -> tuple[str, bool]:
+    """Wrap noisetex lookup UVs with fract() because MetalRTX linearSampler uses ClampToEdge.
+
+    Prevents SEUS-Renewed GetWaves()/textureSmooth() from clamping outside [0,1] and
+    collapsing composite C4 wavesNormal to flat (0, 0, 0.5, 0.5).
+    """
+    call_re = re.compile(rf"\b(texture|textureLod|textureGrad)\s*\(\s*{re.escape(noise_var)}\s*,")
+    parts: list[str] = []
+    pos = 0
+    changed = False
+    while True:
+        m = call_re.search(code, pos)
+        if not m:
+            parts.append(code[pos:])
+            break
+        parts.append(code[pos : m.start()])
+        fn = m.group(1)
+        open_p = code.find("(", m.start())
+        depth = 0
+        close_p = -1
+        for i in range(open_p, len(code)):
+            if code[i] == "(":
+                depth += 1
+            elif code[i] == ")":
+                depth -= 1
+                if depth == 0:
+                    close_p = i
+                    break
+        if close_p == -1:
+            parts.append(code[m.start() :])
+            break
+        args = _split_top_level_args(code[open_p + 1 : close_p])
+        if len(args) >= 2 and not args[1].startswith("fract("):
+            args[1] = f"fract({args[1]})"
+            changed = True
+            parts.append(f"{fn}({', '.join(args)})")
+        else:
+            parts.append(code[m.start() : close_p + 1])
+        pos = close_p + 1
+    return "".join(parts), changed
+
+
+def _inject_vsh_eval_call(body: str) -> str:
+    """Inject `_mrtx_eval_vsh_varyings();` right at the start of fragment `void main() {`."""
+    m = re.search(r"\bvoid\s+main\s*\(\s*(?:void)?\s*\)\s*\{", body)
+    if not m:
+        return body
+    ins = m.end()
+    return body[:ins] + "\n    _mrtx_eval_vsh_varyings();\n" + body[ins:]
 
 
 def _split_top_level_args(arg_str: str) -> list[str]:
@@ -743,6 +816,9 @@ def patch_fragment_pass(
     fallback_sampler3d: bool = True,
     pack_constants: dict[str, tuple[str, str]] | None = None,
     runtime_target: str = DEFAULT_RUNTIME_TARGET,
+    vsh_rel_path: str | None = None,
+    vsh_source: str | None = None,
+    pack_files: dict[str, str] | None = None,
 ) -> PatchResult:
     """Patch a preprocessed Iris/OptiFine fragment shader into Vulkan GLSL 450."""
     warnings: list[str] = []
@@ -750,12 +826,14 @@ def patch_fragment_pass(
     unsupported_exts: list[str] = []
     compat_tags: list[str] = []
     is_compute_deferred = False
+    use_v08_ubos = runtime_target != "v0.4"
+    active_uniform_map = IRIS_UNIFORM_MAP_V08 if use_v08_ubos else IRIS_UNIFORM_MAP
 
     raw_src = expanded_source.replace("\r\n", "\n").replace("\r", "\n")
     drawbuffers = _parse_drawbuffers(raw_src)
     output_targets = [f"colortex{idx}" for idx in drawbuffers[:MAX_METAL_COLOR_ATTACHMENTS]]
     if len(drawbuffers) > 1:
-        if runtime_target in ("v0.5", "v0.6"):
+        if runtime_target in ("v0.5", "v0.6", "v0.8"):
             compat_tags.append("mrt_v05_native")
         else:
             compat_tags.append("mrt_single_attachment")
@@ -1007,7 +1085,46 @@ def patch_fragment_pass(
 
     # Upgrade legacy GLSL texture* functions, rename reserved `sampler` params,
     # and apply automatic 2D-fallback lowering for sampler3D 3D LUTs when enabled.
-    body = _rewrite_compat_samplers(body)
+    body, uses_shadow2d_cmp = _rewrite_compat_samplers(body)
+    if uses_shadow2d_cmp:
+        compat_tags.append("shadow2d_sw_compare")
+
+    # Lift matching vertex shader (.vsh) varying computations into fragment helper (v0.8+).
+    fsh_varying_names = {vn for _q, _vt, vn in kept_varyings}
+    lifted_vsh = None
+    vsh_computed_varyings: set[str] = set()
+    if use_v08_ubos and vsh_source and vsh_rel_path and pack_files is not None:
+        lifted_vsh = lift_vsh_varyings(
+            vsh_rel_path=vsh_rel_path,
+            vsh_raw_source=vsh_source,
+            pack_files=pack_files,
+            fsh_expanded_source=raw_src,
+            fsh_varying_names=fsh_varying_names,
+            option_names=set(option_by_glsl.keys()),
+        )
+        warnings.extend(lifted_vsh.warnings)
+        if lifted_vsh.computed_varyings:
+            vsh_computed_varyings = set(lifted_vsh.computed_varyings)
+            compat_tags.append("vsh_varyings_lifted")
+            if lifted_vsh.sh_loop_optimized:
+                compat_tags.append("sh_loop_3x4")
+            for u_extra in lifted_vsh.extra_uniforms:
+                if u_extra in active_uniform_map:
+                    declared_uniform_names.add(u_extra)
+            vsh_helper_lowered, vsh_uses_s2d = _rewrite_compat_samplers(lifted_vsh.helper_code)
+            if vsh_uses_s2d:
+                uses_shadow2d_cmp = True
+                if "shadow2d_sw_compare" not in compat_tags:
+                    compat_tags.append("shadow2d_sw_compare")
+            # Insert lifted helper right before `void main()`.
+            main_pos = re.search(r"\bvoid\s+main\s*\(\s*(?:void)?\s*\)\s*\{", body)
+            if main_pos:
+                body = body[: main_pos.start()] + vsh_helper_lowered + "\n\n" + body[main_pos.start() :]
+                body = _inject_vsh_eval_call(body)
+            else:
+                vsh_computed_varyings.clear()
+                lifted_vsh = None
+
     body = _rename_reserved_sampler_params(body)
     if fallback_sampler3d and (declared_sampler3d or "sampler3D" in body):
         body, did_s3d = _rewrite_sampler3d_to_2d_fallback(body, declared_sampler3d)
@@ -1101,10 +1218,13 @@ def patch_fragment_pass(
         elif vtype in _BUILTIN_VARYING_TYPES:
             seen_fallback_names.add(vname)
             default_expr = _default_for_varying(vtype, vname)
-            fallback_globals.append(f"const {vtype} {vname} = {default_expr}; // fallback varying")
-            warnings.append(
-                f"Varying '{vtype} {vname}' has no fullscreen VS counterpart; initialized to {default_expr}."
-            )
+            if vname in vsh_computed_varyings:
+                fallback_globals.append(f"{vtype} {vname} = {default_expr}; // lifted from .vsh")
+            else:
+                fallback_globals.append(f"const {vtype} {vname} = {default_expr}; // fallback varying")
+                warnings.append(
+                    f"Varying '{vtype} {vname}' has no fullscreen VS counterpart; initialized to {default_expr}."
+                )
         else:
             seen_fallback_names.add(vname)
             struct_fallback_varyings.append((vtype, vname))
@@ -1227,7 +1347,7 @@ def patch_fragment_pass(
     for idx in sorted(out_slots.keys()):
         out_decls.append(f"layout(location = {idx}) out vec4 {out_slots[idx]};")
     if any(idx > 0 for idx in out_slots):
-        if runtime_target in ("v0.5", "v0.6"):
+        if runtime_target in ("v0.5", "v0.6", "v0.8"):
             if "mrt_v05_native" not in compat_tags:
                 compat_tags.append("mrt_v05_native")
         else:
@@ -1292,12 +1412,12 @@ def patch_fragment_pass(
 
     body, _ = _replace_identifier_map(body, option_expr_map)
 
-    # Replace ONLY declared Iris built-in uniforms with MRTXFrameUniforms UBO expressions.
-    uniform_expr_map = {k: IRIS_UNIFORM_MAP[k].expr for k in declared_uniform_names if k in IRIS_UNIFORM_MAP}
+    # Replace ONLY declared Iris built-in uniforms with MRTX UBO expressions (eu/shu/u).
+    uniform_expr_map = {k: active_uniform_map[k].expr for k in declared_uniform_names if k in active_uniform_map}
     body, used_iris_uniforms = _replace_uniform_identifiers_safe(body, uniform_expr_map)
     used_fallback_uniforms: list[str] = []
     for uname in sorted(used_iris_uniforms):
-        um = IRIS_UNIFORM_MAP[uname]
+        um = active_uniform_map[uname]
         if um.is_fallback:
             used_fallback_uniforms.append(f"{uname}: {um.note}")
     for utype, uname, expr in custom_uniform_fallbacks:
@@ -1306,9 +1426,9 @@ def patch_fragment_pass(
     # Rewrite RHS of `#define ALIAS <matrix_uniform>` lines ONLY (e.g. combined_projection_matrix_inverse -> gbufferProjectionInverse).
     # Never expand short/common names like view_pixel_size that also appear as local variable names.
     long_uniform_map = {
-        k: IRIS_UNIFORM_MAP[k].expr
+        k: active_uniform_map[k].expr
         for k in declared_uniform_names
-        if k in IRIS_UNIFORM_MAP and k.startswith(("gbuffer", "shadow", "dhProjection"))
+        if k in active_uniform_map and k.startswith(("gbuffer", "shadow", "dhProjection"))
     }
     if long_uniform_map:
         body = _replace_sampler_map(body, long_uniform_map)
@@ -1344,7 +1464,9 @@ def patch_fragment_pass(
 
     for tex_slot, canon in enumerate(ordered_canons):
         tex_var = f"_mrtx_tex_{canon}"
-        is_depth0 = canon == "depthtex0"
+        # In MetalRTX v0.8.0 VV mode, depthtex0 binds MRTX_VVPostWaterDepth_R32F (texture2d<float>);
+        # in v0.4-v0.6 Standard mode, depthtex0 binds worldDepth Depth32Float_Stencil8 (depth2d<float>).
+        is_depth0 = (canon == "depthtex0") and (runtime_target != "v0.8")
         is_depth_any = canon in _DEPTH_SAMPLERS
         # Use combined sampler2D in Vulkan GLSL 450 so user-defined helper functions
         # accepting `sampler2D` (e.g. cas_filter, get_closest_fragment) compile cleanly.
@@ -1408,6 +1530,33 @@ def patch_fragment_pass(
         body = _replace_sampler_map(body, s3d_sampler_map)
     if custom_sampler_map:
         body = _replace_sampler_map(body, custom_sampler_map)
+
+    # Emulate GL_REPEAT on noisetex (MetalRTX linearSampler uses ClampToEdge).
+    if "_mrtx_tex_noisetex" in body:
+        body, did_wrap_noise = _wrap_noisetex_repeat_coords(body, "_mrtx_tex_noisetex")
+        if did_wrap_noise and "noisetex_repeat_wrap" not in compat_tags:
+            compat_tags.append("noisetex_repeat_wrap")
+
+    # Neutralize SEUS-Renewed custom shadow-pass distortion & z-compression when targeting
+    # undistorted live VV cascade-0 ortho shadow maps (DirLight@0x160).
+    if use_v08_ubos and ("shadowtex1" in used_canons or "shadowtex0" in used_canons):
+        distort_pat = re.compile(
+            r"^[ \t]*worldposition\.xy\s*\*=\s*0\.95f?\s*/\s*distortFactor\s*;",
+            re.MULTILINE,
+        )
+        zmix_pat = re.compile(
+            r"^[ \t]*worldposition\.z\s*=\s*mix\s*\(\s*worldposition\.z\s*,\s*0\.5f?\s*,\s*0\.8f?\s*\)\s*;",
+            re.MULTILINE,
+        )
+        did_linear_shadow = False
+        if distort_pat.search(body):
+            body = distort_pat.sub("// [MRTX vv_shadow_linear_ortho] skipped shadow.vsh XY distortion", body)
+            did_linear_shadow = True
+        if zmix_pat.search(body):
+            body = zmix_pat.sub("// [MRTX vv_shadow_linear_ortho] skipped shadow.vsh Z compression", body)
+            did_linear_shadow = True
+        if did_linear_shadow and "vv_shadow_linear_ortho" not in compat_tags:
+            compat_tags.append("vv_shadow_linear_ortho")
 
     # Final catch-all sweep: guarantee ZERO unbound `uniform sampler*` lines remain anywhere in body.
     final_body_lines: list[str] = []
@@ -1535,10 +1684,22 @@ def patch_fragment_pass(
         if "matid_float_tolerance" not in compat_tags:
             compat_tags.append("matid_float_tolerance")
 
+    # Determine whether [[buffer(1)]] MRTXExtendedUniforms & [[buffer(2)]] MRTXShadowUniforms are needed.
+    uses_extended_uniforms = bool(use_v08_ubos and ("mrtx_eu." in body))
+    uses_shadow_uniforms = bool(
+        use_v08_ubos
+        and (
+            ("mrtx_shu." in body)
+            or bool(declared_uniform_names & SHADOW_TRIGGER_UNIFORMS)
+            or bool(set(declared_samplers.keys()) & SHADOW_TRIGGER_SAMPLERS)
+            or bool(used_canons & SHADOW_TRIGGER_SAMPLERS)
+        )
+    )
+
     # Assemble final Vulkan GLSL 450 source.
     header_parts: list[str] = [
         "#version 450",
-        f"// Patched by MetalRTX Studio v0.5.3 (pass: {pass_name}, source GLSL: {source_version}, target: {runtime_target})",
+        f"// Patched by MetalRTX Studio v0.6.0 (pass: {pass_name}, source GLSL: {source_version}, target: {runtime_target})",
         "",
         "// Standard Iris / OptiFine built-in preprocessor macros",
         "#ifndef MC_VERSION",
@@ -1577,6 +1738,21 @@ def patch_fragment_pass(
         "",
         MRTX_FRAME_UNIFORMS_GLSL,
     ]
+    if uses_extended_uniforms:
+        header_parts.append("")
+        header_parts.append(MRTX_EXTENDED_UNIFORMS_GLSL)
+    if uses_shadow_uniforms:
+        header_parts.append("")
+        header_parts.append(MRTX_SHADOW_UNIFORMS_GLSL)
+    if lifted_vsh and lifted_vsh.extra_defines:
+        header_parts.append("")
+        for dk, dv in sorted(lifted_vsh.extra_defines.items()):
+            header_parts.append(f"#ifndef {dk}")
+            header_parts.append(f"#define {dk} {dv}")
+            header_parts.append("#endif")
+    if uses_shadow2d_cmp:
+        header_parts.append("")
+        header_parts.append(_MRTX_SHADOW2D_HELPER_GLSL)
     if tex_decls:
         header_parts.append("")
         header_parts.extend(tex_decls)
@@ -1617,6 +1793,9 @@ def patch_fragment_pass(
         unsupported_extensions=unsupported_exts,
         compatibility_tags=list(dict.fromkeys(compat_tags)),
         sampler3d_names=sorted(declared_sampler3d),
+        uses_extended_uniforms=uses_extended_uniforms,
+        uses_shadow_uniforms=uses_shadow_uniforms,
+        vsh_varyings_lifted=sorted(vsh_computed_varyings),
         is_compute_deferred=is_compute_deferred,
         warnings=warnings,
         errors=errors,

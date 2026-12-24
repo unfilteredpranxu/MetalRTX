@@ -178,7 +178,13 @@ def analyze_gbuffer_contract(
             lightmap_channels = "rg"
         if re.search(r"DecodeNormal\s*\([^)]*(?:gnormal|colortex2)", comp_clean):
             normal_slot = 2
-            normal_encoding = "octahedral"
+            # Distinguish SEUS-Renewed spheremap encoding (p = sqrt(z*8+8); n.xy/p + 0.5)
+            # from true octahedral encoding (abs(n.x)+abs(n.y)+abs(n.z)).
+            is_spheremap = bool(
+                re.search(r"normal\.z\s*\*\s*8\.0\s*\+\s*8\.0|fenc\s*=\s*enc\s*\*\s*4\.0\s*-\s*2\.0", comp_clean)
+                or re.search(r"normal\.z\s*\*\s*8\.0\s*\+\s*8\.0|fenc\s*=\s*enc\s*\*\s*4\.0\s*-\s*2\.0", gb_clean)
+            )
+            normal_encoding = "seus_spheremap" if is_spheremap else "octahedral"
         if re.search(r"GetMaterialIDs\s*\([^)]*\)\s*\{[^}]*colortex3", comp_clean, re.DOTALL) or (
             3 in frag_writes and material_slot == -1
         ):

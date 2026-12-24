@@ -15,6 +15,8 @@ FORMAT_VERSION = 1
 MAX_UNIFORM_SLOTS = 32
 MAX_CONSTANT_SLOTS = 64
 FRAME_UNIFORMS_SIZE = 368
+EXTENDED_UNIFORMS_SIZE = 592
+SHADOW_UNIFORMS_SIZE = 256
 
 SUPPORTED_PACK_TYPES = ("java_converted", "native_metal", "builtin")
 SUPPORTED_OPTION_TYPES = ("bool", "float", "int", "enum")
@@ -23,8 +25,8 @@ SUPPORTED_PIXEL_FORMATS = ("rgba16f", "bgra8")
 CANONICAL_PROFILE_ORDER = ("Potato", "Very Low", "Low", "Medium", "High", "Ultra", "Extreme")
 MAX_METAL_COLOR_ATTACHMENTS = 8
 DEFAULT_DEVICE_TARGET = "ipad_a16"
-RUNTIME_TARGETS = ("v0.6", "v0.5", "v0.4")
-DEFAULT_RUNTIME_TARGET = "v0.6"
+RUNTIME_TARGETS = ("v0.8", "v0.6", "v0.5", "v0.4")
+DEFAULT_RUNTIME_TARGET = "v0.8"
 MAX_COLOR_TEX_SLOTS = 16
 MRTX_MRT_STRUCT_NAME = "MRTXFragOut"
 
@@ -118,20 +120,90 @@ FRAME_UNIFORMS_STRUCT_FIELDS: tuple[tuple[str, str, int, int], ...] = (
     ("customParams", "float[32]", 240, 128),
 )
 
+# Exact field order, MSL type, byte offset, and byte size matching
+# metalrtx::MRTXExtendedUniforms in runtime/Sources/MetalRTX/MetalRTXShaders.h (592 bytes).
+EXTENDED_UNIFORMS_STRUCT_FIELDS: tuple[tuple[str, str, int, int], ...] = (
+    ("gbufferProjection", "float4x4", 0, 64),
+    ("gbufferProjectionInverse", "float4x4", 64, 64),
+    ("gbufferModelView", "float4x4", 128, 64),
+    ("gbufferModelViewInverse", "float4x4", 192, 64),
+    ("gbufferPreviousProjection", "float4x4", 256, 64),
+    ("gbufferPreviousModelView", "float4x4", 320, 64),
+    ("cameraPosition", "float4", 384, 16),
+    ("previousCameraPosition", "float4", 400, 16),
+    ("sunPosition", "float4", 416, 16),
+    ("moonPosition", "float4", 432, 16),
+    ("shadowLightPosition", "float4", 448, 16),
+    ("upPosition", "float4", 464, 16),
+    ("skyColor", "float4", 480, 16),
+    ("fogColor", "float4", 496, 16),
+    ("eyeBrightness", "float2", 512, 8),
+    ("eyeBrightnessSmooth", "float2", 520, 8),
+    ("viewWidth", "float", 528, 4),
+    ("viewHeight", "float", 532, 4),
+    ("aspectRatio", "float", 536, 4),
+    ("nearPlane", "float", 540, 4),
+    ("farPlane", "float", 544, 4),
+    ("worldTime", "float", 548, 4),
+    ("sunAngle", "float", 552, 4),
+    ("rainStrength", "float", 556, 4),
+    ("wetness", "float", 560, 4),
+    ("thunderStrength", "float", 564, 4),
+    ("isEyeInWater", "float", 568, 4),
+    ("nightVision", "float", 572, 4),
+    ("blindness", "float", 576, 4),
+    ("frameTimeCounter", "float", 580, 4),
+    ("frameTime", "float", 584, 4),
+    ("frameCounter", "uint", 588, 4),
+)
+
+# Exact field order, MSL type, byte offset, and byte size matching
+# metalrtx::MRTXShadowUniforms in runtime/Sources/MetalRTX/MetalRTXShaders.h (256 bytes).
+SHADOW_UNIFORMS_STRUCT_FIELDS: tuple[tuple[str, str, int, int], ...] = (
+    ("shadowModelView", "float4x4", 0, 64),
+    ("shadowModelViewInverse", "float4x4", 64, 64),
+    ("shadowProjection", "float4x4", 128, 64),
+    ("shadowProjectionInverse", "float4x4", 192, 64),
+)
+
+# Fixed sampler & buffer indices bound by executePackOnCommandBuffer in MetalRTX.mm.
+LINEAR_SAMPLER_SLOT = 0
+NEAREST_SAMPLER_SLOT = 1
+FRAME_UNIFORMS_BUFFER_SLOT = 0
+EXTENDED_UNIFORMS_BUFFER_SLOT = 1
+SHADOW_UNIFORMS_BUFFER_SLOT = 2
+
+# Uniforms/samplers that require binding [[buffer(2)]] MRTXShadowUniforms.
+SHADOW_TRIGGER_UNIFORMS: frozenset[str] = frozenset({
+    "shadowModelView",
+    "shadowModelViewInverse",
+    "shadowProjection",
+    "shadowProjectionInverse",
+})
+SHADOW_TRIGGER_SAMPLERS: frozenset[str] = frozenset({
+    "shadow",
+    "watershadow",
+    "shadowtex",
+    "shadowtex0",
+    "shadowtex1",
+    "shadowtex0HW",
+    "shadowtex1HW",
+    "shadowcolor",
+    "shadowcolor0",
+    "shadowcolor1",
+    "waterShadowColor",
+})
+
 # Runtime-provided buffers (see resolvePackInputTexture in MetalRTX.mm).
-# NOTE: depthtex0 is MTLPixelFormatDepth32Float_Stencil8 (depth2d<float>),
-# while depthtex1 is MTLPixelFormatR32Float (texture2d<float>).
+# NOTE: in VV mode depthtex0 is R32Float (texture2d<float>), while in Standard mode
+# depthtex0 is MTLPixelFormatDepth32Float_Stencil8 (depth2d<float>); depthtex1 and
+# shadowtex0/1 are always R32Float (texture2d<float>).
 RUNTIME_TEXTURES: dict[str, str] = {
     "colortex0": "texture2d<float>",
     "colortex1": "texture2d<float>",
     "depthtex0": "depth2d<float>",
     "depthtex1": "texture2d<float>",
 }
-
-# Fixed sampler indices bound by executePackOnCommandBuffer in MetalRTX.mm.
-LINEAR_SAMPLER_SLOT = 0
-NEAREST_SAMPLER_SLOT = 1
-FRAME_UNIFORMS_BUFFER_SLOT = 0
 
 # Iris/OptiFine legacy buffer name aliases -> canonical name.
 BUFFER_ALIASES: dict[str, str] = {
@@ -143,8 +215,11 @@ BUFFER_ALIASES: dict[str, str] = {
     "gaux2": "colortex5",
     "gaux3": "colortex6",
     "gaux4": "colortex7",
+    "gdepthtex": "depthtex0",
+    "depthtex": "depthtex0",
     "shadow": "shadowtex0",
     "watershadow": "shadowtex0",
+    "shadowtex": "shadowtex0",
     "shadowcolor": "shadowcolor0",
     "waterShadowColor": "shadowcolor0",
     "shadowtex0HW": "shadowtex0",
@@ -153,6 +228,8 @@ BUFFER_ALIASES: dict[str, str] = {
 
 ALL_KNOWN_SAMPLERS: tuple[str, ...] = (
     *(f"colortex{i}" for i in range(16)),
+    "depthtex",
+    "gdepthtex",
     "depthtex0",
     "depthtex1",
     "depthtex2",
@@ -162,6 +239,7 @@ ALL_KNOWN_SAMPLERS: tuple[str, ...] = (
     "noisetex",
     "shadow",
     "watershadow",
+    "shadowtex",
     "shadowcolor",
     "shadowtex0",
     "shadowtex1",
@@ -544,6 +622,54 @@ IRIS_UNIFORM_MAP: dict[str, UniformMapping] = {
     "is_first_person": UniformMapping("is_first_person", "bool", "true", is_fallback=True, note="Fallback in v0.4.3"),
 }
 
+# Live Iris/OptiFine built-in uniforms -> MRTXExtendedUniforms ([[buffer(1)]], mrtx_eu)
+# and MRTXShadowUniforms ([[buffer(2)]], mrtx_shu) for MetalRTX v0.8.0.
+IRIS_UNIFORM_MAP_V08: dict[str, UniformMapping] = {
+    **IRIS_UNIFORM_MAP,
+    "viewWidth": UniformMapping("viewWidth", "float", "mrtx_eu.viewWidth"),
+    "viewHeight": UniformMapping("viewHeight", "float", "mrtx_eu.viewHeight"),
+    "aspectRatio": UniformMapping("aspectRatio", "float", "mrtx_eu.aspectRatio"),
+    "frameTimeCounter": UniformMapping("frameTimeCounter", "float", "mrtx_eu.frameTimeCounter"),
+    "frameCounter": UniformMapping("frameCounter", "int", "int(mrtx_eu.frameCounter)"),
+    "frameTime": UniformMapping("frameTime", "float", "mrtx_eu.frameTime"),
+    "near": UniformMapping("near", "float", "mrtx_eu.nearPlane"),
+    "far": UniformMapping("far", "float", "mrtx_eu.farPlane"),
+    "gbufferProjection": UniformMapping("gbufferProjection", "mat4", "mrtx_eu.gbufferProjection"),
+    "gbufferProjectionInverse": UniformMapping("gbufferProjectionInverse", "mat4", "mrtx_eu.gbufferProjectionInverse"),
+    "gbufferPreviousProjection": UniformMapping("gbufferPreviousProjection", "mat4", "mrtx_eu.gbufferPreviousProjection"),
+    "gbufferModelView": UniformMapping("gbufferModelView", "mat4", "mrtx_eu.gbufferModelView"),
+    "gbufferModelViewInverse": UniformMapping("gbufferModelViewInverse", "mat4", "mrtx_eu.gbufferModelViewInverse"),
+    "gbufferPreviousModelView": UniformMapping("gbufferPreviousModelView", "mat4", "mrtx_eu.gbufferPreviousModelView"),
+    "shadowProjection": UniformMapping("shadowProjection", "mat4", "mrtx_shu.shadowProjection"),
+    "shadowProjectionInverse": UniformMapping("shadowProjectionInverse", "mat4", "mrtx_shu.shadowProjectionInverse"),
+    "shadowModelView": UniformMapping("shadowModelView", "mat4", "mrtx_shu.shadowModelView"),
+    "shadowModelViewInverse": UniformMapping("shadowModelViewInverse", "mat4", "mrtx_shu.shadowModelViewInverse"),
+    "sunPosition": UniformMapping("sunPosition", "vec3", "mrtx_eu.sunPosition.xyz"),
+    "moonPosition": UniformMapping("moonPosition", "vec3", "mrtx_eu.moonPosition.xyz"),
+    "shadowLightPosition": UniformMapping("shadowLightPosition", "vec3", "mrtx_eu.shadowLightPosition.xyz"),
+    "upPosition": UniformMapping("upPosition", "vec3", "mrtx_eu.upPosition.xyz"),
+    "cameraPosition": UniformMapping("cameraPosition", "vec3", "mrtx_eu.cameraPosition.xyz"),
+    "previousCameraPosition": UniformMapping("previousCameraPosition", "vec3", "mrtx_eu.previousCameraPosition.xyz"),
+    "cameraPositionInt": UniformMapping("cameraPositionInt", "ivec3", "ivec3(floor(mrtx_eu.cameraPosition.xyz))"),
+    "cameraPositionFract": UniformMapping("cameraPositionFract", "vec3", "fract(mrtx_eu.cameraPosition.xyz)"),
+    "previousCameraPositionInt": UniformMapping("previousCameraPositionInt", "ivec3", "ivec3(floor(mrtx_eu.previousCameraPosition.xyz))"),
+    "previousCameraPositionFract": UniformMapping("previousCameraPositionFract", "vec3", "fract(mrtx_eu.previousCameraPosition.xyz)"),
+    "eyeAltitude": UniformMapping("eyeAltitude", "float", "mrtx_eu.cameraPosition.y"),
+    "worldTime": UniformMapping("worldTime", "int", "int(mrtx_eu.worldTime)"),
+    "sunAngle": UniformMapping("sunAngle", "float", "mrtx_eu.sunAngle"),
+    "shadowAngle": UniformMapping("shadowAngle", "float", "(mrtx_eu.sunAngle < 0.5 ? mrtx_eu.sunAngle : mrtx_eu.sunAngle - 0.5)"),
+    "rainStrength": UniformMapping("rainStrength", "float", "mrtx_eu.rainStrength"),
+    "thunderStrength": UniformMapping("thunderStrength", "float", "mrtx_eu.thunderStrength"),
+    "wetness": UniformMapping("wetness", "float", "mrtx_eu.wetness"),
+    "isEyeInWater": UniformMapping("isEyeInWater", "int", "int(mrtx_eu.isEyeInWater)"),
+    "blindness": UniformMapping("blindness", "float", "mrtx_eu.blindness"),
+    "nightVision": UniformMapping("nightVision", "float", "mrtx_eu.nightVision"),
+    "eyeBrightness": UniformMapping("eyeBrightness", "ivec2", "ivec2(mrtx_eu.eyeBrightness)"),
+    "eyeBrightnessSmooth": UniformMapping("eyeBrightnessSmooth", "ivec2", "ivec2(mrtx_eu.eyeBrightnessSmooth)"),
+    "skyColor": UniformMapping("skyColor", "vec3", "mrtx_eu.skyColor.rgb"),
+    "fogColor": UniformMapping("fogColor", "vec3", "mrtx_eu.fogColor.rgb"),
+}
+
 # Exact MSL struct matching MetalRTXShaders.h (368 bytes) & MRTXPackManager.mm.
 MRTX_FRAME_UNIFORMS_MSL = """struct MRTXFrameUniforms {
     float2 resolution;
@@ -562,6 +688,50 @@ MRTX_FRAME_UNIFORMS_MSL = """struct MRTXFrameUniforms {
     float4 cameraPosition;
     float4 sunDirection;
     float customParams[32];
+};"""
+
+# Exact MSL struct matching MetalRTXShaders.h (592 bytes) bound at [[buffer(1)]].
+MRTX_EXTENDED_UNIFORMS_MSL = """struct MRTXExtendedUniforms {
+    float4x4 gbufferProjection;
+    float4x4 gbufferProjectionInverse;
+    float4x4 gbufferModelView;
+    float4x4 gbufferModelViewInverse;
+    float4x4 gbufferPreviousProjection;
+    float4x4 gbufferPreviousModelView;
+    float4 cameraPosition;
+    float4 previousCameraPosition;
+    float4 sunPosition;
+    float4 moonPosition;
+    float4 shadowLightPosition;
+    float4 upPosition;
+    float4 skyColor;
+    float4 fogColor;
+    float2 eyeBrightness;
+    float2 eyeBrightnessSmooth;
+    float viewWidth;
+    float viewHeight;
+    float aspectRatio;
+    float nearPlane;
+    float farPlane;
+    float worldTime;
+    float sunAngle;
+    float rainStrength;
+    float wetness;
+    float thunderStrength;
+    float isEyeInWater;
+    float nightVision;
+    float blindness;
+    float frameTimeCounter;
+    float frameTime;
+    uint frameCounter;
+};"""
+
+# Exact MSL struct matching MetalRTXShaders.h (256 bytes) bound at [[buffer(2)]].
+MRTX_SHADOW_UNIFORMS_MSL = """struct MRTXShadowUniforms {
+    float4x4 shadowModelView;
+    float4x4 shadowModelViewInverse;
+    float4x4 shadowProjection;
+    float4x4 shadowProjectionInverse;
 };"""
 
 # Exact fullscreen vertex shader matching MRTXPackManager.mm.
@@ -604,6 +774,50 @@ MRTX_FRAME_UNIFORMS_GLSL = """layout(std140, set = 0, binding = 0) uniform MRTXF
     vec4 customParamsVec[8];
 } mrtx_u;"""
 
+# GLSL 450 std140 mirror of MRTXExtendedUniforms (592 bytes) at binding = 1.
+MRTX_EXTENDED_UNIFORMS_GLSL = """layout(std140, set = 0, binding = 1) uniform MRTXExtendedUniforms {
+    mat4 gbufferProjection;
+    mat4 gbufferProjectionInverse;
+    mat4 gbufferModelView;
+    mat4 gbufferModelViewInverse;
+    mat4 gbufferPreviousProjection;
+    mat4 gbufferPreviousModelView;
+    vec4 cameraPosition;
+    vec4 previousCameraPosition;
+    vec4 sunPosition;
+    vec4 moonPosition;
+    vec4 shadowLightPosition;
+    vec4 upPosition;
+    vec4 skyColor;
+    vec4 fogColor;
+    vec2 eyeBrightness;
+    vec2 eyeBrightnessSmooth;
+    float viewWidth;
+    float viewHeight;
+    float aspectRatio;
+    float nearPlane;
+    float farPlane;
+    float worldTime;
+    float sunAngle;
+    float rainStrength;
+    float wetness;
+    float thunderStrength;
+    float isEyeInWater;
+    float nightVision;
+    float blindness;
+    float frameTimeCounter;
+    float frameTime;
+    uint frameCounter;
+} mrtx_eu;"""
+
+# GLSL 450 std140 mirror of MRTXShadowUniforms (256 bytes) at binding = 2.
+MRTX_SHADOW_UNIFORMS_GLSL = """layout(std140, set = 0, binding = 2) uniform MRTXShadowUniforms {
+    mat4 shadowModelView;
+    mat4 shadowModelViewInverse;
+    mat4 shadowProjection;
+    mat4 shadowProjectionInverse;
+} mrtx_shu;"""
+
 # Desktop-only MSL tokens forbidden for iOS/iPadOS Apple Silicon packs.
 FORBIDDEN_MSL_PATTERNS: tuple[tuple[str, str], ...] = (
     (r"\bdepth2d_ms\b", "depth2d_ms is not supported for MetalRTX post-process passes"),
@@ -621,7 +835,10 @@ FORBIDDEN_GLSL_LEFTOVERS: tuple[tuple[str, str], ...] = (
     (r"\btexture2D\s*\(", "Unresolved GLSL texture2D()"),
     (r"\btexture2DLod\s*\(", "Unresolved GLSL texture2DLod()"),
     (r"\btexture2DGradARB\s*\(", "Unresolved GLSL texture2DGradARB()"),
+    (r"\bshadow2D\s*\(", "Unresolved GLSL shadow2D()"),
     (r"\bvarying\s+", "Unresolved GLSL varying declaration"),
     (r"\battribute\s+", "Unresolved GLSL attribute declaration"),
     (r"\buniform\s+sampler2D\b", "Unresolved GLSL uniform sampler2D"),
+    (r"\bvec[234]\b", "Unresolved GLSL vec2/vec3/vec4 type"),
+    (r"\bmat[234]\b", "Unresolved GLSL mat2/mat3/mat4 type"),
 )
