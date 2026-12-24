@@ -21,8 +21,9 @@ typedef struct MetalRTXSettingsSnapshot {
     int timeOverride;         // 0=Auto, 1=Noon, 2=Sunset, 3=Night
     float packExposureGain;   // 0.01 - 2.50 (default 1.00, converted .mclpack packs)
     BOOL packSoftTonemap;     // default YES (ACES shoulder / log rolloff for HDR converted packs)
-    BOOL ssShadowsEnabled;    // default NO (half-res screen-space directional contact shadows)
-    int dimensionOverride;    // 0=Auto, 1=Overworld, 2=Nether, 3=End
+    BOOL ssShadowsEnabled;       // default NO (half-res screen-space directional contact shadows)
+    int dimensionOverride;       // 0=Auto, 1=Overworld, 2=Nether, 3=End
+    BOOL vvShadowBridgeEnabled;  // default NO (experimental VV cascade 0 shadowtex0/1 binding)
 } MetalRTXSettingsSnapshot;
 
 typedef void (*MetalRTXDumpCallback)(void);
@@ -34,10 +35,13 @@ void MetalRTXMenuLoadSettings(void);
 /// Snapshot current settings (lock-protected, safe from render thread).
 MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void);
 
-/// Install the draggable "MRTX · FPS" pill and lightweight v0.6.2 panel.
+/// Install the draggable "MRTX · FPS [Standard/VV Active]" pill and lightweight v0.7.0 panel.
 void MetalRTXMenuInstallWithRetry(int remainingAttempts,
                                   MetalRTXDumpCallback dumpCallback,
                                   MetalRTXDeviceCallback deviceCallback);
+
+/// Update whether the current frame is using Vibrant Visuals G-buffer bridge vs Standard mode.
+void MetalRTXMenuSetVVActive(BOOL vvActive);
 
 /// Auto-apply a pack's recommended exposure/tonemap on first selection (thread-safe).
 void MetalRTXMenuApplyPackDefaults(NSString *packId, float exposure, BOOL softTonemap);

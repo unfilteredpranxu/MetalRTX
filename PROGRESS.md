@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 3 — `MetalRTX v0.6.2` + `MetalRTX Studio v0.5.2` (Complementary AF error + `composite5`/`deferred1` full-screen fix, SEUS-Renewed `matID=1`/`matid_float_tolerance` terrain fix, read-only 1-frame `[VV_GBUF_PROBE]`)
-- **Last updated:** 2026-12-24 (Prompt 023 — `Studio v0.5.2` + `MetalRTX v0.6.2`: `20/20` tests OK in `38.344s`, 5-pack sweep `0` errors / `0` regressions with `Complementary` `5→7` & `SEUS-Renewed` `8/8`, runtime audit `0` errors, `PP=48/Frame=368/Ext=592/Synth=64`)
+- **Active phase:** Phase 3 — `MetalRTX v0.7.0` + `MetalRTX Studio v0.5.3` (optional VV G-buffer & shadow bridge + `C0` histogram / P38 `fragBuf[0]` dump + `[VV Active]`/`[Standard]` pill; Photon VL quadrant & `clouds.png`, Complementary bloom clamp/outlier, SEUS-Renewed unit sun dir fixes)
+- **Last updated:** 2026-12-24 (Prompt 024 — `Studio v0.5.3` + `MetalRTX v0.7.0`: `21/21` tests OK in `41.013s`, 5-pack sweep `0` errors / `0` regressions, runtime static audit `0` errors, `PP=48/Frame=368/Ext=592/Synth=64`; local `v0.7.0` dylib build awaits CI — Pond OS lacks `swift`/`xtool`/`xcrun`)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -321,7 +321,18 @@
 - [x] **Read-Only `[VV_GBUF_PROBE]` (`MetalRTX.mm`):** zero-dependency 1-frame diagnostic probe sampling `16×12` pixels via `3 KB` staging `MTLBuffer`s for `C0 (RGBA16Uint hex)`, `C1 (RGBA8Unorm)`, `C2 (RGBA16Float)`, `OpaqueDepth` vs `PostWaterDepth`, and `ShadowCascade0 (2048×2048 Depth32Float)` — safely skips `Memoryless`/non-`Store`, logs `mode=Standard (no deferred G-Buffer)` on Standard/Fancy
 - [x] Verification: `ABI: PP=48 Frame=368 Ext=592 Synth=64`, `vvHalfToFloat` OK, audit `0` errors (`6` runtime files + zero stale `v0.6.1`/`0.5.1`), **`20/20` tests OK** (`38.344s`), final 5-pack sweep **`0` failures / `0` validator errors / `0` regressions** (`Complementary` `7`, `SEUS-Renewed` `8/8`, `SEUS-v11` `3`, `MakeUp` `5`, `photon-src` `26`)
 - [x] Write handoff log `docs/agent_logs/2026-12-24_023_v062_comp_seus_fixes_and_vv_gbuf_probe.md`
-- [ ] Push `main`, re-convert packs with `Studio v0.5.2` (`--runtime-target v0.6`), inject `build/MetalRTX-v0.6.2.ipa`, and test on iPad A16
+- [x] Push `main`, re-convert packs with `Studio v0.5.2` (`--runtime-target v0.6`), inject `build/MetalRTX-v0.6.2.ipa`, and test on iPad A16 — confirmed `6/6` packs `0 NaN / 0 Inf / 0 skipped`, captured VV `metal_frame_dump.json` + `[VV_GBUF_PROBE]`, and isolated Photon quadrant split/`clouds.png`, Complementary bloom `3.52` black-sky/speckles, and SEUS-Renewed giant sun disc (fixed in Prompt 024)
+
+### Prompt 024 — `MetalRTX v0.7.0` & `Studio v0.5.3` (Optional VV Bridge + 3-Pack Root-Cause Fixes)
+
+- [x] **Photon (`glsl_patcher.py`, `pipeline.py`, `MRTXPackManager.mm`):** replaced half-res `colortex6_deferred3` AO read in `composite1` (`fog_transmittance`/`fog_scattering`) with identity `vec3(1.0)`/`vec3(0.0)` (`vl_fog_identity_fallback` matching `(?:_mrtx_tex_)?colortex[67]`), tagged `minecraft:` `clouds.png` as `source_type: "minecraft_builtin"` + `BUILTIN_FALLBACK` (eliminated `MISSING` log noise), and confirmed trailing `colortex0` slots are harmless `_mrtx_unused_tex_*`
+- [x] **Complementary (`properties_parser.py`, `glsl_patcher.py`):** stripped `BLOOM_STRENGTH` `10.00` Easter-egg outlier (`max` `10.00 → 0.32`) and clamped `mix(color, blur, clamp(bloomStrength, 0.0, 1.0))` (`bloom_mix_clamped`) to kill negative-extrapolation black sky and neon cyan/yellow speckles
+- [x] **SEUS-Renewed (`glsl_patcher.py`):** fixed `_default_for_varying()` so direction `vec3` varyings (`worldSunVector`, `sunVector`, `lightVector`, `worldLightVector`) emit unit-length `vec3(0.3809, 0.8020, 0.4611)` instead of RGB color `(1.0, 0.94, 0.86)` (`|v|=1.617`, which caused the 104° grey sky disc in `RenderSunDisc`)
+- [x] **Optional VV Bridge (`MetalRTX.mm`, `MetalRTXShaders.h`, `MetalRTXMenu.{h,mm}`):** preserved Standard mode untouched; added opportunistic VV G-buffer capture (`C0/C1/C2`, `VV_OpaqueDepth` P10, `VV_PostWaterDepth` P12, cached `MRTX_VVShadowCascade0_2DView` from P38 `fragTex[8]`), `mrtx_vv_gbuffer_bridge_frag` (unlit `C1`, world→view `C2` via 48 B `mvRows`, real water depth split), `VV Shadow Bridge` toggle (default `NO`), `[VV Active]` / `[Standard]` pill badge, and one-shot `VV_Gbuf_C0_Hist` + `VV_P38_FragBuf0` (64 floats) probe dumps
+- [x] Verification: `ABI: PP=48 Frame=368 Ext=592 Synth=64`, audit `0` errors (`6` runtime files + zero stale `v0.6.2`/`0.5.2`), **`21/21` tests OK** (`41.013s`), 5-pack sweep **`0` failures / `0` validator errors / `0` regressions** (`Complementary` `7`, `SEUS-Renewed` `8/8`, `SEUS-v11` `3`, `MakeUp` `5`, `photon-src` `26`)
+- [x] Local toolchain check: Pond OS has no `swift`, `xtool`, or `xcrun` (`build/MetalRTX.dylib` is still `642K` `arm64` from `ci_v062`); `v0.7.0` `.dylib` build awaits CI (`macos-15-intel`)
+- [x] Write handoff log `docs/agent_logs/2026-12-24_024_v070_vv_bridge_and_3pack_fixes.md`
+- [ ] Push `main` to build `MetalRTX.dylib` `v0.7.0`, re-convert packs with `Studio v0.5.3`, and test Standard + Vibrant Visuals + `Dump Frame` on iPad A16
 
 - [ ] Frame graph core with strict memoryless (`MTLStorageModeMemoryless`) vs private (`MTLStorageModePrivate`) texture policy
 - [ ] G-buffer pass
@@ -356,6 +367,7 @@
 
 ## Exact Next Step
 
-**Review & push `main` to build `MetalRTX v0.6.2` and verify Complementary, SEUS-Renewed & `[VV_GBUF_PROBE]` on iPad A16:**
-1. After review, run `git push origin main` — `build-runtime` builds `MetalRTX.dylib` **`v0.6.2`** and `verify-studio-tests` runs `20/20` tests on `ubuntu-latest`.
-2. Re-convert `ComplementaryReimagined_r5.10.1.zip` and `SEUS-Renewed-v1.0.1.zip` (plus remaining packs) with **`Studio v0.5.2`** (`--runtime-target v0.6`), inject `build/MetalRTX-v0.6.2.ipa`, transfer via **LocalSend → LiveContainer**, and confirm full-screen Complementary (no AF error), real SEUS-Renewed 3D terrain, and `[VV_GBUF_PROBE]` output in `Documents/metalrtx_session_log.txt`.
+**Review & push `main` to build `MetalRTX v0.7.0` and test Standard + VV modes on iPad A16:**
+1. Run `git push origin main` — `build-runtime` builds `MetalRTX.dylib` **`v0.7.0`** on `macos-15-intel` and `verify-studio-tests` runs `21/21` tests on `ubuntu-latest`.
+2. Re-convert `ComplementaryReimagined_r5.10.1.zip`, `SEUS-Renewed-v1.0.1.zip`, and `photon-src` with **`Studio v0.5.3`** (`--runtime-target v0.6`), inject `build/MetalRTX-v0.7.0.ipa`, transfer via **LocalSend → LiveContainer**.
+3. Test Standard mode (`[Standard]` pill, Photon quadrant fix, Complementary bloom max `0.32`, SEUS-Renewed normal sun disc) and Vibrant Visuals + `Dump Frame` (`[VV Active]` pill, `VV_Gbuf_C0_Hist`, and `VV_P38_FragBuf0` for `v0.7.1` bitfield/shadow-matrix alignment).

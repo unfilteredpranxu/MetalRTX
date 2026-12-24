@@ -490,7 +490,7 @@ class EndToEndConversionTests(unittest.TestCase):
             self.assertTrue(res.success, f"{zp.name} failed: {res.validation.errors} / {res.report['passes']}")
             self.assertEqual(res.validation.error_count if hasattr(res.validation, "error_count") else len(res.validation.errors), 0)
             self.assertEqual(res.manifest["device_target"]["id"], target)
-            self.assertEqual(res.report["studio_version"], "0.5.2")
+            self.assertEqual(res.report["studio_version"], "0.5.3")
             self.assertEqual(res.manifest["runtime_target"], "v0.6")
             self.assertIn("gbufferContract", res.manifest)
 
@@ -819,7 +819,7 @@ class EndToEndConversionTests(unittest.TestCase):
         )
         res = convert_pack(pack_root, self.tmpdir / "out_fp16_mrt", make_zip=False, runtime_target="v0.6")
         self.assertTrue(res.success, f"Conversion failed: {res.validation.errors}")
-        self.assertEqual(res.report["studio_version"], "0.5.2")
+        self.assertEqual(res.report["studio_version"], "0.5.3")
         msl = (Path(res.output_dir) / "shaders" / "composite.metal").read_text(encoding="utf-8")
         for token in (
             "as_type<uint4>",
@@ -856,7 +856,7 @@ class EndToEndConversionTests(unittest.TestCase):
         )
         res_c = convert_pack(comp, self.tmpdir / "out_comp_v052", make_zip=False, runtime_target="v0.6")
         self.assertTrue(res_c.success, f"comp v052 errors: {res_c.validation.errors} / {res_c.report['passes']}")
-        self.assertEqual(res_c.report["studio_version"], "0.5.2")
+        self.assertEqual(res_c.report["studio_version"], "0.5.3")
         self.assertEqual(res_c.report["passes"][0]["status"], "converted")
 
         # 2. SEUS-Renewed-style: `if (matID == ID)` rewritten to float-tolerance check.
@@ -884,6 +884,89 @@ class EndToEndConversionTests(unittest.TestCase):
         self.assertIn("matid_float_tolerance", res_s.report["passes"][0]["compatibility_tags"])
         sr_msl = (Path(res_s.output_dir) / "shaders" / "final.metal").read_text(encoding="utf-8")
         self.assertIn("0.5", sr_msl)
+
+    def test_v053_seus_sun_dir_comp_bloom_clamp_and_photon_vl_fallback(self) -> None:
+        from studio.converter.glsl_patcher import patch_fragment_pass
+
+        # 1. SEUS-Renewed style: direction varyings must be unit-length, never RGB colors.
+        p_sun = patch_fragment_pass(
+            pass_name="composite2",
+            expanded_source=(
+                "#version 120\n"
+                "uniform sampler2D colortex0;\n"
+                "varying vec4 texcoord;\n"
+                "varying vec3 worldSunVector;\n"
+                "varying vec3 lightVector;\n"
+                "varying vec3 colorSunlight;\n"
+                "void main() {\n"
+                "    float d = dot(normalize(vec3(texcoord.xy, 1.0)), worldSunVector) + dot(lightVector, vec3(0.0, 1.0, 0.0));\n"
+                "    gl_FragColor = vec4(colorSunlight * d, 1.0);\n"
+                "}\n"
+            ),
+            option_by_glsl={},
+            prior_buffer_outputs={},
+            runtime_target="v0.6",
+        )
+        self.assertIn("const vec3 worldSunVector = vec3(0.3809, 0.8020, 0.4611);", p_sun.glsl_source)
+        self.assertIn("const vec3 lightVector = vec3(0.3809, 0.8020, 0.4611);", p_sun.glsl_source)
+        self.assertIn("const vec3 colorSunlight = vec3(1.0, 0.94, 0.86);", p_sun.glsl_source)
+
+        # 2. Complementary style: BLOOM_STRENGTH 10.00 outlier stripped + mix clamped to [0, 1].
+        comp = self.tmpdir / "comp_v053"
+        (comp / "shaders").mkdir(parents=True)
+        (comp / "shaders" / "shaders.properties").write_text(
+            "texture.deferred.depthtex2 = minecraft:textures/environment/clouds.png\n",
+            encoding="utf-8",
+        )
+        (comp / "shaders" / "final.fsh").write_text(
+            "#version 130\n"
+            "#define BLOOM_STRENGTH 0.12 //[0.027 0.06 0.12 0.32 10.00]\n"
+            "uniform sampler2D colortex0;\n"
+            "in vec2 texcoord;\n"
+            "void main() {\n"
+            "    vec3 color = texture2D(colortex0, texcoord).rgb;\n"
+            "    vec3 blur = color * 0.5;\n"
+            "    float bloomStrength = BLOOM_STRENGTH;\n"
+            "    color = mix(color, blur, bloomStrength);\n"
+            "    gl_FragColor = vec4(color, 1.0);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        res_c = convert_pack(comp, self.tmpdir / "out_comp_v053", make_zip=False, runtime_target="v0.6")
+        self.assertTrue(res_c.success, f"comp v053 failed: {res_c.validation.errors}")
+        self.assertEqual(res_c.report["studio_version"], "0.5.3")
+        self.assertIn("bloom_mix_clamped", res_c.report["passes"][0]["compatibility_tags"])
+        bloom_opts = [o for o in res_c.manifest["options"] if "bloom_strength" in o["id"].lower()]
+        if bloom_opts:
+            self.assertLessEqual(bloom_opts[0]["max"], 1.0)
+        mc_luts = [l for l in res_c.manifest["luts"] if str(l.get("path", "")).startswith("minecraft:")]
+        self.assertEqual(len(mc_luts), 1)
+        self.assertEqual(mc_luts[0].get("source_type"), "minecraft_builtin")
+
+        # 3. Photon style: composite1 reading colortex6_deferred3 replaces fog_transmittance with vec3(1.0).
+        p_ph = patch_fragment_pass(
+            pass_name="composite1",
+            expanded_source=(
+                "#version 330\n"
+                "uniform sampler2D colortex0;\n"
+                "uniform sampler2D colortex6;\n"
+                "uniform sampler2D colortex7;\n"
+                "in vec2 uv;\n"
+                "vec4 smooth_filter(sampler2D s, vec2 c) { return texture(s, c); }\n"
+                "out vec4 fragColor;\n"
+                "void main() {\n"
+                "    vec3 fog_transmittance = smooth_filter(colortex6, uv).rgb;\n"
+                "    vec3 fog_scattering = smooth_filter(colortex7, uv).rgb;\n"
+                "    fragColor = vec4(texture(colortex0, uv).rgb * fog_transmittance + fog_scattering, 1.0);\n"
+                "}\n"
+            ),
+            option_by_glsl={},
+            runtime_target="v0.6",
+            prior_buffer_outputs={"colortex6": "colortex6_deferred3"},
+        )
+        self.assertIn("vl_fog_identity_fallback", p_ph.compatibility_tags)
+        self.assertIn("vec3 fog_transmittance = vec3(1.0);", p_ph.glsl_source)
+        self.assertIn("vec3 fog_scattering = vec3(0.0);", p_ph.glsl_source)
 
 
 class WebServerTests(unittest.TestCase):
@@ -913,7 +996,7 @@ class WebServerTests(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             health = json.loads(resp.read().decode("utf-8"))
             self.assertTrue(health["toolchain"]["ready"])
-            self.assertEqual(health["studio_version"], "0.5.2")
+            self.assertEqual(health["studio_version"], "0.5.3")
             self.assertIn("glslang_version", health["toolchain"])
             self.assertEqual(len(health["device_targets"]), 3)
             self.assertEqual(health["runtime_targets"], ["v0.6", "v0.5", "v0.4"])

@@ -772,10 +772,16 @@ def build_pack_config(
         if ro.glsl_type == "float":
             if ro.allowed_raw:
                 nums = [float(a.rstrip("fF")) for a in ro.allowed_raw]
+                default_val = float(ro.default_raw)
+                # Strip extreme Easter-egg outliers (e.g. Complementary BLOOM_STRENGTH 10.00 above 0.32)
+                # so mix(color, blur, bloomStrength) stays safely within [0, 1].
+                if "BLOOM" in name.upper() and "STRENGTH" in name.upper() and default_val <= 1.0:
+                    safe_nums = [n for n in nums if n <= 1.0]
+                    if len(safe_nums) >= 2:
+                        nums = safe_nums
                 min_val = min(nums)
                 max_val = max(nums)
                 step_val = _compute_step(nums)
-                default_val = float(ro.default_raw)
             else:
                 dv = float(ro.default_raw)
                 min_val = 0.0 if dv >= 0 else round(dv * 2.0, 4)

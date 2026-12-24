@@ -1,4 +1,4 @@
-// MetalRTXMenu.mm — Lightweight v0.6.2 iOS/iPadOS UI for MetalRTX.
+// MetalRTXMenu.mm — Lightweight v0.7.0 iOS/iPadOS UI for MetalRTX.
 // Plain UIKit controls only (zero blur views, zero system popup menus),
 // draggable "MRTX · FPS" capsule pill, inline collapsible pack switcher,
 // horizontally scrollable profile bar, live v0.5 telemetry footer,
@@ -12,8 +12,8 @@
 #import <UIKit/UIKit.h>
 #import <os/lock.h>
 
-static NSString *const kMRTXVersionBanner = @"MetalRTX v0.6.2";
-static NSString *const kMRTXVersionBadge  = @"v0.6.2";
+static NSString *const kMRTXVersionBanner = @"MetalRTX v0.7.0";
+static NSString *const kMRTXVersionBadge  = @"v0.7.0";
 
 static os_unfair_lock g_settingsLock = OS_UNFAIR_LOCK_INIT;
 static MetalRTXSettingsSnapshot g_settings = {
@@ -30,7 +30,8 @@ static MetalRTXSettingsSnapshot g_settings = {
     1.00f, // packExposureGain
     YES,   // packSoftTonemap
     NO,    // ssShadowsEnabled (default OFF for java_converted packs; toggleable in Performance tab)
-    0      // dimensionOverride (Auto)
+    0,     // dimensionOverride (Auto)
+    NO     // vvShadowBridgeEnabled (default OFF until P38 shadow matrix offset verified)
 };
 static BOOL g_settingsLoaded = NO;
 static MetalRTXDumpCallback g_dumpCallback = nullptr;
@@ -39,6 +40,7 @@ static MetalRTXDeviceCallback g_deviceCallback = nullptr;
 static os_unfair_lock g_fpsLock = OS_UNFAIR_LOCK_INIT;
 static double g_fpsWindowStart = 0.0;
 static int g_fpsFrameCount = 0;
+static BOOL g_vvModeActive = NO;
 
 static NSString *const kKeyDefaultsVersion   = @"com.metalrtx.defaultsVersion";
 static const NSInteger kCurrentDefaultsVer   = 2;
@@ -57,6 +59,7 @@ static NSString *const kKeyPackSoftTonemap   = @"com.metalrtx.packSoftTonemap";
 static NSString *const kKeySSShadowsEnabled  = @"com.metalrtx.ssShadowsEnabled";
 static NSString *const kKeyV061SSDefaulted   = @"com.metalrtx.v061SSDefaulted";
 static NSString *const kKeyDimensionOverride = @"com.metalrtx.dimensionOverride";
+static NSString *const kKeyVVShadowBridge    = @"com.metalrtx.vvShadowBridgeEnabled";
 
 static inline float clampf(float v, float lo, float hi) {
     if (v < lo) return lo;
@@ -109,6 +112,7 @@ static void saveSettingsLocked(const MetalRTXSettingsSnapshot *s) {
     [ud setBool:s->ssShadowsEnabled forKey:kKeySSShadowsEnabled];
     [ud setBool:YES forKey:kKeyV061SSDefaulted];
     [ud setInteger:s->dimensionOverride forKey:kKeyDimensionOverride];
+    [ud setBool:s->vvShadowBridgeEnabled forKey:kKeyVVShadowBridge];
 }
 
 static MetalRTXSettingsSnapshot defaultSettingsSnapshot(void) {
@@ -126,7 +130,8 @@ static MetalRTXSettingsSnapshot defaultSettingsSnapshot(void) {
         1.00f, // packExposureGain
         YES,   // packSoftTonemap
         NO,    // ssShadowsEnabled (default OFF for java_converted packs)
-        0      // dimensionOverride (Auto)
+        0,     // dimensionOverride (Auto)
+        NO     // vvShadowBridgeEnabled (default OFF)
     };
     return d;
 }
@@ -179,6 +184,9 @@ extern "C" void MetalRTXMenuLoadSettings(void) {
                 if ([ud objectForKey:kKeyDimensionOverride]) {
                     NSInteger dO = [ud integerForKey:kKeyDimensionOverride];
                     g_settings.dimensionOverride = (dO >= 0 && dO <= 3) ? (int)dO : 0;
+                }
+                if ([ud objectForKey:kKeyVVShadowBridge]) {
+                    g_settings.vvShadowBridgeEnabled = [ud boolForKey:kKeyVVShadowBridge];
                 }
             }
         }
@@ -242,6 +250,7 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
 @property (nonatomic, weak) UILabel *packExposureValueLabel;
 @property (nonatomic, weak) UISwitch *packSoftTonemapSwitch;
 @property (nonatomic, weak) UISwitch *ssShadowsSwitch;
+@property (nonatomic, weak) UISwitch *vvShadowSwitch;
 @property (nonatomic, weak) UISegmentedControl *dimensionControl;
 @property (nonatomic, weak) UIButton *dumpButton;
 
@@ -889,8 +898,8 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     fpsDot.layer.cornerRadius = 3.5;
     fpsDot.backgroundColor = [UIColor colorWithWhite:0.58 alpha:1.0];
 
-    UILabel *pillLbl = [self makeLabel:@"MRTX · --"
-                                  font:[UIFont monospacedDigitSystemFontOfSize:12.0 weight:UIFontWeightSemibold]
+    UILabel *pillLbl = [self makeLabel:@"MRTX · -- [Standard]"
+                                  font:[UIFont monospacedDigitSystemFontOfSize:11.5 weight:UIFontWeightSemibold]
                                  color:[UIColor colorWithWhite:0.96 alpha:1.0]];
     pillLbl.userInteractionEnabled = NO;
     pillLbl.textAlignment = NSTextAlignmentCenter;
@@ -1333,6 +1342,16 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
                                                    outSwitch:&ssSw]];
     self.ssShadowsSwitch = ssSw;
 
+    UISwitch *vvSw = nil;
+    [perfTab addArrangedSubview:[self makeSwitchRowWithTitle:@"VV Shadow Bridge"
+                                                    subtitle:@"Bind VV cascade 0 (experimental)"
+                                                        isOn:s.vvShadowBridgeEnabled
+                                                       scale:0.80
+                                                      action:@selector(onVVShadowBridgeChanged:)
+                                                         tag:0
+                                                   outSwitch:&vvSw]];
+    self.vvShadowSwitch = vvSw;
+
     UIView *dimSection = [[UIView alloc] init];
     dimSection.translatesAutoresizingMaskIntoConstraints = NO;
     UILabel *dimLbl = [self makeLabel:@"Dimension Override"
@@ -1661,6 +1680,13 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     os_unfair_lock_unlock(&g_settingsLock);
 }
 
+- (void)onVVShadowBridgeChanged:(UISwitch *)sender {
+    os_unfair_lock_lock(&g_settingsLock);
+    g_settings.vvShadowBridgeEnabled = sender.on;
+    saveSettingsLocked(&g_settings);
+    os_unfair_lock_unlock(&g_settingsLock);
+}
+
 - (void)onDimensionChanged:(UISegmentedControl *)sender {
     int dO = (sender.selectedSegmentIndex >= 0 && sender.selectedSegmentIndex <= 3) ? (int)sender.selectedSegmentIndex : 0;
     os_unfair_lock_lock(&g_settingsLock);
@@ -1716,6 +1742,7 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     if (self.packExposureValueLabel) self.packExposureValueLabel.text = [NSString stringWithFormat:@"%.2f", defs.packExposureGain];
     if (self.packSoftTonemapSwitch) self.packSoftTonemapSwitch.on = defs.packSoftTonemap;
     if (self.ssShadowsSwitch) self.ssShadowsSwitch.on = defs.ssShadowsEnabled;
+    if (self.vvShadowSwitch) self.vvShadowSwitch.on = defs.vvShadowBridgeEnabled;
     if (self.dimensionControl) self.dimensionControl.selectedSegmentIndex = defs.dimensionOverride;
 
     [[MRTXPackManager shared] resetActivePackDefaultsWithDevice:[self currentDevice]];
@@ -1737,10 +1764,24 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     else if (rounded >= 30) dotColor = mrtxAmber();
     else dotColor = mrtxCoral();
 
+    os_unfair_lock_lock(&g_fpsLock);
+    BOOL vvOn = g_vvModeActive;
+    os_unfair_lock_unlock(&g_fpsLock);
+
+    NSString *badge = vvOn ? @"[VV Active]" : @"[Standard]";
+    UIColor *textColor = vvOn ? mrtxCyanSoftText() : [UIColor colorWithWhite:0.96 alpha:1.0];
+
     [UIView performWithoutAnimation:^{
-        lbl.text = [NSString stringWithFormat:@"MRTX · %d", rounded];
+        lbl.text = [NSString stringWithFormat:@"MRTX · %d %@", rounded, badge];
+        lbl.textColor = textColor;
         dot.backgroundColor = dotColor;
     }];
+}
+
+extern "C" void MetalRTXMenuSetVVActive(BOOL vvActive) {
+    os_unfair_lock_lock(&g_fpsLock);
+    g_vvModeActive = vvActive;
+    os_unfair_lock_unlock(&g_fpsLock);
 }
 
 - (void)setDumpStatus:(NSString *)status {

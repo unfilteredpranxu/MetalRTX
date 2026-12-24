@@ -1,5 +1,5 @@
 // MRTXPackManager.mm — Universal Native Metal `.mclpack` Loader, 8-Target MRT Ping-Pong Pool,
-// Native 2D/3D LUT Loader, 16-Slot MRT Pool, Async Compiler & Bundled MetalRTX_Cinema v2.1.0 (v0.6.2).
+// Native 2D/3D LUT Loader, 16-Slot MRT Pool, Async Compiler & Bundled MetalRTX_Cinema v2.1.0 (v0.7.0).
 //
 // Strictly ARC-safe, zero non-trivial C++ global constructors, zero UI-thread stalls,
 // sandbox-relative paths via NSSearchPathForDirectoriesInDomains only.
@@ -784,7 +784,7 @@ extern "C" void MRTXSessionLogReset(NSString *banner) {
     os_unfair_lock_lock(&g_sessionLogLock);
     NSString *path = sessionLogPath();
     if (path) {
-        NSString *payload = [NSString stringWithFormat:@"%@\n", banner ?: @"=== MetalRTX v0.6.2 Session Log ==="];
+        NSString *payload = [NSString stringWithFormat:@"%@\n", banner ?: @"=== MetalRTX v0.7.0 Session Log ==="];
         [payload writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
     }
     os_unfair_lock_unlock(&g_sessionLogLock);
@@ -2276,12 +2276,15 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                         BOOL is3D = [lut.dimension isEqualToString:@"3d"];
                         id<MTLTexture> fb = is3D ? fb3D : fb2D;
                         if (fb) lutTexMap[lut.samplerName] = fb;
-                        NSString *statusTag = fileExists ? @"DECODE_FAILED" : @"MISSING";
+                        BOOL isBuiltinMC = [lut.path hasPrefix:@"minecraft:"];
+                        NSString *statusTag = isBuiltinMC ? @"BUILTIN_FALLBACK" : (fileExists ? @"DECODE_FAILED" : @"MISSING");
                         [lutLogLines addObject:[NSString stringWithFormat:@"    - %@ (%@): %@ at %@",
                                                 lut.samplerName, lut.dimension ?: @"2d",
                                                 statusTag, resolvedPath]];
-                        MRTXPackManagerLogDebug([NSString stringWithFormat:@"lut_fallback id=%@ sampler=%@ status=%@ path=%@ dim=%@",
-                                                 info.packId, lut.samplerName, statusTag, lut.path ?: @"", lut.dimension ?: @"2d"]);
+                        if (!isBuiltinMC) {
+                            MRTXPackManagerLogDebug([NSString stringWithFormat:@"lut_fallback id=%@ sampler=%@ status=%@ path=%@ dim=%@",
+                                                     info.packId, lut.samplerName, statusTag, lut.path ?: @"", lut.dimension ?: @"2d"]);
+                        }
                     }
                 }
 

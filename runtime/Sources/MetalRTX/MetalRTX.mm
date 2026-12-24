@@ -1,4 +1,4 @@
-// MetalRTX.mm — Phase 1+2+3 Custom Metal Runtime, 16-Slot MRT Pool, Pack-Aware Synth G-Buffer, SS Shadows & Deep GPU Probe (v0.6.2)
+// MetalRTX.mm — Phase 1+2+3 Custom Metal Runtime, 16-Slot MRT Pool, Optional VV Bridge, SS Shadows & Deep GPU Probe (v0.7.0)
 //
 // Features:
 //   - Zero Vibrant Visuals dependency.
@@ -72,6 +72,7 @@
 @property (nonatomic, strong) id<MTLRenderPipelineState> normalWaterPSO;
 @property (nonatomic, strong) id<MTLRenderPipelineState> ssShadowPSO;
 @property (nonatomic, strong) id<MTLRenderPipelineState> synthGBufferPSO;
+@property (nonatomic, strong) id<MTLRenderPipelineState> vvGbufBridgePSO;
 @property (nonatomic, strong) id<MTLComputePipelineState> probePSO;
 @property (nonatomic, strong) id<MTLComputePipelineState> depthProbePSO;
 @property (nonatomic, strong) id<MTLComputePipelineState> texDepthProbePSO;
@@ -85,6 +86,15 @@
 @property (nonatomic, strong) id<MTLTexture> gbufNormalWaterTex; // colortex1 (RGBA16Float normal + water mask)
 @property (nonatomic, strong) id<MTLTexture> ssShadowTex;        // half-res RGBA16Float SS directional contact shadow
 @property (nonatomic, strong) id<MTLTexture> synthDiscardTex;    // RGBA16Float unique sink for overlapping synth MRT slots
+@property (nonatomic, strong) id<MTLTexture> vvOpaqueDepthTex;   // R32Float snapshot of VV P10 opaque depth
+@property (nonatomic, strong) id<MTLTexture> vvPostWaterDepthTex;// R32Float snapshot of VV P12 post-water depth
+@property (nonatomic, strong) id<MTLTexture> vvShadowR32Tex;     // R32Float copy of VV shadow cascade 0 for texture2d<float>
+@property (nonatomic, strong) id<MTLTexture> vvShadowSlice0View; // cached 2D slice-0 view of VV 2048x2048 Depth32Float 2DArray
+@property (nonatomic, assign) uintptr_t vvShadowArraySourcePtr;  // source pointer for cached view invalidation
+@property (nonatomic, strong) id<MTLTexture> vvGbufC0;           // same-frame ref: VV RGBA16Uint
+@property (nonatomic, strong) id<MTLTexture> vvGbufC1;           // same-frame ref: VV RGBA8Unorm (albedo)
+@property (nonatomic, strong) id<MTLTexture> vvGbufC2;           // same-frame ref: VV RGBA16Float (world normals)
+@property (nonatomic, strong) id<MTLTexture> vvPostWaterDepthRaw;// same-frame ref: VV D32F_S8 post-water depth
 @property (nonatomic, strong) id<MTLTexture> shadowWhiteTex;     // 1x1 RGBA16Float (1.0,1.0,1.0,1.0) unshadowed daylight
 @property (nonatomic, strong) id<MTLTexture> depthWhiteTex;      // 1x1 R32Float (1.0) far-plane fallback
 @property (nonatomic, strong) id<MTLTexture> noise256Tex;        // 256x256 RGBA8Unorm procedural noise fallback
@@ -253,6 +263,7 @@ struct ActiveWorldFrame {
     bool hasLiveMatrices = false;
     bool hasLiveCamBasis = false;
     bool hasLiveFrameTime = false;
+    bool vvActive = false;
     uint32_t worldPassIndex = 0;
     const void *origColorPtr = nullptr;
     const void *origDepthPtr = nullptr;
@@ -269,7 +280,7 @@ struct ActiveWorldFrame {
     float liveCamBasis[9] = {};
     MTLPixelFormat colorFormat = MTLPixelFormatBGRA8Unorm;
     MTLPixelFormat depthFormat = MTLPixelFormatDepth32Float_Stencil8;
-    MetalRTXSettingsSnapshot settings = {YES, 0.35f, 0.35f, 1.05f, 0.20f, 1.0f, YES, NO, 0, 0, 1.00f, YES, NO, 0};
+    MetalRTXSettingsSnapshot settings = {YES, 0.35f, 0.35f, 1.05f, 0.20f, 1.0f, YES, NO, 0, 0, 1.00f, YES, NO, 0, NO};
 };
 
 struct LiveEnvTracker {
@@ -341,6 +352,24 @@ struct VVProbeCaptureData {
     std::string opaqueNote;
     std::string shadowNote;
     std::string postWaterNote;
+
+    bool hasP38FragBuf0 = false;
+    uint64_t p38BufOffset = 0;
+    uint64_t p38BufLength = 0;
+    float p38FragBuf0[64] = {};
+};
+
+struct VVLiveState {
+    bool activeThisFrame = false;
+    bool seenShadowThisFrame = false;
+    bool opaqueDepthCopied = false;
+    bool postWaterDepthCopied = false;
+    id<MTLTexture> c0 = nil;
+    id<MTLTexture> c1 = nil;
+    id<MTLTexture> c2 = nil;
+    id<MTLTexture> opaqueDepthRaw = nil;
+    id<MTLTexture> postWaterDepthRaw = nil;
+    NSUInteger gbufW = 0, gbufH = 0;
 };
 
 struct RedirectedEncoderInfo {
@@ -425,6 +454,10 @@ std::atomic<bool> &vvProbeRecording() { static auto *v = new std::atomic<bool>(f
 std::mutex &vvProbeMutex() { static auto *v = new std::mutex(); return *v; }
 std::shared_ptr<VVProbeCaptureData> &vvProbeCurrentData() { static auto *v = new std::shared_ptr<VVProbeCaptureData>(); return *v; }
 std::unordered_map<uintptr_t, VVProbeActiveEnc> &vvProbeEncMap() { static auto *v = new std::unordered_map<uintptr_t, VVProbeActiveEnc>(); return *v; }
+
+std::mutex &vvLiveMutex() { static auto *v = new std::mutex(); return *v; }
+VVLiveState &vvLiveState() { static auto *v = new VVLiveState(); return *v; }
+std::atomic<uintptr_t> &vvP38EncoderPtr() { static auto *v = new std::atomic<uintptr_t>(0); return *v; }
 
 // Trivially initialized globals ONLY.
 static bool g_vvProbeAutoArmed = false;
@@ -991,6 +1024,24 @@ BOOL ensurePostProcessPipelines(id<MTLDevice> device, MTLPixelFormat outputColor
                     }
                 }
             }
+            if (!res.vvGbufBridgePSO) {
+                id<MTLFunction> vvFs = [res.shaderLibrary newFunctionWithName:@"mrtx_vv_gbuffer_bridge_frag"];
+                if (vvFs) {
+                    MTLRenderPipelineDescriptor *vpd = [[MTLRenderPipelineDescriptor alloc] init];
+                    vpd.label = @"MRTX_VVGBufferBridge";
+                    vpd.vertexFunction = vs;
+                    vpd.fragmentFunction = vvFs;
+                    for (NSUInteger i = 0; i < 4; ++i) {
+                        vpd.colorAttachments[i].pixelFormat = MTLPixelFormatRGBA16Float;
+                        vpd.colorAttachments[i].blendingEnabled = NO;
+                    }
+                    NSError *vvErr = nil;
+                    res.vvGbufBridgePSO = [res.device newRenderPipelineStateWithDescriptor:vpd error:&vvErr];
+                    if (!res.vvGbufBridgePSO) {
+                        NSLog(@"[MetalRTX] mrtx_vv_gbuffer_bridge_frag PSO error (Standard mode unaffected): %@", vvErr.localizedDescription ?: @"unknown");
+                    }
+                }
+            }
             res.psoColorFormat = outputColorFormat;
         }
 
@@ -1485,6 +1536,55 @@ static void vvEmitProbeReportAsync(std::shared_ptr<VVProbeCaptureData> data) {
                                   mn[0], mn[1], mn[2], mn[3], mx[0], mx[1], mx[2], mx[3],
                                   sum[0] / kVVSamples, sum[1] / kVVSamples, sum[2] / kVVSamples, sum[3] / kVVSamples,
                                   [skySamp componentsJoinedByString:@" "], [terrSamp componentsJoinedByString:@" "]];
+
+                // One-shot C0 histogram across sky, lit terrain, shaded terrain, and water.
+                const uint8_t *c1Base = (data->opaqueC1Buf && data->opaqueC1Buf.contents)
+                    ? static_cast<const uint8_t *>(data->opaqueC1Buf.contents) : nullptr;
+                const uint8_t *pwBase = (data->postWaterDepthBuf && data->postWaterDepthBuf.contents)
+                    ? static_cast<const uint8_t *>(data->postWaterDepthBuf.contents) : nullptr;
+                std::unordered_map<uint64_t, uint32_t> histSky, histLit, histShade, histWater;
+                auto packC0 = [](const uint16_t *p) -> uint64_t {
+                    return (uint64_t(p[0]) << 48) | (uint64_t(p[1]) << 32) | (uint64_t(p[2]) << 16) | uint64_t(p[3]);
+                };
+                for (uint32_t i = 0; i < kVVSamples; ++i) {
+                    const uint16_t *p = reinterpret_cast<const uint16_t *>(base + i * kVVStride);
+                    uint64_t key = packC0(p);
+                    bool waterPx = false;
+                    if (haveOpD && pwBase && !isSky[i]) {
+                        float pw = *reinterpret_cast<const float *>(pwBase + i * kVVStride);
+                        if (std::isfinite(pw) && std::fabs(pw - opD[i]) > 1e-6f) waterPx = true;
+                    }
+                    if (isSky[i]) {
+                        histSky[key]++;
+                    } else if (waterPx) {
+                        histWater[key]++;
+                    } else {
+                        float lum = 0.5f;
+                        if (c1Base) {
+                            const uint8_t *c1 = c1Base + i * kVVStride;
+                            lum = (0.2126f * c1[0] + 0.7152f * c1[1] + 0.0722f * c1[2]) / 255.0f;
+                        }
+                        if (lum >= 0.45f) histLit[key]++;
+                        else histShade[key]++;
+                    }
+                }
+                auto fmtHist = [](const std::unordered_map<uint64_t, uint32_t> &h) -> NSString * {
+                    if (h.empty()) return @"none";
+                    std::vector<std::pair<uint64_t, uint32_t>> vec(h.begin(), h.end());
+                    std::sort(vec.begin(), vec.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+                    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+                    size_t limit = std::min<size_t>(vec.size(), 6);
+                    for (size_t k = 0; k < limit; ++k) {
+                        uint64_t v = vec[k].first;
+                        [parts addObject:[NSString stringWithFormat:@"(0x%04X,0x%04X,0x%04X,0x%04X)x%u",
+                                          (unsigned)((v >> 48) & 0xFFFFu), (unsigned)((v >> 32) & 0xFFFFu),
+                                          (unsigned)((v >> 16) & 0xFFFFu), (unsigned)(v & 0xFFFFu),
+                                          vec[k].second]];
+                    }
+                    return [parts componentsJoinedByString:@" "];
+                };
+                [out appendFormat:@"  VV_Gbuf_C0_Hist: sky=%@\n    litTerr=%@\n    shadedTerr=%@\n    water=%@\n",
+                                  fmtHist(histSky), fmtHist(histLit), fmtHist(histShade), fmtHist(histWater)];
             }
             if (data->opaqueC1Buf && data->opaqueC1Buf.contents) {
                 const uint8_t *base = static_cast<const uint8_t *>(data->opaqueC1Buf.contents);
@@ -1567,6 +1667,16 @@ static void vvEmitProbeReportAsync(std::shared_ptr<VVProbeCaptureData> data) {
                 [out appendFormat:@"  VV_ShadowCascade0 (2048x2048 Depth32Float): min=%.5f max=%.5f avg=%.5f casters=%.1f%%\n",
                                   validCnt ? minD : 0.0f, validCnt ? maxD : 0.0f, sumD / vd,
                                   100.0f * casterCnt / vd];
+            }
+            if (data->hasP38FragBuf0) {
+                [out appendFormat:@"  VV_P38_FragBuf0 (offset=%llu len=%llu first 64 floats):\n",
+                                  (unsigned long long)data->p38BufOffset,
+                                  (unsigned long long)data->p38BufLength];
+                for (int row = 0; row < 16; ++row) {
+                    const float *f = &data->p38FragBuf0[row * 4];
+                    [out appendFormat:@"    [%02d..%02d] %.4f %.4f %.4f %.4f\n",
+                                      row * 4, row * 4 + 3, f[0], f[1], f[2], f[3]];
+                }
             }
             MRTXSessionLogAppend(out);
         }
@@ -1869,6 +1979,58 @@ void encodeSynthGBuffer(id<MTLCommandBuffer> cmdBuf,
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [enc endEncoding];
     recordPassGraphDescriptor(rpd, @"MRTX_SynthGBufferPrePass", nil, true, 1);
+}
+
+void encodeVVGBufferBridge(id<MTLCommandBuffer> cmdBuf,
+                           const metalrtx::MRTXSynthGBufferUniforms &su,
+                           const float mv[16],
+                           id<MTLTexture> outScene,
+                           id<MTLTexture> outLightmap,
+                           id<MTLTexture> outNormal,
+                           id<MTLTexture> outMaterial) {
+    MRTXRenderResources *res = g_res;
+    if (!cmdBuf || !res || !res.vvGbufBridgePSO || !res.vvGbufC0 || !res.vvGbufC1 || !res.vvGbufC2 || !res.vvOpaqueDepthTex) return;
+    if (!outScene || !res.synthDiscardTex) return;
+
+    id<MTLTexture> t0 = outScene;
+    id<MTLTexture> t1 = (outLightmap && outLightmap != t0) ? outLightmap : res.synthDiscardTex;
+    id<MTLTexture> t2 = (outNormal && outNormal != t0 && outNormal != t1) ? outNormal : res.synthDiscardTex;
+    id<MTLTexture> t3 = (outMaterial && outMaterial != t0 && outMaterial != t1 && outMaterial != t2) ? outMaterial : res.synthDiscardTex;
+
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    id<MTLTexture> arr[4] = {t0, t1, t2, t3};
+    for (NSUInteger i = 0; i < 4; ++i) {
+        rpd.colorAttachments[i].texture = arr[i];
+        rpd.colorAttachments[i].loadAction = MTLLoadActionDontCare;
+        rpd.colorAttachments[i].storeAction = MTLStoreActionStore;
+    }
+
+    SEL encSel = @selector(renderCommandEncoderWithDescriptor:);
+    IMP origEncImp = getOrigImp(cmdBuf, encSel);
+    if (!origEncImp) return;
+    id<MTLRenderCommandEncoder> enc =
+        reinterpret_cast<id<MTLRenderCommandEncoder> (*)(id, SEL, MTLRenderPassDescriptor *)>(origEncImp)(cmdBuf, encSel, rpd);
+    if (!enc) return;
+
+    float mvRows[12] = {
+        mv[0], mv[1], mv[2],  0.0f,
+        mv[4], mv[5], mv[6],  0.0f,
+        mv[8], mv[9], mv[10], 0.0f
+    };
+    enc.label = @"MRTX_VVGBufferBridge";
+    [enc setRenderPipelineState:res.vvGbufBridgePSO];
+    [enc setFragmentTexture:res.vvGbufC0 atIndex:0];
+    [enc setFragmentTexture:res.vvGbufC1 atIndex:1];
+    [enc setFragmentTexture:res.vvGbufC2 atIndex:2];
+    [enc setFragmentTexture:res.vvOpaqueDepthTex atIndex:3];
+    [enc setFragmentTexture:(res.vvPostWaterDepthTex ?: res.vvOpaqueDepthTex) atIndex:4];
+    if (res.linearSampler) [enc setFragmentSamplerState:res.linearSampler atIndex:0];
+    if (res.nearestSampler) [enc setFragmentSamplerState:res.nearestSampler atIndex:1];
+    [enc setFragmentBytes:&su length:sizeof(su) atIndex:0];
+    [enc setFragmentBytes:mvRows length:sizeof(mvRows) atIndex:1];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    recordPassGraphDescriptor(rpd, @"MRTX_VVGBufferBridge", nil, true, 1);
 }
 
 void setIdentity4x4(float m[16]) {
@@ -2318,7 +2480,9 @@ id<MTLTexture> resolvePackInputTexture(NSString *inputName,
                                        MRTXRenderResources *res,
                                        MRTXCompiledPack *pack,
                                        id<MTLTexture> __strong const *activeColortex,
-                                       NSDictionary<NSString *, id<MTLTexture>> *passOutputs) {
+                                       NSDictionary<NSString *, id<MTLTexture>> *passOutputs,
+                                       BOOL useVVDepth,
+                                       BOOL useVVShadow) {
     if (!inputName.length) return res.worldColor;
     // Named LUT / custom / lowered 3D textures resolved safely via LUT loader (never nil).
     if ([inputName hasPrefix:@"s3d_"]) {
@@ -2338,19 +2502,29 @@ id<MTLTexture> resolvePackInputTexture(NSString *inputName,
         if (lut && lut != pack.fallbackLUT2D) return lut;
         return res.noise256Tex ?: res.shadowWhiteTex ?: res.worldColor;
     }
-    // Unshadowed daylight (1.0) fallback for shadow maps & shadowcolor (NEVER bind 0.0 black!).
+    // Bind VV cascade-0 R32Float copy when VV Shadow Bridge toggle is ON; otherwise safe unshadowed 1.0 white.
     if ([lowIn isEqualToString:@"shadowtex0"] || [lowIn isEqualToString:@"shadowtex1"] ||
         [lowIn isEqualToString:@"shadow"] || [lowIn isEqualToString:@"watershadow"] ||
-        [lowIn isEqualToString:@"shadowtex0hw"] || [lowIn isEqualToString:@"shadowtex1hw"] ||
-        [lowIn isEqualToString:@"shadowcolor0"] || [lowIn isEqualToString:@"shadowcolor1"] ||
+        [lowIn isEqualToString:@"shadowtex0hw"] || [lowIn isEqualToString:@"shadowtex1hw"]) {
+        if (useVVShadow && res.vvShadowR32Tex) return res.vvShadowR32Tex;
+        return res.shadowWhiteTex ?: res.worldColor;
+    }
+    if ([lowIn isEqualToString:@"shadowcolor0"] || [lowIn isEqualToString:@"shadowcolor1"] ||
         [lowIn isEqualToString:@"watershadowcolor"]) {
         return res.shadowWhiteTex ?: res.worldColor;
     }
-    if ([lowIn isEqualToString:@"depthtex0"]) return res.worldDepth;
-    // Always bind R32Float texture2d (opaqueDepthTex or 1x1 depthWhiteTex) — never depth2d worldDepth — to texture2d slots.
+    if ([lowIn isEqualToString:@"depthtex0"]) {
+        if (useVVDepth && res.vvPostWaterDepthRaw &&
+            (res.vvPostWaterDepthRaw.usage & MTLTextureUsageShaderRead) != 0) {
+            return res.vvPostWaterDepthRaw;
+        }
+        return res.worldDepth;
+    }
+    // Always bind R32Float texture2d (VV opaqueDepth / Standard opaqueDepth / 1x1 depthWhiteTex).
     if ([lowIn isEqualToString:@"depthtex1"] || [lowIn isEqualToString:@"depthtex2"] ||
         [lowIn isEqualToString:@"dhdepthtex"] || [lowIn isEqualToString:@"dhdepthtex0"] ||
         [lowIn isEqualToString:@"dhdepthtex1"]) {
+        if (useVVDepth && res.vvOpaqueDepthTex) return res.vvOpaqueDepthTex;
         return res.opaqueDepthTex ?: res.depthWhiteTex ?: res.worldColor;
     }
 
@@ -2616,6 +2790,29 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
     const NSInteger nrmSlot = (gc && gc.normalSlot >= 0 && gc.normalSlot < 16) ? gc.normalSlot : 2;
     const NSInteger matSlot = (gc && gc.materialSlot >= 0 && gc.materialSlot < 16) ? gc.materialSlot : -1;
 
+    const BOOL useVVBridge = (frame.vvActive && res.vvGbufBridgePSO != nil &&
+                              res.vvGbufC0 != nil && res.vvGbufC1 != nil &&
+                              res.vvGbufC2 != nil && res.vvOpaqueDepthTex != nil);
+    const BOOL useVVShadowNow = (useVVBridge && frame.settings.vvShadowBridgeEnabled &&
+                                 res.vvShadowSlice0View != nil && res.depthCopyPSO != nil);
+    if (useVVShadowNow) {
+        if (!res.vvShadowR32Tex || res.vvShadowR32Tex.width != res.vvShadowSlice0View.width ||
+            res.vvShadowR32Tex.height != res.vvShadowSlice0View.height) {
+            res.vvShadowR32Tex = makePrivateTexture(res.device,
+                                                    res.vvShadowSlice0View.width,
+                                                    res.vvShadowSlice0View.height,
+                                                    MTLPixelFormatR32Float,
+                                                    MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead,
+                                                    @"MRTX_VVShadowCascade0_R32F");
+        }
+        if (res.vvShadowR32Tex) {
+            metalrtx::PostProcessUniforms dummy{};
+            encodeFullscreenPass(cmdBuf, res.vvShadowR32Tex, res.depthCopyPSO,
+                                 res.vvShadowSlice0View, nil, nil,
+                                 res.linearSampler, res.nearestSampler, dummy, @"MRTX_VVShadowToR32F");
+        }
+    }
+
     if (pack.needsSynthGBuffer) {
         metalrtx::MRTXSynthGBufferUniforms su{};
         su.texelSizeX = 1.0f / static_cast<float>(std::max<NSUInteger>(res.worldColor.width, 1));
@@ -2635,7 +2832,7 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
         su.normalEncodingMode = normalEncodingModeFromString(gc ? gc.normalEncoding : @"view_01");
         su.dimensionId = (frame.settings.dimensionOverride == 2) ? -1 : ((frame.settings.dimensionOverride == 3) ? 1 : 0);
 
-        if (frame.settings.ssShadowsEnabled && !isNativePack) {
+        if (!useVVBridge && frame.settings.ssShadowsEnabled && !isNativePack) {
             encodeSynthShadow(cmdBuf, su);
             if (probeBuf && res.ssShadowTex) {
                 encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta,
@@ -2649,7 +2846,12 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
         id<MTLTexture> tMat   = (matSlot >= 0 && matSlot != scSlot && matSlot != lmSlot && matSlot != nrmSlot)
             ? getPoolSlotTex(pack.colortexPingA, matSlot) : nil;
         if (tScene) {
-            encodeSynthGBuffer(cmdBuf, su, tScene, tLM, tNorm, tMat);
+            if (useVVBridge) {
+                encodeVVGBufferBridge(cmdBuf, su, eu.gbufferModelView, tScene, tLM, tNorm, tMat);
+            } else {
+                encodeSynthGBuffer(cmdBuf, su, tScene, tLM, tNorm, tMat);
+            }
+            NSString *bridgeTag = useVVBridge ? @"vv_gbuffer_bridge" : @"synth_gbuffer";
             // Invariant: pingFlip[slot] == false means activeColortex[slot] is PingA (read) and write goes to PingB.
             activeColortex[scSlot] = tScene; pingFlip[scSlot] = false;
             if (tLM)   { activeColortex[lmSlot]  = tLM;   pingFlip[lmSlot]  = false; }
@@ -2657,13 +2859,13 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
             if (tMat)  { activeColortex[matSlot] = tMat;  pingFlip[matSlot] = false; }
             if (probeBuf) {
                 encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta, tScene, res.worldDepth,
-                                      @"synth_gbuffer", [NSString stringWithFormat:@"o0:C%ld(scene)", (long)scSlot]);
+                                      bridgeTag, [NSString stringWithFormat:@"o0:C%ld(scene)", (long)scSlot]);
                 if (tLM) encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta, tLM, res.worldDepth,
-                                               @"synth_gbuffer", [NSString stringWithFormat:@"o1:C%ld(lm)", (long)lmSlot]);
+                                               bridgeTag, [NSString stringWithFormat:@"o1:C%ld(lm)", (long)lmSlot]);
                 if (tNorm) encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta, tNorm, res.worldDepth,
-                                                 @"synth_gbuffer", [NSString stringWithFormat:@"o2:C%ld(norm)", (long)nrmSlot]);
+                                                 bridgeTag, [NSString stringWithFormat:@"o2:C%ld(norm)", (long)nrmSlot]);
                 if (tMat) encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta, tMat, res.worldDepth,
-                                                @"synth_gbuffer", [NSString stringWithFormat:@"o3:C%ld(mat)", (long)matSlot]);
+                                                bridgeTag, [NSString stringWithFormat:@"o3:C%ld(mat)", (long)matSlot]);
             }
         }
     } else {
@@ -2710,7 +2912,7 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                             eu.gbufferModelView[2] * (eu.gbufferModelView[4] * eu.gbufferModelView[9] - eu.gbufferModelView[5] * eu.gbufferModelView[8]);
         const BOOL projFallback = !(frame.hasLiveMatrices && eu.gbufferProjection[0] > 0.35f && eu.gbufferProjection[0] < 4.0f);
         const BOOL mvFallback = !frame.hasLiveCamBasis || (std::fabs(eu.gbufferModelView[0] - 1.0f) < 1e-4f && std::fabs(eu.gbufferModelView[1]) < 1e-4f);
-        [probeHeader appendFormat:@"\n[%@] [UNIFORMS_FULL %@/%@] frame=%u res=(%.0f,%.0f) drawableRes=(%lux%lu) renderScale=%.2f metalFX=%d fastMath=%d ssShadows=%d dim=%d packExp=%.2f softTM=%d worldTime=%.0f sunAngle=%.4f sunPos=(%.2f,%.2f,%.2f) upPos=(%.2f,%.2f,%.2f) camPos=(%.1f,%.1f,%.1f) eyeB=(%.0f,%.0f) rain=%.2f wet=%.2f projDiag=(%.3f,%.3f,%.3f,%.3f) projFallback=%d mvDet=%.3f mvFallback=%d gbufContract=(scene=%ld,norm=%ld,lm=%ld,mat=%ld)\n",
+        [probeHeader appendFormat:@"\n[%@] [UNIFORMS_FULL %@/%@] frame=%u res=(%.0f,%.0f) drawableRes=(%lux%lu) renderScale=%.2f metalFX=%d fastMath=%d ssShadows=%d vvBridge=%d vvShadows=%d dim=%d packExp=%.2f softTM=%d worldTime=%.0f sunAngle=%.4f sunPos=(%.2f,%.2f,%.2f) upPos=(%.2f,%.2f,%.2f) camPos=(%.1f,%.1f,%.1f) eyeB=(%.0f,%.0f) rain=%.2f wet=%.2f projDiag=(%.3f,%.3f,%.3f,%.3f) projFallback=%d mvDet=%.3f mvFallback=%d gbufContract=(scene=%ld,norm=%ld,lm=%ld,mat=%ld)\n",
                                   [NSDate date], probePackLabel, probeProfileLabel,
                                   eu.frameCounter,
                                   fu.resolution[0], fu.resolution[1],
@@ -2719,6 +2921,8 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                                   frame.settings.useMetalFXSpatial ? 1 : 0,
                                   pack.fastMathUsed ? 1 : 0,
                                   frame.settings.ssShadowsEnabled ? 1 : 0,
+                                  useVVBridge ? 1 : 0,
+                                  useVVShadowNow ? 1 : 0,
                                   frame.settings.dimensionOverride,
                                   frame.settings.packExposureGain,
                                   frame.settings.packSoftTonemap ? 1 : 0,
@@ -2755,7 +2959,8 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
         //     BEFORE assigning or mutating any output attachment or ping-pong state.
         NSMutableArray *resolvedInputs = [NSMutableArray arrayWithCapacity:cp.inputNames.count];
         for (NSString *inName in cp.inputNames) {
-            id<MTLTexture> inTex = resolvePackInputTexture(inName, res, pack, activeColortex, outputs);
+            id<MTLTexture> inTex = resolvePackInputTexture(inName, res, pack, activeColortex, outputs,
+                                                           useVVBridge, useVVShadowNow && res.vvShadowR32Tex != nil);
             [resolvedInputs addObject:(inTex ?: (id)[NSNull null])];
         }
 
@@ -3663,12 +3868,44 @@ void mrx_setVertexBytes(id self, SEL _cmd, const void *bytes, NSUInteger length,
 }
 
 void mrx_setFragmentBuffer(id self, SEL _cmd, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger index) {
+    if (index == 0 && vvP38EncoderPtr().load(std::memory_order_relaxed) == reinterpret_cast<uintptr_t>((__bridge void *)self)) {
+        if (vvProbeRecording().load(std::memory_order_relaxed) && buffer &&
+            buffer.storageMode != MTLStorageModePrivate && buffer.contents &&
+            buffer.length >= offset + 256) {
+            std::lock_guard<std::mutex> lock(vvProbeMutex());
+            auto data = vvProbeCurrentData();
+            if (data && !data->hasP38FragBuf0) {
+                const uint8_t *src = static_cast<const uint8_t *>(buffer.contents) + offset;
+                std::memcpy(data->p38FragBuf0, src, sizeof(data->p38FragBuf0));
+                data->p38BufOffset = static_cast<uint64_t>(offset);
+                data->p38BufLength = static_cast<uint64_t>(buffer.length);
+                data->hasP38FragBuf0 = true;
+            }
+        }
+    }
     trackBufferSlot(self, false, buffer, offset, index, false, 0);
     IMP orig = getOrigImp(self, _cmd);
     if (orig) reinterpret_cast<void (*)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger)>(orig)(self, _cmd, buffer, offset, index);
 }
 
 void mrx_setFragmentBuffersRange(id self, SEL _cmd, const id<MTLBuffer> __unsafe_unretained *buffers, const NSUInteger *offsets, NSRange range) {
+    if (vvProbeRecording().load(std::memory_order_relaxed) && buffers && offsets &&
+        range.location == 0 && range.length > 0 &&
+        vvP38EncoderPtr().load(std::memory_order_relaxed) == reinterpret_cast<uintptr_t>((__bridge void *)self)) {
+        id<MTLBuffer> b0 = buffers[0];
+        NSUInteger o0 = offsets[0];
+        if (b0 && b0.storageMode != MTLStorageModePrivate && b0.contents && b0.length >= o0 + 256) {
+            std::lock_guard<std::mutex> lock(vvProbeMutex());
+            auto data = vvProbeCurrentData();
+            if (data && !data->hasP38FragBuf0) {
+                const uint8_t *src = static_cast<const uint8_t *>(b0.contents) + o0;
+                std::memcpy(data->p38FragBuf0, src, sizeof(data->p38FragBuf0));
+                data->p38BufOffset = static_cast<uint64_t>(o0);
+                data->p38BufLength = static_cast<uint64_t>(b0.length);
+                data->hasP38FragBuf0 = true;
+            }
+        }
+    }
     if (isCapturingFrame().load(std::memory_order_acquire) && buffers && offsets) {
         for (NSUInteger i = 0; i < range.length; ++i) trackBufferSlot(self, false, buffers[i], offsets[i], range.location + i, false, 0);
     }
@@ -3716,6 +3953,36 @@ void trackFragmentTexture(id self, id<MTLTexture> tex, NSUInteger index) {
 }
 
 void mrx_setFragmentTexture(id self, SEL _cmd, id<MTLTexture> texture, NSUInteger index) {
+    if (texture && vvP38EncoderPtr().load(std::memory_order_relaxed) == reinterpret_cast<uintptr_t>((__bridge void *)self)) {
+        if (index == 1 && texture.pixelFormat == MTLPixelFormatRGBA8Unorm) {
+            std::lock_guard<std::mutex> lock(vvLiveMutex());
+            vvLiveState().c1 = texture;
+            if (g_res) g_res.vvGbufC1 = texture;
+        } else if (index == 2 && texture.pixelFormat == MTLPixelFormatRGBA16Uint) {
+            std::lock_guard<std::mutex> lock(vvLiveMutex());
+            vvLiveState().c0 = texture;
+            if (g_res) g_res.vvGbufC0 = texture;
+        } else if (index == 3 && texture.pixelFormat == MTLPixelFormatRGBA16Float) {
+            std::lock_guard<std::mutex> lock(vvLiveMutex());
+            vvLiveState().c2 = texture;
+            if (g_res) g_res.vvGbufC2 = texture;
+        } else if (index == 8 && texture.textureType == MTLTextureType2DArray &&
+                   texture.pixelFormat == MTLPixelFormatDepth32Float &&
+                   texture.width == 2048 && g_res) {
+            uintptr_t srcPtr = reinterpret_cast<uintptr_t>((__bridge const void *)texture);
+            if (g_res.vvShadowArraySourcePtr != srcPtr || !g_res.vvShadowSlice0View) {
+                id<MTLTexture> v0 = [texture newTextureViewWithPixelFormat:MTLPixelFormatDepth32Float
+                                                               textureType:MTLTextureType2D
+                                                                    levels:NSMakeRange(0, 1)
+                                                                    slices:NSMakeRange(0, 1)];
+                if (v0) {
+                    v0.label = @"MRTX_VVShadowCascade0_2DView";
+                    g_res.vvShadowSlice0View = v0;
+                    g_res.vvShadowArraySourcePtr = srcPtr;
+                }
+            }
+        }
+    }
     trackFragmentTexture(self, texture, index);
     IMP orig = getOrigImp(self, _cmd);
     if (orig) reinterpret_cast<void (*)(id, SEL, id<MTLTexture>, NSUInteger)>(orig)(self, _cmd, texture, index);
@@ -3803,6 +4070,11 @@ void mrx_drawIndexedInstBase(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger c
 
 void mrx_endEncoding(id self, SEL _cmd) {
     clearPendingPass3IfMatch(self);
+    {
+        uintptr_t p = reinterpret_cast<uintptr_t>((__bridge void *)self);
+        uintptr_t expected = p;
+        vvP38EncoderPtr().compare_exchange_strong(expected, 0, std::memory_order_release);
+    }
     closePassGraphEncoder(self);
     if (hasScaledEncoders().load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(renderMutex());
@@ -3860,6 +4132,28 @@ void onFrameBoundaryPresent() {
     MetalRTXMenuNotifyFramePresented();
     flushOrArmPassGraphOnPresent();
     flushOrArmVVProbeOnPresent();
+    {
+        std::lock_guard<std::mutex> lock(vvLiveMutex());
+        VVLiveState &vs = vvLiveState();
+        BOOL wasVV = vs.activeThisFrame ? YES : NO;
+        MetalRTXMenuSetVVActive(wasVV);
+        if (!wasVV && g_res) {
+            g_res.vvGbufC0 = nil;
+            g_res.vvGbufC1 = nil;
+            g_res.vvGbufC2 = nil;
+            g_res.vvPostWaterDepthRaw = nil;
+            g_res.vvShadowSlice0View = nil;
+            g_res.vvShadowArraySourcePtr = 0;
+        }
+        vs.activeThisFrame = false;
+        vs.seenShadowThisFrame = false;
+        vs.opaqueDepthCopied = false;
+        vs.postWaterDepthCopied = false;
+        vs.c0 = nil; vs.c1 = nil; vs.c2 = nil;
+        vs.opaqueDepthRaw = nil;
+        vs.postWaterDepthRaw = nil;
+    }
+    vvP38EncoderPtr().store(0, std::memory_order_release);
 
     // Reset stuck world state if Pass 11 did not fire this frame (e.g. menu/loading screens).
     pendingPass3EncoderPtr().store(0, std::memory_order_release);
@@ -3911,6 +4205,93 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
         id<MTLTexture> depthTex = da ? da.texture : nil;
         const void *colorPtr = colorTex ? (__bridge const void *)colorTex : nullptr;
 
+        // Opportunistic read-only detection of Vibrant Visuals G-buffer / water depth / shadow / P38 passes.
+        // Zero impact on Standard (Fancy) mode when VV is disabled.
+        {
+            NSUInteger cCount = 0;
+            for (NSUInteger i = 0; i < 8; ++i) {
+                MTLRenderPassColorAttachmentDescriptor *ca = descriptor.colorAttachments[i];
+                if (ca && ca.texture) cCount++;
+            }
+            MTLRenderPassColorAttachmentDescriptor *ca1 = descriptor.colorAttachments[1];
+            MTLRenderPassColorAttachmentDescriptor *ca2 = descriptor.colorAttachments[2];
+            id<MTLTexture> copyOpaqueSrc = nil;
+            id<MTLTexture> copyPostWaterSrc = nil;
+            {
+                std::lock_guard<std::mutex> lock(vvLiveMutex());
+                VVLiveState &vs = vvLiveState();
+                if (cCount == 3 && ca0 && ca0.texture && ca1 && ca1.texture && ca2 && ca2.texture &&
+                    da && da.texture &&
+                    ca0.texture.pixelFormat == MTLPixelFormatRGBA16Uint &&
+                    ca1.texture.pixelFormat == MTLPixelFormatRGBA8Unorm &&
+                    ca2.texture.pixelFormat == MTLPixelFormatRGBA16Float &&
+                    da.texture.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 &&
+                    !vs.seenShadowThisFrame) {
+                    vs.activeThisFrame = true;
+                    vs.c0 = ca0.texture; vs.c1 = ca1.texture; vs.c2 = ca2.texture;
+                    vs.opaqueDepthRaw = da.texture;
+                    vs.gbufW = ca0.texture.width; vs.gbufH = ca0.texture.height;
+                    if (g_res) {
+                        g_res.vvGbufC0 = vs.c0;
+                        g_res.vvGbufC1 = vs.c1;
+                        g_res.vvGbufC2 = vs.c2;
+                    }
+                } else if (vs.activeThisFrame && !vs.seenShadowThisFrame && cCount == 0 &&
+                           da && da.texture && da.texture.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 &&
+                           da.texture.width == vs.gbufW && da.texture.height == vs.gbufH) {
+                    if (!vs.opaqueDepthCopied && vs.opaqueDepthRaw &&
+                        (vs.opaqueDepthRaw.usage & MTLTextureUsageShaderRead) != 0) {
+                        vs.opaqueDepthCopied = true;
+                        copyOpaqueSrc = vs.opaqueDepthRaw;
+                    }
+                    vs.postWaterDepthRaw = da.texture;
+                    if (g_res) g_res.vvPostWaterDepthRaw = da.texture;
+                } else if (vs.activeThisFrame && cCount == 0 && da && da.texture &&
+                           da.texture.pixelFormat == MTLPixelFormatDepth32Float &&
+                           da.texture.width == 2048 && da.texture.height == 2048) {
+                    vs.seenShadowThisFrame = true;
+                    if (!vs.postWaterDepthCopied && vs.postWaterDepthRaw &&
+                        (vs.postWaterDepthRaw.usage & MTLTextureUsageShaderRead) != 0) {
+                        vs.postWaterDepthCopied = true;
+                        copyPostWaterSrc = vs.postWaterDepthRaw;
+                    }
+                }
+            }
+            if ((copyOpaqueSrc || copyPostWaterSrc) && g_res && g_res.depthCopyPSO) {
+                metalrtx::PostProcessUniforms dummy{};
+                if (copyOpaqueSrc) {
+                    if (!g_res.vvOpaqueDepthTex || g_res.vvOpaqueDepthTex.width != copyOpaqueSrc.width ||
+                        g_res.vvOpaqueDepthTex.height != copyOpaqueSrc.height) {
+                        g_res.vvOpaqueDepthTex = makePrivateTexture(cmdBuf.device,
+                                                                    copyOpaqueSrc.width, copyOpaqueSrc.height,
+                                                                    MTLPixelFormatR32Float,
+                                                                    MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead,
+                                                                    @"MRTX_VVOpaqueDepth_R32F");
+                    }
+                    if (g_res.vvOpaqueDepthTex) {
+                        encodeFullscreenPass(cmdBuf, g_res.vvOpaqueDepthTex, g_res.depthCopyPSO,
+                                             copyOpaqueSrc, nil, nil,
+                                             g_res.linearSampler, g_res.nearestSampler, dummy, @"MRTX_VVOpaqueDepthCopy");
+                    }
+                }
+                if (copyPostWaterSrc) {
+                    if (!g_res.vvPostWaterDepthTex || g_res.vvPostWaterDepthTex.width != copyPostWaterSrc.width ||
+                        g_res.vvPostWaterDepthTex.height != copyPostWaterSrc.height) {
+                        g_res.vvPostWaterDepthTex = makePrivateTexture(cmdBuf.device,
+                                                                       copyPostWaterSrc.width, copyPostWaterSrc.height,
+                                                                       MTLPixelFormatR32Float,
+                                                                       MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead,
+                                                                       @"MRTX_VVPostWaterDepth_R32F");
+                    }
+                    if (g_res.vvPostWaterDepthTex) {
+                        encodeFullscreenPass(cmdBuf, g_res.vvPostWaterDepthTex, g_res.depthCopyPSO,
+                                             copyPostWaterSrc, nil, nil,
+                                             g_res.linearSampler, g_res.nearestSampler, dummy, @"MRTX_VVPostWaterDepthCopy");
+                    }
+                }
+            }
+        }
+
         if (colorTex && depthTex) {
             std::lock_guard<std::mutex> lock(renderMutex());
             ActiveWorldFrame &wf = worldFrame();
@@ -3930,6 +4311,10 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
                 // Exact Pass 11 boundary: stop redirecting, run custom shaders + MetalFX before Pass 11!
                 pendingPass3EncoderPtr().store(0, std::memory_order_release);
                 finishedFrame = wf;
+                {
+                    std::lock_guard<std::mutex> vvLock(vvLiveMutex());
+                    finishedFrame.vvActive = vvLiveState().activeThisFrame;
+                }
                 realDrawableColorForPost = colorTex;
                 hasPostProcessToRun = YES;
                 wf.inWorld = false;
@@ -4040,6 +4425,15 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
 
     registerRenderEncoderClass(encoder);
     if (descriptor) {
+        MTLRenderPassColorAttachmentDescriptor *p38ca0 = descriptor.colorAttachments[0];
+        if (p38ca0 && p38ca0.texture && p38ca0.texture.pixelFormat == MTLPixelFormatRG11B10Float &&
+            !descriptor.colorAttachments[1].texture) {
+            bool isVV = false;
+            { std::lock_guard<std::mutex> lock(vvLiveMutex()); isVV = vvLiveState().activeThisFrame; }
+            if (isVV) {
+                vvP38EncoderPtr().store(reinterpret_cast<uintptr_t>((__bridge void *)encoder), std::memory_order_release);
+            }
+        }
         recordPassGraphDescriptor(descriptor, encoder.label, encoder, false, 0);
         vvProbeRegisterEncoder(cmdBuf, descriptor, encoder);
     }
@@ -4301,7 +4695,7 @@ static void MetalRTXInit(void) {
             NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier] ?: @"unknown";
             NSString *appVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?";
             NSString *banner = [NSString stringWithFormat:
-                @"=== MetalRTX v0.6.2 Session Log ===\n"
+                @"=== MetalRTX v0.7.0 Session Log ===\n"
                 @"Started: %@\n"
                 @"Device:  %@\n"
                 @"iOS:     %ld.%ld.%ld\n"
@@ -4332,7 +4726,7 @@ static void MetalRTXInit(void) {
                 }
             };
             int rc = rebind_symbols(rebs, 1);
-            NSLog(@"[MetalRTX v0.6.2] initialized (fishhook rc=%d)", rc);
+            NSLog(@"[MetalRTX v0.7.0] initialized (fishhook rc=%d)", rc);
 
             MetalRTXMenuInstallWithRetry(15, MetalRTXRequestFrameDump, getActiveMetalDevice);
         }

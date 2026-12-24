@@ -181,10 +181,19 @@ def _default_for_varying(vtype: str, vname: str) -> str:
         return ""  # custom struct: emit zero-initialized global declaration
     low = vname.lower()
     if vtype == "vec3":
-        if "eastvec" in low or "rightvec" in low:
-            return "vec3(1.0, 0.0, 0.0)"
-        if "sunvec" in low:
-            return "vec3(0.38, 0.80, 0.46)"
+        is_color = any(k in low for k in ("color", "tint", "col"))
+        is_dir = any(k in low for k in ("vector", "dir")) or low.endswith("vec")
+        if is_dir and not is_color:
+            if "east" in low or "right" in low:
+                return "vec3(1.0, 0.0, 0.0)"
+            if "up" in low:
+                return "vec3(0.0, 1.0, 0.0)"
+            if "moon" in low:
+                return "vec3(-0.3809, -0.8020, -0.4611)"
+            if "sun" in low or "light" in low:
+                # Unit-length direction vector (~36 deg above horizon). Never return an RGB color
+                # (e.g. SEUS-Renewed RenderSunDisc dots worldDir with worldSunVector; |v|>1 creates a 104 deg disc!).
+                return "vec3(0.3809, 0.8020, 0.4611)"
         if "up" in low:
             return "vec3(0.0, 1.0, 0.0)"
         if "sun" in low:
@@ -1475,6 +1484,45 @@ def patch_fragment_pass(
         optifine_const_decls.append(f"const {ctype} {cname} = {cval}; // OptiFine directive constant")
         seen_fallback_names.add(cname)
 
+    # Clamp bloom mix factor to [0, 1] so outlier strengths (e.g. Complementary's 10.00 Easter egg)
+    # never extrapolate negatively (color * -2.52 -> black sky & cyan/yellow speckles).
+    bloom_mix_re = re.compile(r"\bmix\s*\(\s*color\s*,\s*blur\s*,\s*bloomStrength\s*\)")
+    if bloom_mix_re.search(_strip_comments_keep_newlines(body)):
+        body = _sub_outside_comments_and_strings(
+            body,
+            bloom_mix_re,
+            lambda _m: "mix(color, blur, clamp(bloomStrength, 0.0, 1.0))",
+        )
+        if "bloom_mix_clamped" not in compat_tags:
+            compat_tags.append("bloom_mix_clamped")
+
+    # Guard Photon-style c1_blend_layers when volumetric fog pass (composite) was deferred to compute:
+    # prior colortex6 points at half-res deferred3 AO [0..0.5, 0..0.5], which otherwise multiplies sky
+    # into a crosshair-aligned top-left pink/peach quadrant vs zero elsewhere.
+    if (
+        pass_name.lower() == "composite1"
+        and prior_buffer_outputs
+        and prior_buffer_outputs.get("colortex6", "").endswith("_deferred3")
+        and "fog_transmittance" in body
+    ):
+        patched_vl = False
+        if re.search(r"vec3\s+fog_transmittance\s*=\s*smooth_filter\s*\(\s*(?:_mrtx_tex_)?colortex6\s*,\s*uv\s*\)\s*\.rgb\s*;", body):
+            body = re.sub(
+                r"vec3\s+fog_transmittance\s*=\s*smooth_filter\s*\(\s*(?:_mrtx_tex_)?colortex6\s*,\s*uv\s*\)\s*\.rgb\s*;",
+                "vec3 fog_transmittance = vec3(1.0); // [MRTX deferred VL fallback]",
+                body,
+            )
+            patched_vl = True
+        if re.search(r"vec3\s+fog_scattering\s*=\s*smooth_filter\s*\(\s*(?:_mrtx_tex_)?colortex7\s*,\s*uv\s*\)\s*\.rgb\s*;", body):
+            body = re.sub(
+                r"vec3\s+fog_scattering\s*=\s*smooth_filter\s*\(\s*(?:_mrtx_tex_)?colortex7\s*,\s*uv\s*\)\s*\.rgb\s*;",
+                "vec3 fog_scattering = vec3(0.0); // [MRTX deferred VL fallback]",
+                body,
+            )
+            patched_vl = True
+        if patched_vl and "vl_fog_identity_fallback" not in compat_tags:
+            compat_tags.append("vl_fog_identity_fallback")
+
     # Tolerance-safe float material ID comparison for RGBA16Float G-buffers (e.g. SEUS-Renewed
     # GetMaterialMask uses `if (matID == ID)` which relies on 8-bit UNORM rounding of `(id + 0.1) / 255.0`).
     matid_eq_re = re.compile(r"\bif\s*\(\s*matID\s*==\s*ID\s*\)")
@@ -1490,7 +1538,7 @@ def patch_fragment_pass(
     # Assemble final Vulkan GLSL 450 source.
     header_parts: list[str] = [
         "#version 450",
-        f"// Patched by MetalRTX Studio v0.5.2 (pass: {pass_name}, source GLSL: {source_version}, target: {runtime_target})",
+        f"// Patched by MetalRTX Studio v0.5.3 (pass: {pass_name}, source GLSL: {source_version}, target: {runtime_target})",
         "",
         "// Standard Iris / OptiFine built-in preprocessor macros",
         "#ifndef MC_VERSION",
