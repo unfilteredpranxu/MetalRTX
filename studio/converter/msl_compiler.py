@@ -35,50 +35,84 @@ static inline float4 mrtx_read_depth(depth2d<float> d, uint2 coord) {
 """.strip()
 
 _SAFE_MATH_HELPERS_MSL = """
-static inline float4 _mrtx_finite4(float4 v) {
-    return select(v, float4(0.0, 0.0, 0.0, 1.0), isnan(v) | isinf(v));
+static inline float _mrtx_clean1(float x) {
+    uint b = as_type<uint>(x);
+    return ((b & 0x7F800000u) == 0x7F800000u) ? 0.0f : clamp(x, -65000.0f, 65000.0f);
 }
-static inline float  _mrtx_powr(float a, float b)   { return pow(max(a, 1e-5f), b); }
-static inline float2 _mrtx_powr(float2 a, float2 b) { return pow(max(a, float2(1e-5f)), b); }
-static inline float3 _mrtx_powr(float3 a, float3 b) { return pow(max(a, float3(1e-5f)), b); }
-static inline float4 _mrtx_powr(float4 a, float4 b) { return pow(max(a, float4(1e-5f)), b); }
-static inline float2 _mrtx_powr(float2 a, float b)  { return pow(max(a, float2(1e-5f)), float2(b)); }
-static inline float3 _mrtx_powr(float3 a, float b)  { return pow(max(a, float3(1e-5f)), float3(b)); }
-static inline float4 _mrtx_powr(float4 a, float b)  { return pow(max(a, float4(1e-5f)), float4(b)); }
-static inline float  _mrtx_sqrt(float x)   { return sqrt(max(x, 0.0f)); }
-static inline float2 _mrtx_sqrt(float2 x)  { return sqrt(max(x, float2(0.0f))); }
-static inline float3 _mrtx_sqrt(float3 x)  { return sqrt(max(x, float3(0.0f))); }
-static inline float4 _mrtx_sqrt(float4 x)  { return sqrt(max(x, float4(0.0f))); }
-static inline float  _mrtx_rsqrt(float x)  { return rsqrt(max(x, 1e-8f)); }
-static inline float2 _mrtx_rsqrt(float2 x) { return rsqrt(max(x, float2(1e-8f))); }
-static inline float3 _mrtx_rsqrt(float3 x) { return rsqrt(max(x, float3(1e-8f))); }
-static inline float4 _mrtx_rsqrt(float4 x) { return rsqrt(max(x, float4(1e-8f))); }
-static inline float2 _mrtx_norm(float2 v) { float l = dot(v, v); return (isfinite(l) && l > 1e-8f) ? (v * rsqrt(l)) : float2(0.0f); }
-static inline float3 _mrtx_norm(float3 v) { float l = dot(v, v); return (isfinite(l) && l > 1e-8f) ? (v * rsqrt(l)) : float3(0.0f, 0.0f, 1.0f); }
-static inline float4 _mrtx_norm(float4 v) { float l = dot(v, v); return (isfinite(l) && l > 1e-8f) ? (v * rsqrt(l)) : float4(0.0f, 0.0f, 0.0f, 1.0f); }
-static inline float  _mrtx_log(float x)   { return log(max(x, 1e-6f)); }
-static inline float2 _mrtx_log(float2 x)  { return log(max(x, float2(1e-6f))); }
-static inline float3 _mrtx_log(float3 x)  { return log(max(x, float3(1e-6f))); }
-static inline float4 _mrtx_log(float4 x)  { return log(max(x, float4(1e-6f))); }
-static inline float  _mrtx_log2(float x)  { return log2(max(x, 1e-6f)); }
-static inline float2 _mrtx_log2(float2 x) { return log2(max(x, float2(1e-6f))); }
-static inline float3 _mrtx_log2(float3 x) { return log2(max(x, float3(1e-6f))); }
-static inline float4 _mrtx_log2(float4 x) { return log2(max(x, float4(1e-6f))); }
-static inline float  _mrtx_acos(float x)  { return acos(clamp(x, -1.0f, 1.0f)); }
-static inline float2 _mrtx_acos(float2 x) { return acos(clamp(x, float2(-1.0f), float2(1.0f))); }
-static inline float3 _mrtx_acos(float3 x) { return acos(clamp(x, float3(-1.0f), float3(1.0f))); }
-static inline float4 _mrtx_acos(float4 x) { return acos(clamp(x, float4(-1.0f), float4(1.0f))); }
-static inline float  _mrtx_asin(float x)  { return asin(clamp(x, -1.0f, 1.0f)); }
-static inline float2 _mrtx_asin(float2 x) { return asin(clamp(x, float2(-1.0f), float2(1.0f))); }
-static inline float3 _mrtx_asin(float3 x) { return asin(clamp(x, float3(-1.0f), float3(1.0f))); }
-static inline float4 _mrtx_asin(float4 x) { return asin(clamp(x, float4(-1.0f), float4(1.0f))); }
+static inline float2 _mrtx_clean2(float2 v) {
+    uint2 b = as_type<uint2>(v);
+    return clamp(select(v, float2(0.0f), (b & 0x7F800000u) == 0x7F800000u), float2(-65000.0f), float2(65000.0f));
+}
+static inline float3 _mrtx_clean3(float3 v) {
+    uint3 b = as_type<uint3>(v);
+    return clamp(select(v, float3(0.0f), (b & 0x7F800000u) == 0x7F800000u), float3(-65000.0f), float3(65000.0f));
+}
+static inline float4 _mrtx_clean4(float4 v) {
+    uint4 b = as_type<uint4>(v);
+    return clamp(select(v, float4(0.0f), (b & 0x7F800000u) == 0x7F800000u), float4(-65000.0f), float4(65000.0f));
+}
+// Fast-math-proof IEEE-754 bitmask NaN/Inf sanitizer + FP16-safe clamp (prevents RGBA16F overflow to Inf).
+static inline float4 _mrtx_finite4(float4 v) {
+    uint4 bits = as_type<uint4>(v);
+    bool4 bad = ((bits & 0x7F800000u) == 0x7F800000u);
+    float4 clean = select(v, float4(0.0f, 0.0f, 0.0f, 1.0f), bad);
+    return clamp(clean, float4(-65000.0f), float4(65000.0f));
+}
+static inline float  _mrtx_powr(float a, float b)   { return exp2(clamp(_mrtx_clean1(b) * log2(clamp(_mrtx_clean1(a), 1e-5f, 65000.0f)), -80.0f, 15.0f)); }
+static inline float2 _mrtx_powr(float2 a, float2 b) { return exp2(clamp(_mrtx_clean2(b) * log2(clamp(_mrtx_clean2(a), float2(1e-5f), float2(65000.0f))), float2(-80.0f), float2(15.0f))); }
+static inline float3 _mrtx_powr(float3 a, float3 b) { return exp2(clamp(_mrtx_clean3(b) * log2(clamp(_mrtx_clean3(a), float3(1e-5f), float3(65000.0f))), float3(-80.0f), float3(15.0f))); }
+static inline float4 _mrtx_powr(float4 a, float4 b) { return exp2(clamp(_mrtx_clean4(b) * log2(clamp(_mrtx_clean4(a), float4(1e-5f), float4(65000.0f))), float4(-80.0f), float4(15.0f))); }
+static inline float2 _mrtx_powr(float2 a, float b)  { return exp2(clamp(float2(_mrtx_clean1(b)) * log2(clamp(_mrtx_clean2(a), float2(1e-5f), float2(65000.0f))), float2(-80.0f), float2(15.0f))); }
+static inline float3 _mrtx_powr(float3 a, float b)  { return exp2(clamp(float3(_mrtx_clean1(b)) * log2(clamp(_mrtx_clean3(a), float3(1e-5f), float3(65000.0f))), float3(-80.0f), float3(15.0f))); }
+static inline float4 _mrtx_powr(float4 a, float b)  { return exp2(clamp(float4(_mrtx_clean1(b)) * log2(clamp(_mrtx_clean4(a), float4(1e-5f), float4(65000.0f))), float4(-80.0f), float4(15.0f))); }
+static inline float  _mrtx_exp(float x)   { return exp(clamp(_mrtx_clean1(x), -80.0f, 10.0f)); }
+static inline float2 _mrtx_exp(float2 x)  { return exp(clamp(_mrtx_clean2(x), float2(-80.0f), float2(10.0f))); }
+static inline float3 _mrtx_exp(float3 x)  { return exp(clamp(_mrtx_clean3(x), float3(-80.0f), float3(10.0f))); }
+static inline float4 _mrtx_exp(float4 x)  { return exp(clamp(_mrtx_clean4(x), float4(-80.0f), float4(10.0f))); }
+static inline float  _mrtx_exp2(float x)  { return exp2(clamp(_mrtx_clean1(x), -80.0f, 15.0f)); }
+static inline float2 _mrtx_exp2(float2 x) { return exp2(clamp(_mrtx_clean2(x), float2(-80.0f), float2(15.0f))); }
+static inline float3 _mrtx_exp2(float3 x) { return exp2(clamp(_mrtx_clean3(x), float3(-80.0f), float3(15.0f))); }
+static inline float4 _mrtx_exp2(float4 x) { return exp2(clamp(_mrtx_clean4(x), float4(-80.0f), float4(15.0f))); }
+static inline float  _mrtx_sqrt(float x)   { return sqrt(max(_mrtx_clean1(x), 0.0f)); }
+static inline float2 _mrtx_sqrt(float2 x)  { return sqrt(max(_mrtx_clean2(x), float2(0.0f))); }
+static inline float3 _mrtx_sqrt(float3 x)  { return sqrt(max(_mrtx_clean3(x), float3(0.0f))); }
+static inline float4 _mrtx_sqrt(float4 x)  { return sqrt(max(_mrtx_clean4(x), float4(0.0f))); }
+static inline float  _mrtx_rsqrt(float x)  { return rsqrt(max(_mrtx_clean1(x), 1e-8f)); }
+static inline float2 _mrtx_rsqrt(float2 x) { return rsqrt(max(_mrtx_clean2(x), float2(1e-8f))); }
+static inline float3 _mrtx_rsqrt(float3 x) { return rsqrt(max(_mrtx_clean3(x), float3(1e-8f))); }
+static inline float4 _mrtx_rsqrt(float4 x) { return rsqrt(max(_mrtx_clean4(x), float4(1e-8f))); }
+static inline float2 _mrtx_norm(float2 v) { float2 c = _mrtx_clean2(v); float l = dot(c, c); return (l > 1e-8f) ? (c * rsqrt(l)) : float2(0.0f); }
+static inline float3 _mrtx_norm(float3 v) { float3 c = _mrtx_clean3(v); float l = dot(c, c); return (l > 1e-8f) ? (c * rsqrt(l)) : float3(0.0f, 0.0f, 1.0f); }
+static inline float4 _mrtx_norm(float4 v) { float4 c = _mrtx_clean4(v); float l = dot(c, c); return (l > 1e-8f) ? (c * rsqrt(l)) : float4(0.0f, 0.0f, 0.0f, 1.0f); }
+static inline float  _mrtx_log(float x)   { return log(clamp(_mrtx_clean1(x), 1e-6f, 65000.0f)); }
+static inline float2 _mrtx_log(float2 x)  { return log(clamp(_mrtx_clean2(x), float2(1e-6f), float2(65000.0f))); }
+static inline float3 _mrtx_log(float3 x)  { return log(clamp(_mrtx_clean3(x), float3(1e-6f), float3(65000.0f))); }
+static inline float4 _mrtx_log(float4 x)  { return log(clamp(_mrtx_clean4(x), float4(1e-6f), float4(65000.0f))); }
+static inline float  _mrtx_log2(float x)  { return log2(clamp(_mrtx_clean1(x), 1e-6f, 65000.0f)); }
+static inline float2 _mrtx_log2(float2 x) { return log2(clamp(_mrtx_clean2(x), float2(1e-6f), float2(65000.0f))); }
+static inline float3 _mrtx_log2(float3 x) { return log2(clamp(_mrtx_clean3(x), float3(1e-6f), float3(65000.0f))); }
+static inline float4 _mrtx_log2(float4 x) { return log2(clamp(_mrtx_clean4(x), float4(1e-6f), float4(65000.0f))); }
+static inline float  _mrtx_acos(float x)  { return acos(clamp(_mrtx_clean1(x), -1.0f, 1.0f)); }
+static inline float2 _mrtx_acos(float2 x) { return acos(clamp(_mrtx_clean2(x), float2(-1.0f), float2(1.0f))); }
+static inline float3 _mrtx_acos(float3 x) { return acos(clamp(_mrtx_clean3(x), float3(-1.0f), float3(1.0f))); }
+static inline float4 _mrtx_acos(float4 x) { return acos(clamp(_mrtx_clean4(x), float4(-1.0f), float4(1.0f))); }
+static inline float  _mrtx_asin(float x)  { return asin(clamp(_mrtx_clean1(x), -1.0f, 1.0f)); }
+static inline float2 _mrtx_asin(float2 x) { return asin(clamp(_mrtx_clean2(x), float2(-1.0f), float2(1.0f))); }
+static inline float3 _mrtx_asin(float3 x) { return asin(clamp(_mrtx_clean3(x), float3(-1.0f), float3(1.0f))); }
+static inline float4 _mrtx_asin(float4 x) { return asin(clamp(_mrtx_clean4(x), float4(-1.0f), float4(1.0f))); }
 """.strip()
 
 
 def _rewrite_safe_math(code: str) -> str:
-    """Replace Metal math ops that yield NaN on negative/zero/out-of-domain inputs with safe inline helpers."""
+    """Replace Metal math ops that yield NaN/Inf on negative/zero/overflow inputs with safe inline helpers."""
     code = re.sub(r"\bfast::powr\s*\(", "_mrtx_powr(", code)
     code = re.sub(r"(?<![A-Za-z0-9_:])powr\s*\(", "_mrtx_powr(", code)
+    code = re.sub(r"\bfast::pow\s*\(", "_mrtx_powr(", code)
+    code = re.sub(r"(?<![A-Za-z0-9_:])pow\s*\(", "_mrtx_powr(", code)
+    code = re.sub(r"\bfast::exp2\s*\(", "_mrtx_exp2(", code)
+    code = re.sub(r"(?<![A-Za-z0-9_:])exp2\s*\(", "_mrtx_exp2(", code)
+    code = re.sub(r"\bfast::exp\s*\(", "_mrtx_exp(", code)
+    code = re.sub(r"(?<![A-Za-z0-9_:])exp\s*\(", "_mrtx_exp(", code)
     code = re.sub(r"\bfast::inversesqrt\s*\(", "_mrtx_rsqrt(", code)
     code = re.sub(r"(?<![A-Za-z0-9_:])inversesqrt\s*\(", "_mrtx_rsqrt(", code)
     code = re.sub(r"\bfast::rsqrt\s*\(", "_mrtx_rsqrt(", code)
@@ -513,7 +547,7 @@ def _normalize_function_signature(
     combined = _rewrite_custom_params_vec(combined)
 
     preamble_parts = [
-        f"// Generated by MetalRTX Studio v0.5.0 — Pass: {patch.pass_name} (target: {runtime_target})",
+        f"// Generated by MetalRTX Studio v0.5.1 — Pass: {patch.pass_name} (target: {runtime_target})",
         "// Target: Apple Silicon iOS/iPadOS Metal 2.4 (full float precision preserved)",
         "#include <metal_stdlib>",
         "#include <simd/simd.h>",

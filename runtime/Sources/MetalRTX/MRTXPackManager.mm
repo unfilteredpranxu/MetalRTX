@@ -1,5 +1,5 @@
 // MRTXPackManager.mm — Universal Native Metal `.mclpack` Loader, 8-Target MRT Ping-Pong Pool,
-// Native 2D/3D LUT Loader, 16-Slot MRT Pool, Async Compiler & Bundled MetalRTX_Cinema v2.1.0 (v0.6.0).
+// Native 2D/3D LUT Loader, 16-Slot MRT Pool, Async Compiler & Bundled MetalRTX_Cinema v2.1.0 (v0.6.1).
 //
 // Strictly ARC-safe, zero non-trivial C++ global constructors, zero UI-thread stalls,
 // sandbox-relative paths via NSSearchPathForDirectoriesInDomains only.
@@ -784,7 +784,7 @@ extern "C" void MRTXSessionLogReset(NSString *banner) {
     os_unfair_lock_lock(&g_sessionLogLock);
     NSString *path = sessionLogPath();
     if (path) {
-        NSString *payload = [NSString stringWithFormat:@"%@\n", banner ?: @"=== MetalRTX v0.6.0 Session Log ==="];
+        NSString *payload = [NSString stringWithFormat:@"%@\n", banner ?: @"=== MetalRTX v0.6.1 Session Log ==="];
         [payload writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
     }
     os_unfair_lock_unlock(&g_sessionLogLock);
@@ -1939,9 +1939,10 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                 NSMutableDictionary<NSString *, NSString *> *shaderSources = [NSMutableDictionary dictionary];
                 NSMutableSet<NSString *> *failedShaderFiles = [NSMutableSet set];
                 MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
-                // Disable fast-math on converted Java packs so Metal actually executes isfinite()/isnan()/isinf()
-                // inside _mrtx_finite4() (kills Complementary composite4 nan=5). Keep fastMath ON for native_metal.
-                const BOOL useFastMath = [info.packType isEqualToString:@"native_metal"] ? YES : NO;
+                // Restore fastMathEnabled = YES for all packs (v0.6.0 proved fastMath=NO cut A16 FPS 4-5x).
+                // Studio v0.5.1 uses IEEE-754 integer bitmask NaN/Inf/FP16 sanitization in _mrtx_finite4(),
+                // which Metal's fast-math optimizer cannot eliminate.
+                const BOOL useFastMath = YES;
                 opts.fastMathEnabled = useFastMath;
                 hashKey = fnv1aBytes(&useFastMath, sizeof(useFastMath), hashKey);
 
@@ -2050,11 +2051,6 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
 
                     BOOL isFinal = [pdDict[@"is_final"] boolValue];
                     MTLPixelFormat outFmt = parsePixelFormat(pdDict[@"pixel_format"]);
-                    // Render converted packs' final pass into HDR RGBA16Float so mrtx_copy_fs applies
-                    // Pack Exposure + HDR shoulder/log rolloff BEFORE clamping into the BGRA8Unorm drawable.
-                    MTLPixelFormat passFmt = (isFinal && ![info.packType isEqualToString:@"native_metal"])
-                        ? MTLPixelFormatRGBA16Float
-                        : outFmt;
                     NSArray<NSString *> *inNames = [pdDict[@"inputs"] isKindOfClass:[NSArray class]] ? pdDict[@"inputs"] : @[];
                     NSString *outName = [pdDict[@"output"] isKindOfClass:[NSString class]] ? pdDict[@"output"] : passName;
                     NSArray<NSString *> *outTargets = nil;
@@ -2067,6 +2063,15 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                     NSString *srcText = shaderSources[shaderFile];
                     BOOL shaderUsesMRT = (srcText.length > 0 && [srcText containsString:[NSString stringWithFormat:@"fragment MRTXFragOut %@(", fragName]]);
                     BOOL isMRT = (!isFinal && (shaderUsesMRT || outTargets.count >= 2));
+                    // Converted non-final passes targeting colortex0..15 render into the RGBA16Float ping-pong pool
+                    // (fixes Complementary composite4/composite7 BGRA8 PSO vs RGBA16F attachment mismatch -> nan=192).
+                    // Converted final passes also render into HDR RGBA16Float so mrtx_copy_fs applies exposure/rolloff.
+                    BOOL writesColortexPool = (!isFinal && !isMRT && outTargets.count == 1 &&
+                                               parseColortexIndex(outTargets.firstObject) >= 0 &&
+                                               ![info.packType isEqualToString:@"native_metal"]);
+                    MTLPixelFormat passFmt = ((isFinal || writesColortexPool) && ![info.packType isEqualToString:@"native_metal"])
+                        ? MTLPixelFormatRGBA16Float
+                        : outFmt;
                     NSArray<NSNumber *> *mrtSlots = isMRT
                         ? parseMRTColorSlotsFromSource(srcText, fragName, outTargets.count)
                         : @[@0];

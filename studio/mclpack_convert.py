@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MetalRTX Studio v0.5.0 CLI — Convert Iris/OptiFine Java shader packs to native .mclpack bundles."""
+"""MetalRTX Studio v0.5.1 CLI — Convert Iris/OptiFine Java shader packs to native .mclpack bundles."""
 
 from __future__ import annotations
 
@@ -77,7 +77,7 @@ def main(argv: list[str] | None = None) -> int:
         tc = res.report["toolchain"]
         stats = res.report["spirv_stats"]
         status = res.report["status"]
-        print(f"[MetalRTX Studio v0.5.0] {res.pack_name} ({res.pack_id}) -> {status}")
+        print(f"[MetalRTX Studio v0.5.1] {res.pack_name} ({res.pack_id}) -> {status}")
         print(f"  Output:    {res.output_dir}")
         if res.zip_path:
             print(f"  Archive:   {res.zip_path}")

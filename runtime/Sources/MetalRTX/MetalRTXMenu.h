@@ -21,7 +21,7 @@ typedef struct MetalRTXSettingsSnapshot {
     int timeOverride;         // 0=Auto, 1=Noon, 2=Sunset, 3=Night
     float packExposureGain;   // 0.01 - 2.50 (default 1.00, converted .mclpack packs)
     BOOL packSoftTonemap;     // default YES (ACES shoulder / log rolloff for HDR converted packs)
-    BOOL ssShadowsEnabled;    // default YES (half-res screen-space directional contact shadows)
+    BOOL ssShadowsEnabled;    // default NO (half-res screen-space directional contact shadows)
     int dimensionOverride;    // 0=Auto, 1=Overworld, 2=Nether, 3=End
 } MetalRTXSettingsSnapshot;
 
@@ -34,7 +34,7 @@ void MetalRTXMenuLoadSettings(void);
 /// Snapshot current settings (lock-protected, safe from render thread).
 MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void);
 
-/// Install the draggable "MRTX · FPS" pill and lightweight v0.6.0 panel.
+/// Install the draggable "MRTX · FPS" pill and lightweight v0.6.1 panel.
 void MetalRTXMenuInstallWithRetry(int remainingAttempts,
                                   MetalRTXDumpCallback dumpCallback,
                                   MetalRTXDeviceCallback deviceCallback);

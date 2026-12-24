@@ -490,7 +490,7 @@ class EndToEndConversionTests(unittest.TestCase):
             self.assertTrue(res.success, f"{zp.name} failed: {res.validation.errors} / {res.report['passes']}")
             self.assertEqual(res.validation.error_count if hasattr(res.validation, "error_count") else len(res.validation.errors), 0)
             self.assertEqual(res.manifest["device_target"]["id"], target)
-            self.assertEqual(res.report["studio_version"], "0.5.0")
+            self.assertEqual(res.report["studio_version"], "0.5.1")
             self.assertEqual(res.manifest["runtime_target"], "v0.6")
             self.assertIn("gbufferContract", res.manifest)
 
@@ -789,6 +789,51 @@ class EndToEndConversionTests(unittest.TestCase):
         self.assertNotIn("* 350.0", s11_msl)
         self.assertIn("0.001000000047497451305389404296875", s11_msl)
 
+    def test_v051_fastmath_proof_bitmask_fp16_mrt_sanitizer(self) -> None:
+        pack_root = self.tmpdir / "fp16_mrt_pack"
+        (pack_root / "shaders").mkdir(parents=True)
+        (pack_root / "shaders" / "composite.fsh").write_text(
+            "#version 330\n"
+            "uniform sampler2D colortex0;\n"
+            "in vec2 texcoord;\n"
+            "/* DRAWBUFFERS:01 */\n"
+            "layout(location = 0) out vec4 outColor;\n"
+            "layout(location = 1) out vec4 outData;\n"
+            "void main() {\n"
+            "    vec3 c = texture(colortex0, texcoord).rgb;\n"
+            "    float e = exp(c.r * 100.0) + exp2(c.g * 80.0);\n"
+            "    outColor = vec4(c * e, 1.0);\n"
+            "    outData = vec4(1e6, -1e6, pow(c.b, 2.2), 1.0);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "final.fsh").write_text(
+            "#version 330\n"
+            "uniform sampler2D colortex0;\n"
+            "in vec2 texcoord;\n"
+            "layout(location = 0) out vec4 outColor;\n"
+            "void main() {\n"
+            "    outColor = texture(colortex0, texcoord);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        res = convert_pack(pack_root, self.tmpdir / "out_fp16_mrt", make_zip=False, runtime_target="v0.6")
+        self.assertTrue(res.success, f"Conversion failed: {res.validation.errors}")
+        self.assertEqual(res.report["studio_version"], "0.5.1")
+        msl = (Path(res.output_dir) / "shaders" / "composite.metal").read_text(encoding="utf-8")
+        for token in (
+            "as_type<uint4>",
+            "0x7F800000u",
+            "65000.0f",
+            "_mrtx_exp(",
+            "_mrtx_exp2(",
+            "_mrtx_powr(",
+            "_mrtx_finite4(",
+            "struct MRTXFragOut",
+        ):
+            self.assertIn(token, msl, f"Missing {token} in generated composite.metal")
+        self.assertGreaterEqual(msl.count("_mrtx_finite4("), 2)
+
 
 class WebServerTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -817,7 +862,7 @@ class WebServerTests(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             health = json.loads(resp.read().decode("utf-8"))
             self.assertTrue(health["toolchain"]["ready"])
-            self.assertEqual(health["studio_version"], "0.5.0")
+            self.assertEqual(health["studio_version"], "0.5.1")
             self.assertIn("glslang_version", health["toolchain"])
             self.assertEqual(len(health["device_targets"]), 3)
             self.assertEqual(health["runtime_targets"], ["v0.6", "v0.5", "v0.4"])

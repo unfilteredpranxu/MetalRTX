@@ -1,4 +1,4 @@
-# MetalRTX Studio v0.5.0 — Lightweight Web Converter Container
+# MetalRTX Studio v0.5.1 — Lightweight Web Converter Container
 # Deploy directly to Hugging Face Spaces (Docker) or Render with zero setup.
 FROM python:3.12-slim
 

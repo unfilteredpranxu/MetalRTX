@@ -1,4 +1,4 @@
-// MetalRTX.mm — Phase 1+2+3 Custom Metal Runtime, 16-Slot MRT Pool, Pack-Aware Synth G-Buffer, SS Shadows & Deep GPU Probe (v0.6.0)
+// MetalRTX.mm — Phase 1+2+3 Custom Metal Runtime, 16-Slot MRT Pool, Pack-Aware Synth G-Buffer, SS Shadows & Deep GPU Probe (v0.6.1)
 //
 // Features:
 //   - Zero Vibrant Visuals dependency.
@@ -269,7 +269,7 @@ struct ActiveWorldFrame {
     float liveCamBasis[9] = {};
     MTLPixelFormat colorFormat = MTLPixelFormatBGRA8Unorm;
     MTLPixelFormat depthFormat = MTLPixelFormatDepth32Float_Stencil8;
-    MetalRTXSettingsSnapshot settings = {YES, 0.35f, 0.35f, 1.05f, 0.20f, 1.0f, YES, NO, 0, 0, 1.00f, YES, YES, 0};
+    MetalRTXSettingsSnapshot settings = {YES, 0.35f, 0.35f, 1.05f, 0.20f, 1.0f, YES, NO, 0, 0, 1.00f, YES, NO, 0};
 };
 
 struct LiveEnvTracker {
@@ -283,6 +283,17 @@ struct LiveEnvTracker {
     float prevProj[16] = {};
     float prevModelView[16] = {};
     float prevCamPos[4] = {0.0f, 64.0f, 0.0f, 1.0f};
+};
+
+struct PassGraphEntry {
+    uint32_t passIndex = 0;
+    std::string label;
+    uint32_t colorCount = 0;
+    std::string colorDesc;
+    bool hasDepth = false;
+    std::string depthDesc;
+    uint32_t drawCount = 0;
+    bool isInternal = false;
 };
 
 struct RedirectedEncoderInfo {
@@ -355,6 +366,12 @@ std::atomic<double> &drawableHeight() { static auto *v = new std::atomic<double>
 std::atomic<uintptr_t> &lastDrawableTexPtr() { static auto *v = new std::atomic<uintptr_t>(0); return *v; }
 std::atomic<uintptr_t> &pendingPass3EncoderPtr() { static auto *v = new std::atomic<uintptr_t>(0); return *v; }
 std::atomic<uint32_t> &frameCounter() { static auto *v = new std::atomic<uint32_t>(0); return *v; }
+std::atomic<bool> &passGraphArmed() { static auto *v = new std::atomic<bool>(false); return *v; }
+std::atomic<bool> &passGraphRecording() { static auto *v = new std::atomic<bool>(false); return *v; }
+std::mutex &passGraphMutex() { static auto *v = new std::mutex(); return *v; }
+std::vector<PassGraphEntry> &passGraphEntries() { static auto *v = new std::vector<PassGraphEntry>(); return *v; }
+std::unordered_map<uintptr_t, size_t> &passGraphEncMap() { static auto *v = new std::unordered_map<uintptr_t, size_t>(); return *v; }
+std::string &passGraphTag() { static auto *v = new std::string(); return *v; }
 
 // Trivially initialized globals ONLY.
 static bool g_cametalLayerSwizzled = false;
@@ -1093,6 +1110,141 @@ BOOL ensureOffscreenTextures(id<MTLDevice> device,
 // Execute Post-Process & Optional MetalFX Spatial Upscale (before Pass 11)
 // ---------------------------------------------------------------------------
 
+static inline NSString *shortFmtName(MTLPixelFormat fmt) {
+    switch (fmt) {
+        case MTLPixelFormatRGBA16Float: return @"RGBA16F";
+        case MTLPixelFormatBGRA8Unorm:  return @"BGRA8";
+        case MTLPixelFormatBGRA8Unorm_sRGB: return @"BGRA8_sRGB";
+        case MTLPixelFormatRGBA8Unorm:  return @"RGBA8";
+        case MTLPixelFormatR32Float:    return @"R32F";
+        case MTLPixelFormatDepth32Float_Stencil8: return @"D32F_S8";
+        case MTLPixelFormatDepth32Float: return @"D32F";
+        default: return pixelFormatName(fmt);
+    }
+}
+
+static constexpr size_t kMaxPassGraphEntries = 128;
+
+static void recordPassGraphDescriptor(MTLRenderPassDescriptor *rpd,
+                                      NSString *label,
+                                      id<MTLRenderCommandEncoder> enc,
+                                      bool isInternal,
+                                      uint32_t fixedDraws) {
+    if (!passGraphRecording().load(std::memory_order_relaxed) || !rpd) return;
+    std::lock_guard<std::mutex> lock(passGraphMutex());
+    auto &entries = passGraphEntries();
+    if (entries.size() >= kMaxPassGraphEntries) return;
+
+    PassGraphEntry entry;
+    entry.passIndex = static_cast<uint32_t>(entries.size());
+    entry.label = fromNSString(label ?: (enc ? enc.label : nil));
+    entry.isInternal = isInternal;
+    entry.drawCount = fixedDraws;
+
+    NSMutableArray<NSString *> *cParts = [NSMutableArray array];
+    for (NSUInteger i = 0; i < 8; ++i) {
+        MTLRenderPassColorAttachmentDescriptor *ca = rpd.colorAttachments[i];
+        if (!ca || !ca.texture) continue;
+        entry.colorCount++;
+        [cParts addObject:[NSString stringWithFormat:@"c%lu:%@ %lux%lu L:%@ S:%@",
+                           (unsigned long)i,
+                           shortFmtName(ca.texture.pixelFormat),
+                           (unsigned long)ca.texture.width,
+                           (unsigned long)ca.texture.height,
+                           loadActionName(ca.loadAction),
+                           storeActionName(ca.storeAction)]];
+    }
+    entry.colorDesc = fromNSString([cParts componentsJoinedByString:@","]);
+
+    MTLRenderPassDepthAttachmentDescriptor *da = rpd.depthAttachment;
+    if (da && da.texture) {
+        entry.hasDepth = true;
+        NSString *dStr = [NSString stringWithFormat:@"%@ %lux%lu L:%@ S:%@",
+                          shortFmtName(da.texture.pixelFormat),
+                          (unsigned long)da.texture.width,
+                          (unsigned long)da.texture.height,
+                          loadActionName(da.loadAction),
+                          storeActionName(da.storeAction)];
+        entry.depthDesc = fromNSString(dStr);
+    }
+
+    size_t idx = entries.size();
+    entries.push_back(std::move(entry));
+    if (!isInternal && enc) {
+        passGraphEncMap()[reinterpret_cast<uintptr_t>((__bridge void *)enc)] = idx;
+    }
+}
+
+static inline void recordPassGraphDraw(id enc) {
+    if (!passGraphRecording().load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> lock(passGraphMutex());
+    auto &map = passGraphEncMap();
+    auto it = map.find(reinterpret_cast<uintptr_t>((__bridge void *)enc));
+    if (it != map.end()) {
+        auto &entries = passGraphEntries();
+        if (it->second < entries.size()) {
+            entries[it->second].drawCount++;
+        }
+    }
+}
+
+static inline void closePassGraphEncoder(id enc) {
+    if (!passGraphRecording().load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> lock(passGraphMutex());
+    auto &map = passGraphEncMap();
+    auto it = map.find(reinterpret_cast<uintptr_t>((__bridge void *)enc));
+    if (it != map.end()) {
+        auto &entries = passGraphEntries();
+        if (it->second < entries.size() && entries[it->second].label.empty()) {
+            NSString *lbl = [(id<MTLRenderCommandEncoder>)enc label];
+            if (lbl) entries[it->second].label = fromNSString(lbl);
+        }
+        map.erase(it);
+    }
+}
+
+static void flushOrArmPassGraphOnPresent() {
+    if (passGraphRecording().load(std::memory_order_acquire)) {
+        std::vector<PassGraphEntry> snapshot;
+        std::string tag;
+        {
+            std::lock_guard<std::mutex> lock(passGraphMutex());
+            snapshot.swap(passGraphEntries());
+            passGraphEncMap().clear();
+            tag = passGraphTag();
+            passGraphRecording().store(false, std::memory_order_release);
+        }
+        if (!snapshot.empty() && g_ioQueue) {
+            dispatch_async(g_ioQueue, ^{
+                @autoreleasepool {
+                    NSMutableString *msg = [NSMutableString stringWithFormat:
+                        @"\n[PASS_GRAPH %s] totalPasses=%lu\n",
+                        tag.empty() ? "frame" : tag.c_str(),
+                        (unsigned long)snapshot.size()];
+                    for (const PassGraphEntry &e : snapshot) {
+                        [msg appendFormat:@"  P%02u [%s] label=%s colors=%u(%s) depth=%s draws=%u\n",
+                                          e.passIndex,
+                                          e.isInternal ? "MRTX" : "MCPE",
+                                          e.label.empty() ? "-" : e.label.c_str(),
+                                          e.colorCount,
+                                          e.colorDesc.empty() ? "none" : e.colorDesc.c_str(),
+                                          e.hasDepth ? e.depthDesc.c_str() : "none",
+                                          e.drawCount];
+                    }
+                    MRTXSessionLogAppend(msg);
+                }
+            });
+        }
+        return;
+    }
+    if (passGraphArmed().exchange(false, std::memory_order_acq_rel)) {
+        std::lock_guard<std::mutex> lock(passGraphMutex());
+        passGraphEntries().clear();
+        passGraphEncMap().clear();
+        passGraphRecording().store(true, std::memory_order_release);
+    }
+}
+
 void encodeFullscreenPass(id<MTLCommandBuffer> cmdBuf,
                           id<MTLTexture> target,
                           id<MTLRenderPipelineState> pso,
@@ -1128,6 +1280,7 @@ void encodeFullscreenPass(id<MTLCommandBuffer> cmdBuf,
     [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [enc endEncoding];
+    recordPassGraphDescriptor(rpd, label, nil, true, 1);
 }
 
 void encodeOpaqueDepthSnapshot(id<MTLCommandBuffer> cmdBuf) {
@@ -1177,6 +1330,7 @@ void encodeSynthShadow(id<MTLCommandBuffer> cmdBuf,
     [enc setFragmentBytes:&su length:sizeof(su) atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [enc endEncoding];
+    recordPassGraphDescriptor(rpd, @"MRTX_SSShadowPass", nil, true, 1);
 }
 
 void encodeSynthGBuffer(id<MTLCommandBuffer> cmdBuf,
@@ -1222,6 +1376,7 @@ void encodeSynthGBuffer(id<MTLCommandBuffer> cmdBuf,
     [enc setFragmentBytes:&su length:sizeof(su) atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [enc endEncoding];
+    recordPassGraphDescriptor(rpd, @"MRTX_SynthGBufferPrePass", nil, true, 1);
 }
 
 void setIdentity4x4(float m[16]) {
@@ -1707,14 +1862,21 @@ id<MTLTexture> resolvePackInputTexture(NSString *inputName,
         return res.opaqueDepthTex ?: res.depthWhiteTex ?: res.worldColor;
     }
 
-    id<MTLTexture> direct = passOutputs[inputName];
-    if (direct) return direct;
+    // Named chained pass outputs (e.g. "colortex4_composite5") take priority over slot lookup.
+    if ([lowIn rangeOfString:@"_"].location != NSNotFound) {
+        id<MTLTexture> chained = passOutputs[inputName];
+        if (chained) return chained;
+    }
 
-    // Check active ping-pong colortex0..colortex15 slot.
+    // Canonical colortex0..colortex15 & legacy aliases ALWAYS read from activeColortex[]
+    // (never from passOutputs, preventing MRT read/write ping-pong hazards).
     NSInteger cSlot = parseColortexSlotRuntime(inputName);
     if (cSlot >= 0 && cSlot < 16 && activeColortex[cSlot]) {
         return activeColortex[cSlot];
     }
+
+    id<MTLTexture> direct = passOutputs[inputName];
+    if (direct) return direct;
 
     // Native Metal fallback when slot wasn't seeded by synth G-buffer.
     if ([lowIn isEqualToString:@"colortex0"]) return res.worldColor;
@@ -1748,6 +1910,7 @@ void encodeClearColorTexture(id<MTLCommandBuffer> cmdBuf,
     if (!enc) return;
     enc.label = label;
     [enc endEncoding];
+    recordPassGraphDescriptor(rpd, label, nil, true, 0);
 }
 
 static constexpr uint32_t kMaxProbeCheckpoints = 64;
@@ -1835,19 +1998,6 @@ static inline int32_t normalEncodingModeFromString(NSString *s) {
     return 0;
 }
 
-static inline NSString *shortFmtName(MTLPixelFormat fmt) {
-    switch (fmt) {
-        case MTLPixelFormatRGBA16Float: return @"RGBA16F";
-        case MTLPixelFormatBGRA8Unorm:  return @"BGRA8";
-        case MTLPixelFormatBGRA8Unorm_sRGB: return @"BGRA8_sRGB";
-        case MTLPixelFormatRGBA8Unorm:  return @"RGBA8";
-        case MTLPixelFormatR32Float:    return @"R32F";
-        case MTLPixelFormatDepth32Float_Stencil8: return @"D32F_S8";
-        case MTLPixelFormatDepth32Float: return @"D32F";
-        default: return pixelFormatName(fmt);
-    }
-}
-
 static void encodeGenerateMipmapsSafe(id<MTLCommandBuffer> cmdBuf, id<MTLTexture> tex) {
     if (!cmdBuf || !tex || tex.mipmapLevelCount <= 1) return;
     id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
@@ -1921,6 +2071,11 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
             probeMeta = [NSMutableArray array];
             probeHeader = [NSMutableString string];
         }
+        {
+            std::lock_guard<std::mutex> lock(passGraphMutex());
+            passGraphTag() = fromNSString([NSString stringWithFormat:@"%@/%@", probePackLabel, probeProfileLabel]);
+        }
+        passGraphArmed().store(true, std::memory_order_release);
     }
 
     // If a converted pack's final pass failed to compile (e.g. skippedPassCount > 0 && !hasFinalPass),
@@ -1999,10 +2154,11 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
             ? getPoolSlotTex(pack.colortexPingA, matSlot) : nil;
         if (tScene) {
             encodeSynthGBuffer(cmdBuf, su, tScene, tLM, tNorm, tMat);
-            activeColortex[scSlot] = tScene; pingFlip[scSlot] = true;
-            if (tLM)   { activeColortex[lmSlot]  = tLM;   pingFlip[lmSlot]  = true; }
-            if (tNorm) { activeColortex[nrmSlot] = tNorm; pingFlip[nrmSlot] = true; }
-            if (tMat)  { activeColortex[matSlot] = tMat;  pingFlip[matSlot] = true; }
+            // Invariant: pingFlip[slot] == false means activeColortex[slot] is PingA (read) and write goes to PingB.
+            activeColortex[scSlot] = tScene; pingFlip[scSlot] = false;
+            if (tLM)   { activeColortex[lmSlot]  = tLM;   pingFlip[lmSlot]  = false; }
+            if (tNorm) { activeColortex[nrmSlot] = tNorm; pingFlip[nrmSlot] = false; }
+            if (tMat)  { activeColortex[matSlot] = tMat;  pingFlip[matSlot] = false; }
             if (probeBuf) {
                 encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta, tScene, res.worldDepth,
                                       @"synth_gbuffer", [NSString stringWithFormat:@"o0:C%ld(scene)", (long)scSlot]);
@@ -2039,7 +2195,7 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                                      res.linearSampler, nil, rawSeedU,
                                      [NSString stringWithFormat:@"MRTX_SeedLive_C%d", i]);
                 activeColortex[i] = ctA;
-                pingFlip[i] = true;
+                pingFlip[i] = false;
                 if ((pack.mipmappedColortexMask & bit) != 0) encodeGenerateMipmapsSafe(cmdBuf, ctA);
                 if (probeBuf) {
                     encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta, ctA, res.worldDepth,
@@ -2099,6 +2255,15 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
     for (MRTXCompiledPass *cp in pack.passes) {
         if (!cp.pipelineState) continue;
 
+        // (a) FIRST resolve ALL input textures using the current read state (activeColortex[] / prior outputs)
+        //     BEFORE assigning or mutating any output attachment or ping-pong state.
+        NSMutableArray *resolvedInputs = [NSMutableArray arrayWithCapacity:cp.inputNames.count];
+        for (NSString *inName in cp.inputNames) {
+            id<MTLTexture> inTex = resolvePackInputTexture(inName, res, pack, activeColortex, outputs);
+            [resolvedInputs addObject:(inTex ?: (id)[NSNull null])];
+        }
+
+        // (b) NEXT assign ALL output color attachments to the opposite write ping-pong slot (!pingFlip[slot]).
         MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
         id<MTLTexture> primaryTarget = nil;
         NSInteger writtenSlots[16];
@@ -2117,9 +2282,10 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                     NSInteger parsed = parseColortexSlotRuntime(cp.outputTargets[targetIdx]);
                     if (parsed >= 0 && parsed < 16) ctxIdx = parsed;
                 }
+                // pingFlip[ctxIdx] == false -> read PingA, write PingB; true -> read PingB, write PingA.
                 id<MTLTexture> writeTex = pingFlip[ctxIdx]
-                    ? getPoolSlotTex(pack.colortexPingB, ctxIdx)
-                    : getPoolSlotTex(pack.colortexPingA, ctxIdx);
+                    ? getPoolSlotTex(pack.colortexPingA, ctxIdx)
+                    : getPoolSlotTex(pack.colortexPingB, ctxIdx);
                 if (!writeTex) continue;
                 rpd.colorAttachments[attSlot].texture = writeTex;
                 rpd.colorAttachments[attSlot].loadAction = MTLLoadActionDontCare;
@@ -2131,9 +2297,6 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                     writtenLabelList[writtenCount] = [NSString stringWithFormat:@"o%lu:C%ld", (unsigned long)targetIdx, (long)ctxIdx];
                     writtenCount++;
                 }
-                NSString *ctKey = [NSString stringWithFormat:@"colortex%ld", (long)ctxIdx];
-                outputs[[NSString stringWithFormat:@"%@_%@", ctKey, cp.name]] = writeTex;
-                outputs[ctKey] = writeTex;
                 targetIdx++;
             }
             if (!primaryTarget) continue;
@@ -2146,14 +2309,16 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                 primaryTarget = res.postOut;
             } else if (!cp.isFinal && singleCtx >= 0 && singleCtx < 16 && !isNativePack) {
                 id<MTLTexture> writeTex = pingFlip[singleCtx]
-                    ? getPoolSlotTex(pack.colortexPingB, singleCtx)
-                    : getPoolSlotTex(pack.colortexPingA, singleCtx);
-                primaryTarget = writeTex ?: cp.renderTargetTex;
-                if (writeTex) {
+                    ? getPoolSlotTex(pack.colortexPingA, singleCtx)
+                    : getPoolSlotTex(pack.colortexPingB, singleCtx);
+                if (writeTex && writeTex.pixelFormat == cp.outputPixelFormat) {
+                    primaryTarget = writeTex;
                     writtenSlots[writtenCount] = singleCtx;
                     writtenTexList[writtenCount] = writeTex;
                     writtenLabelList[writtenCount] = [NSString stringWithFormat:@"o0:C%ld", (long)singleCtx];
                     writtenCount++;
+                } else {
+                    primaryTarget = cp.renderTargetTex;
                 }
             } else {
                 primaryTarget = cp.renderTargetTex;
@@ -2177,10 +2342,21 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
         [enc setRenderPipelineState:cp.pipelineState];
 
         NSUInteger texIdx = 0;
+        BOOL hasRWHazard = NO;
         NSMutableArray<NSString *> *boundDesc = probeHeader ? [NSMutableArray array] : nil;
         for (NSString *inName in cp.inputNames) {
-            id<MTLTexture> inTex = resolvePackInputTexture(inName, res, pack, activeColortex, outputs);
-            if (inTex) [enc setFragmentTexture:inTex atIndex:texIdx];
+            id obj = (texIdx < resolvedInputs.count) ? resolvedInputs[texIdx] : [NSNull null];
+            id<MTLTexture> inTex = (obj && obj != [NSNull null]) ? (id<MTLTexture>)obj : nil;
+            if (inTex) {
+                [enc setFragmentTexture:inTex atIndex:texIdx];
+                const void *inPtr = (__bridge const void *)inTex;
+                for (int wi = 0; wi < writtenCount; ++wi) {
+                    if (writtenTexList[wi] && (__bridge const void *)writtenTexList[wi] == inPtr) {
+                        hasRWHazard = YES;
+                        break;
+                    }
+                }
+            }
             if (boundDesc) {
                 [boundDesc addObject:[NSString stringWithFormat:@"t%lu:%@=%@(%lux%lu,%@,m%lu)",
                                       (unsigned long)texIdx, inName,
@@ -2201,10 +2377,11 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                                     (unsigned long)wt.width, (unsigned long)wt.height,
                                     shortFmtName(wt.pixelFormat)]];
             }
-            [probeHeader appendFormat:@"  [BIND %@] out=[%@] <- [%@]\n",
+            [probeHeader appendFormat:@"  [BIND %@] out=[%@] <- [%@]%@\n",
                                       cp.name,
                                       [outDesc componentsJoinedByString:@", "],
-                                      [boundDesc componentsJoinedByString:@", "]];
+                                      [boundDesc componentsJoinedByString:@", "],
+                                      hasRWHazard ? @" [HAZARD_RW_SAME_TEX]" : @""];
         }
         if (res.linearSampler)  [enc setFragmentSamplerState:res.linearSampler atIndex:0];
         if (res.nearestSampler) [enc setFragmentSamplerState:res.nearestSampler atIndex:1];
@@ -2212,17 +2389,25 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
         [enc setFragmentBytes:&eu length:sizeof(eu) atIndex:1];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
+        recordPassGraphDescriptor(rpd, enc.label, nil, true, 1);
 
-        // Flip ping-pong slots (0..15), regenerate mipmaps if needed, and probe EVERY MRT output.
+        // (c) ONLY AFTER encoding finishes, flip pingFlip[slot], publish activeColortex[slot],
+        //     record named outputs (never overwriting canonical "colortexN"), regenerate mipmaps, and probe.
+        bool slotFlipped[16] = {};
         for (int i = 0; i < writtenCount; ++i) {
             NSInteger ctxIdx = writtenSlots[i];
             id<MTLTexture> wt = writtenTexList[i];
             if (ctxIdx >= 0 && ctxIdx < 16 && wt) {
                 activeColortex[ctxIdx] = wt;
+                NSString *ctKey = [NSString stringWithFormat:@"colortex%ld", (long)ctxIdx];
+                outputs[[NSString stringWithFormat:@"%@_%@", ctKey, cp.name]] = wt;
                 if ((pack.mipmappedColortexMask & (1u << (uint32_t)ctxIdx)) != 0) {
                     encodeGenerateMipmapsSafe(cmdBuf, wt);
                 }
-                pingFlip[ctxIdx] = !pingFlip[ctxIdx];
+                if (!slotFlipped[ctxIdx]) {
+                    pingFlip[ctxIdx] = !pingFlip[ctxIdx];
+                    slotFlipped[ctxIdx] = true;
+                }
             }
             if (probeBuf && wt) {
                 encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta,
@@ -2368,7 +2553,7 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                                 if (terrCnt > 4.0f && terrMax < 0.002f) [flags addObject:@"TERRAIN_BLACK"];
                                 if (skyCnt > 4.0f && skyMax < 0.002f) [flags addObject:@"SKY_BLACK"];
                             }
-                            if ((minRGB > 0.99f && maxRGB > 0.995f) || avgLum > 0.98f) [flags addObject:@"BLOWN_OUT"];
+                            if (![pid isEqualToString:@"ss_shadow"] && ((minRGB > 0.99f && maxRGB > 0.995f) || avgLum > 0.98f)) [flags addObject:@"BLOWN_OUT"];
                             if (qMax > 0.05f && qMin < 0.002f) [flags addObject:@"QUAD_ANOMALY"];
                             if (maxA < 0.002f) [flags addObject:@"ALPHA_ZERO"];
                             if (flags.count == 0) [flags addObject:@"OK"];
@@ -3050,6 +3235,7 @@ void mrx_setFragmentTexturesRange(id self, SEL _cmd, const id<MTLTexture> __unsa
 
 void mrx_drawPrimitives(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger vs, NSUInteger vc) {
     clearPendingPass3IfMatch(self);
+    recordPassGraphDraw(self);
     if (isCapturingFrame().load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(captureMutex());
         recordDrawLocked(self, false, static_cast<NSUInteger>(t), vc, 0, 1, static_cast<int64_t>(vs), 0);
@@ -3060,6 +3246,7 @@ void mrx_drawPrimitives(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger vs, NS
 
 void mrx_drawPrimitivesInst(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger vs, NSUInteger vc, NSUInteger ic) {
     clearPendingPass3IfMatch(self);
+    recordPassGraphDraw(self);
     if (isCapturingFrame().load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(captureMutex());
         recordDrawLocked(self, false, static_cast<NSUInteger>(t), vc, 0, ic, static_cast<int64_t>(vs), 0);
@@ -3070,6 +3257,7 @@ void mrx_drawPrimitivesInst(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger vs
 
 void mrx_drawPrimitivesInstBase(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger vs, NSUInteger vc, NSUInteger ic, NSUInteger bi) {
     clearPendingPass3IfMatch(self);
+    recordPassGraphDraw(self);
     if (isCapturingFrame().load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(captureMutex());
         recordDrawLocked(self, false, static_cast<NSUInteger>(t), vc, 0, ic, static_cast<int64_t>(vs), bi);
@@ -3080,6 +3268,7 @@ void mrx_drawPrimitivesInstBase(id self, SEL _cmd, MTLPrimitiveType t, NSUIntege
 
 void mrx_drawIndexed(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger count, MTLIndexType it, id<MTLBuffer> ib, NSUInteger off) {
     clearPendingPass3IfMatch(self);
+    recordPassGraphDraw(self);
     if (isCapturingFrame().load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(captureMutex());
         recordDrawLocked(self, true, static_cast<NSUInteger>(t), count, static_cast<NSUInteger>(it), 1, 0, 0);
@@ -3090,6 +3279,7 @@ void mrx_drawIndexed(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger count, MT
 
 void mrx_drawIndexedInst(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger count, MTLIndexType it, id<MTLBuffer> ib, NSUInteger off, NSUInteger ic) {
     clearPendingPass3IfMatch(self);
+    recordPassGraphDraw(self);
     if (isCapturingFrame().load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(captureMutex());
         recordDrawLocked(self, true, static_cast<NSUInteger>(t), count, static_cast<NSUInteger>(it), ic, 0, 0);
@@ -3100,6 +3290,7 @@ void mrx_drawIndexedInst(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger count
 
 void mrx_drawIndexedInstBase(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger count, MTLIndexType it, id<MTLBuffer> ib, NSUInteger off, NSUInteger ic, NSInteger bv, NSUInteger bi) {
     clearPendingPass3IfMatch(self);
+    recordPassGraphDraw(self);
     if (isCapturingFrame().load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(captureMutex());
         recordDrawLocked(self, true, static_cast<NSUInteger>(t), count, static_cast<NSUInteger>(it), ic, static_cast<int64_t>(bv), bi);
@@ -3110,6 +3301,7 @@ void mrx_drawIndexedInstBase(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger c
 
 void mrx_endEncoding(id self, SEL _cmd) {
     clearPendingPass3IfMatch(self);
+    closePassGraphEncoder(self);
     if (hasScaledEncoders().load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(renderMutex());
         auto &map = redirectedEncoders();
@@ -3162,6 +3354,7 @@ bool isDrawableColorTarget(id<MTLTexture> tex) {
 
 void onFrameBoundaryPresent() {
     MetalRTXMenuNotifyFramePresented();
+    flushOrArmPassGraphOnPresent();
 
     // Reset stuck world state if Pass 11 did not fire this frame (e.g. menu/loading screens).
     pendingPass3EncoderPtr().store(0, std::memory_order_release);
@@ -3341,6 +3534,9 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
     if (!encoder) return nil;
 
     registerRenderEncoderClass(encoder);
+    if (descriptor) {
+        recordPassGraphDescriptor(descriptor, encoder.label, encoder, false, 0);
+    }
 
     if (markPass3EncoderPending) {
         pendingPass3EncoderPtr().store(reinterpret_cast<uintptr_t>((__bridge void *)encoder), std::memory_order_release);
@@ -3597,7 +3793,7 @@ static void MetalRTXInit(void) {
             NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier] ?: @"unknown";
             NSString *appVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?";
             NSString *banner = [NSString stringWithFormat:
-                @"=== MetalRTX v0.6.0 Session Log ===\n"
+                @"=== MetalRTX v0.6.1 Session Log ===\n"
                 @"Started: %@\n"
                 @"Device:  %@\n"
                 @"iOS:     %ld.%ld.%ld\n"
@@ -3628,7 +3824,7 @@ static void MetalRTXInit(void) {
                 }
             };
             int rc = rebind_symbols(rebs, 1);
-            NSLog(@"[MetalRTX v0.6.0] initialized (fishhook rc=%d)", rc);
+            NSLog(@"[MetalRTX v0.6.1] initialized (fishhook rc=%d)", rc);
 
             MetalRTXMenuInstallWithRetry(15, MetalRTXRequestFrameDump, getActiveMetalDevice);
         }

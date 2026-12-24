@@ -1,4 +1,4 @@
-// MetalRTXMenu.mm — Lightweight v0.6.0 iOS/iPadOS UI for MetalRTX.
+// MetalRTXMenu.mm — Lightweight v0.6.1 iOS/iPadOS UI for MetalRTX.
 // Plain UIKit controls only (zero blur views, zero system popup menus),
 // draggable "MRTX · FPS" capsule pill, inline collapsible pack switcher,
 // horizontally scrollable profile bar, live v0.5 telemetry footer,
@@ -12,8 +12,8 @@
 #import <UIKit/UIKit.h>
 #import <os/lock.h>
 
-static NSString *const kMRTXVersionBanner = @"MetalRTX v0.6.0";
-static NSString *const kMRTXVersionBadge  = @"v0.6.0";
+static NSString *const kMRTXVersionBanner = @"MetalRTX v0.6.1";
+static NSString *const kMRTXVersionBadge  = @"v0.6.1";
 
 static os_unfair_lock g_settingsLock = OS_UNFAIR_LOCK_INIT;
 static MetalRTXSettingsSnapshot g_settings = {
@@ -29,7 +29,7 @@ static MetalRTXSettingsSnapshot g_settings = {
     0,     // timeOverride (Auto)
     1.00f, // packExposureGain
     YES,   // packSoftTonemap
-    YES,   // ssShadowsEnabled
+    NO,    // ssShadowsEnabled (default OFF for java_converted packs; toggleable in Performance tab)
     0      // dimensionOverride (Auto)
 };
 static BOOL g_settingsLoaded = NO;
@@ -55,6 +55,7 @@ static NSString *const kKeyTimeOverride      = @"com.metalrtx.timeOverride";
 static NSString *const kKeyPackExposureGain  = @"com.metalrtx.packExposureGain";
 static NSString *const kKeyPackSoftTonemap   = @"com.metalrtx.packSoftTonemap";
 static NSString *const kKeySSShadowsEnabled  = @"com.metalrtx.ssShadowsEnabled";
+static NSString *const kKeyV061SSDefaulted   = @"com.metalrtx.v061SSDefaulted";
 static NSString *const kKeyDimensionOverride = @"com.metalrtx.dimensionOverride";
 
 static inline float clampf(float v, float lo, float hi) {
@@ -106,6 +107,7 @@ static void saveSettingsLocked(const MetalRTXSettingsSnapshot *s) {
     [ud setFloat:s->packExposureGain forKey:kKeyPackExposureGain];
     [ud setBool:s->packSoftTonemap forKey:kKeyPackSoftTonemap];
     [ud setBool:s->ssShadowsEnabled forKey:kKeySSShadowsEnabled];
+    [ud setBool:YES forKey:kKeyV061SSDefaulted];
     [ud setInteger:s->dimensionOverride forKey:kKeyDimensionOverride];
 }
 
@@ -123,7 +125,7 @@ static MetalRTXSettingsSnapshot defaultSettingsSnapshot(void) {
         0,     // timeOverride (Auto)
         1.00f, // packExposureGain
         YES,   // packSoftTonemap
-        YES,   // ssShadowsEnabled
+        NO,    // ssShadowsEnabled (default OFF for java_converted packs)
         0      // dimensionOverride (Auto)
     };
     return d;
@@ -168,6 +170,11 @@ extern "C" void MetalRTXMenuLoadSettings(void) {
                 }
                 if ([ud objectForKey:kKeySSShadowsEnabled]) {
                     g_settings.ssShadowsEnabled = [ud boolForKey:kKeySSShadowsEnabled];
+                }
+                if (![ud boolForKey:kKeyV061SSDefaulted]) {
+                    g_settings.ssShadowsEnabled = NO;
+                    [ud setBool:NO forKey:kKeySSShadowsEnabled];
+                    [ud setBool:YES forKey:kKeyV061SSDefaulted];
                 }
                 if ([ud objectForKey:kKeyDimensionOverride]) {
                     NSInteger dO = [ud integerForKey:kKeyDimensionOverride];
