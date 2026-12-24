@@ -6610,6 +6610,8 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
     BOOL capturePreWaterDepthNow = NO;
     BOOL markPass3EncoderPending = NO;
     BOOL markVVPass06Encoder = NO;
+    bool markDirLightCapture = false;
+    bool skipThisPassDraws = false;
     ActiveWorldFrame finishedFrame{};
     id<MTLTexture> realDrawableColorForPost = nil;
 
@@ -6623,8 +6625,6 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
         // Opportunistic read-only detection of Vibrant Visuals G-buffer / water depth / shadow / deferred passes.
         // Zero impact on Standard (Fancy) mode when VV is disabled.
         VVPassClass vvPassCls = VVPassClass::Keep;
-        bool markDirLightCapture = false;
-        bool skipThisPassDraws = false;
         {
             NSUInteger cCount = 0;
             for (NSUInteger i = 0; i < 8; ++i) {
