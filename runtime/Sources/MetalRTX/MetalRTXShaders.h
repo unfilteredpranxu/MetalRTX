@@ -3,7 +3,7 @@
 
 #include <cstdint>
 
-// Embedded Metal Shading Language (MSL) pipelines for MetalRTX v0.7.0.
+// Embedded Metal Shading Language (MSL) pipelines for MetalRTX v0.7.1.
 // Compiled once on-device via newLibraryWithSource: and cached in MTLBinaryArchive.
 // Strictly TBDR-friendly: full-screen triangle, zero ShaderWrite compute barriers,
 // zero raw blit-to-drawable, all working textures are Private (RenderTarget | ShaderRead).
@@ -48,7 +48,7 @@ struct MRTXFrameUniforms {
 static_assert(sizeof(MRTXFrameUniforms) == 368, "MRTXFrameUniforms must stay 368 bytes");
 
 // Extended live lighting, weather, and camera matrix block bound at [[buffer(1)]]
-// for MetalRTX v0.7.0 shaders (leaves [[buffer(0)]] 368-byte ABI untouched).
+// for MetalRTX v0.7.1 shaders (leaves [[buffer(0)]] 368-byte ABI untouched).
 struct MRTXExtendedUniforms {
     float gbufferProjection[16];
     float gbufferProjectionInverse[16];
@@ -545,7 +545,7 @@ struct SynthGBufferOut {
     float4 outMaterial [[color(3)]]; // mapped dynamically to colortex[materialSlot]
 };
 
-// Pack-aware synthetic G-buffer pre-pass (v0.7.0).
+// Pack-aware synthetic G-buffer pre-pass (v0.7.1).
 // Writes real live scene color into sceneColorSlot, real outdoor skylight + blocklight into
 // lightmapSlot/lightmapChannels, smooth reconstructed view/world/octahedral normals into normalSlot,
 // and sky/terrain material mask into materialSlot.
@@ -651,7 +651,7 @@ fragment SynthGBufferOut mrtx_synth_gbuffer_frag(
     return out;
 }
 
-// Optional Vibrant Visuals G-buffer bridge pre-pass (v0.7.0).
+// Optional Vibrant Visuals G-buffer bridge pre-pass (v0.7.1).
 // Used ONLY when VV opaque G-buffer (c0=RGBA16Uint, c1=RGBA8Unorm, c2=RGBA16Float) is active.
 // Standard (Fancy) mode continues using mrtx_synth_gbuffer_frag untouched.
 // View-space basis rows are passed via a separate 48-byte float4[3] buffer at [[buffer(1)]] so
@@ -744,6 +744,66 @@ fragment SynthGBufferOut mrtx_vv_gbuffer_bridge_frag(
     out.outNormal = normOut;
     out.outMaterial = matOut;
     return out;
+}
+
+// Vibrant Visuals X-Ray debug shader (v0.7.1).
+// mode (stored in u.exposure): 1=Albedo, 2=Normals, 3=Depth, 4=Shadow0, 5=Lit/Alb.
+// Uses PostProcessUniforms (48 B) unchanged so all ABIs remain untouched.
+fragment float4 mrtx_vv_debug_view_frag(
+    FullscreenOut in [[stage_in]],
+    texture2d<float> vvC1Albedo [[texture(0)]],
+    texture2d<float> vvC2Normal [[texture(1)]],
+    texture2d<float> vvPostWaterDepth [[texture(2)]],
+    depth2d<float> vvShadow0 [[texture(3)]],
+    texture2d<float> vvLitHDR [[texture(4)]],
+    sampler linSamp [[sampler(0)]],
+    sampler nearSamp [[sampler(1)]],
+    constant PostProcessUniforms &u [[buffer(0)]]
+) {
+    int mode = int(u.exposure + 0.5);
+    float2 uvC = clamp(in.uv, 0.0, 1.0);
+
+    float3 albedo = vvC1Albedo.sample(linSamp, uvC).rgb;
+    albedo = float3(
+        isfinite(albedo.r) ? clamp(albedo.r, 0.0, 4.0) : 0.0,
+        isfinite(albedo.g) ? clamp(albedo.g, 0.0, 4.0) : 0.0,
+        isfinite(albedo.b) ? clamp(albedo.b, 0.0, 4.0) : 0.0
+    );
+
+    if (mode == 1) {
+        return float4(safeFinalRGB(albedo), 1.0);
+    }
+    if (mode == 2) {
+        float3 n = vvC2Normal.sample(nearSamp, uvC).xyz;
+        float lenSq = dot(n, n);
+        float3 safeN = (!isfinite(lenSq) || lenSq <= 1e-6) ? float3(0.0, 0.0, 0.0) : (n * rsqrt(lenSq));
+        return float4(safeFinalRGB(safeN * 0.5 + 0.5), 1.0);
+    }
+    if (mode == 3) {
+        float dRaw = clamp(normalizeDepth(vvPostWaterDepth.sample(nearSamp, uvC).r, u.isDepthReversed), 0.0, 1.0);
+        if (dRaw >= 0.99999) {
+            return float4(0.0, 0.0, 0.0, 1.0);
+        }
+        float zLin = linearizeDepth(dRaw, u.nearPlane, u.farPlane);
+        float vis = clamp(1.0 - log2(1.0 + max(zLin, 0.0)) / log2(1.0 + 160.0), 0.0, 1.0);
+        return float4(vis, vis, vis, 1.0);
+    }
+    if (mode == 4) {
+        float sd = vvShadow0.sample(nearSamp, uvC);
+        float v = isfinite(sd) ? clamp(sd, 0.0, 1.0) : 0.0;
+        return float4(v, v, v, 1.0);
+    }
+    if (mode == 5) {
+        float3 lit = vvLitHDR.sample(linSamp, uvC).rgb;
+        lit = float3(
+            isfinite(lit.r) ? max(lit.r, 0.0) : 0.0,
+            isfinite(lit.g) ? max(lit.g, 0.0) : 0.0,
+            isfinite(lit.b) ? max(lit.b, 0.0) : 0.0
+        );
+        float3 ratio = clamp(lit / max(albedo, float3(0.001)), 0.0, 2.0) * 0.5;
+        return float4(safeFinalRGB(ratio), 1.0);
+    }
+    return float4(safeFinalRGB(albedo), 1.0);
 }
 
 // Pre-water opaque depth snapshot pass: worldDepth (Depth32Float_Stencil8) -> opaqueDepthTex (R32Float).

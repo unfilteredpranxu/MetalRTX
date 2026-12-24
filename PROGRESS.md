@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 3 — `MetalRTX v0.7.0` + `MetalRTX Studio v0.5.3` (optional VV G-buffer & shadow bridge + `C0` histogram / P38 `fragBuf[0]` dump + `[VV Active]`/`[Standard]` pill; Photon VL quadrant & `clouds.png`, Complementary bloom clamp/outlier, SEUS-Renewed unit sun dir fixes)
-- **Last updated:** 2026-12-24 (Prompt 024 — `Studio v0.5.3` + `MetalRTX v0.7.0`: `21/21` tests OK in `41.013s`, 5-pack sweep `0` errors / `0` regressions, runtime static audit `0` errors, `PP=48/Frame=368/Ext=592/Synth=64`; local `v0.7.0` dylib build awaits CI — Pond OS lacks `swift`/`xtool`/`xcrun`)
+- **Active phase:** Phase 3 — `MetalRTX v0.7.1` (VV `P71`→`P72` execution trigger, `VV Debug View` X-ray mode, `MRTX_*` frame-dump recording; `Studio v0.5.3` untouched)
+- **Last updated:** 2026-12-24 (Prompt 026 — `MetalRTX v0.7.1`: wired VV `P71` single-draw drawable blit → `P72` UI interception, `VV Debug View` 6-mode X-ray shader + Performance-tab control, VV-aware probe depth + `Lit/Alb` P38 snapshot, and `MRTX_*` recording in `metal_frame_dump.json`; `studio/` untouched; runtime audit `0` real errors, `ABI OK: PP=48 Frame=368 Ext=592 Synth=64`, `draw_hooks=6/6`, zero stale `v0.7.0`. Previous: Prompt 025 reconverted all 5 packs with `Studio v0.5.3`; local `v0.7.1` dylib build awaits CI — Pond OS lacks `swift`/`xtool`/`xcrun`)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -334,6 +334,23 @@
 - [x] Write handoff log `docs/agent_logs/2026-12-24_024_v070_vv_bridge_and_3pack_fixes.md`
 - [ ] Push `main` to build `MetalRTX.dylib` `v0.7.0`, re-convert packs with `Studio v0.5.3`, and test Standard + Vibrant Visuals + `Dump Frame` on iPad A16
 
+### Prompt 025 — Re-convert All 5 Packs into `build/converted/` (Studio v0.5.3, `--runtime-target v0.6`)
+
+- [x] Deleted all old entries in `build/converted/` (5 `.mclpack/` dirs + 5 `.mclpack.zip`); originals in `~/Downloads/` (4 zips + `photon-src`, 663 files) verified untouched (identical size/mtime before/after); no source edits, no commit of generated binaries (`build/` gitignored)
+- [x] Re-converted all 5 with `python3 studio/mclpack_convert.py --input <pack> --output build/converted --runtime-target v0.6 --zip` (each exit `0`): `ComplementaryReimagined` `7` converted, `SEUS-Renewed` `8/8`, `SEUS-v11` `3`, `MakeUp-UltraFast` `5`, `photon-src` `26` — every pack `PASSED`, **`0` failed / `0` validator errors / `0` warnings**, zip integrity `testzip()=None` for all 5
+- [x] Final `.mclpack.zip` for LocalSend: `ComplementaryReimagined_r5_10_1.mclpack.zip` (`215,696 B`), `SEUS-Renewed-v1_0_1.mclpack.zip` (`6,809,862 B`), `SEUS-v11_0.mclpack.zip` (`31,527 B`), `MakeUp-UltraFast-9_6.mclpack.zip` (`192,533 B`), `photon-src.mclpack.zip` (`3,484,437 B`)
+- [x] Write handoff log `docs/agent_logs/2026-12-24_025_muse-ember-1.1-free_reconvert_5packs_studio_v053.md`
+- [ ] Send the 5 `.mclpack.zip` files via LocalSend → LiveContainer and test with `MetalRTX v0.7.0` on iPad A16
+
+### Prompt 026 — `MetalRTX v0.7.1` (VV `P71`→`P72` Hook + `VV Debug View` X-Ray Mode)
+
+- [x] Fixed `[VV Active]` pass-graph execution trigger (`runtime/Sources/MetalRTX/MetalRTX.mm`): tracks candidate single-draw drawable blits (`P71`) via lazy `vvP71EncMap()` / atomic `vvP71Armed()` fast path (~0.5 ns overhead in Standard mode), executes `MRTX_VVGBufferBridge` → `MRTX_Pack_*` → `MRTX_PackToPostOut` / `MRTX_UpscaleCopy` or `MRTX_PackFinalPresent` (or `MRTX_VVDebugView` when active, or `MRTX_VVSeedWorldColor` for `Built-in` / native packs) right after `P71` ends and before `P72` UI begins
+- [x] Added `VV Debug View` 6-option X-ray mode (`Off`, `Albedo`, `Normals`, `Depth`, `Shadow0`, `Lit/Alb`): `MetalRTXMenu.{h,mm}` (`vvDebugView`, `kKeyVVDebugView`, `UISegmentedControl` in Performance tab, reset support), `MetalRTXShaders.h` (`mrtx_vv_debug_view_frag` reusing `PostProcessUniforms` `48 B` ABI), `MetalRTX.mm` (`encodeVVDebugView`, `vvDebugViewPSO`, first-matching `RG11B10Float` P38 snapshot into `vvLitHDRCopyTex` only when `vvDebugView == 5`)
+- [x] Fixed VV `[PROBE]` / `[DEPTH_PROBE]` depth source (`probeDepthTex` using `vvPostWaterDepthRaw` / `vvOpaqueDepthRaw` and `vvOpaqueDepthTex` when `useVVBridge`) and added `recordInternalPassForFrameDump()` so `MRTX_*` passes appear in `metal_frame_dump.json` during `Dump Frame`
+- [x] Bumped runtime version strings cleanly from `v0.7.0` → `v0.7.1` across all 6 runtime files; kept `studio/` and `[Standard]` mode untouched; verified `ABI OK: PP=48 Frame=368 Ext=592 Synth=64` (`clang++ -std=c++17 -Wall -Wextra -Werror`), `MetalRTXSettingsSnapshot fields=16 init_items=16`, `draw_hooks=6 vvP71RecordDraw_calls=6`, `bad_globals=0`, zero ARC-banned `@property` names, zero bare `typeof(`, zero drawable blits, zero stale `v0.7.0`
+- [x] Write handoff log `docs/agent_logs/2026-12-24_025_v071_vv_hook_and_debug_view.md`
+- [ ] Build `MetalRTX.dylib` `v0.7.1` via CI (`macos-15-intel`), inject `build/MetalRTX-v0.7.1.ipa`, transfer via LocalSend → LiveContainer, and verify `[VV Active]` `MRTX_*` passes + `VV Debug View` + `Dump Frame` on iPad A16
+
 - [ ] Frame graph core with strict memoryless (`MTLStorageModeMemoryless`) vs private (`MTLStorageModePrivate`) texture policy
 - [ ] G-buffer pass
 - [ ] Sun shadow pass / voxel grid
@@ -367,7 +384,7 @@
 
 ## Exact Next Step
 
-**Review & push `main` to build `MetalRTX v0.7.0` and test Standard + VV modes on iPad A16:**
-1. Run `git push origin main` — `build-runtime` builds `MetalRTX.dylib` **`v0.7.0`** on `macos-15-intel` and `verify-studio-tests` runs `21/21` tests on `ubuntu-latest`.
-2. Re-convert `ComplementaryReimagined_r5.10.1.zip`, `SEUS-Renewed-v1.0.1.zip`, and `photon-src` with **`Studio v0.5.3`** (`--runtime-target v0.6`), inject `build/MetalRTX-v0.7.0.ipa`, transfer via **LocalSend → LiveContainer**.
-3. Test Standard mode (`[Standard]` pill, Photon quadrant fix, Complementary bloom max `0.32`, SEUS-Renewed normal sun disc) and Vibrant Visuals + `Dump Frame` (`[VV Active]` pill, `VV_Gbuf_C0_Hist`, and `VV_P38_FragBuf0` for `v0.7.1` bitfield/shadow-matrix alignment).
+**Build `MetalRTX v0.7.1` (when ready to push) and test `[VV Active]` hook + `VV Debug View` on iPad A16:**
+1. Push `main` (when ready — **not** pushed yet) so `.github/workflows/build-runtime.yml` builds `MetalRTX.dylib` **`v0.7.1`** on `macos-15-intel`.
+2. Inject `build/MetalRTX-v0.7.1.ipa` via `scripts/inject_dylib.py` and transfer via **LocalSend → LiveContainer** alongside the 5 `.mclpack.zip` files already built in `build/converted/` (`Studio v0.5.3`).
+3. In `[VV Active]` mode, verify: (a) `VV Debug View` renders `Albedo`, `Normals`, `Depth`, `Shadow0`, and `Lit/Alb` cleanly under UI; (b) `Pack Exposure = 0.01` visibly darkens output; (c) `metalrtx_session_log.txt` emits `[PASS_GRAPH]`, `[UNIFORMS_FULL]`, `[PROBE]`, and `[POST_COPY]`; and (d) `metal_frame_dump.json` includes `MRTX_*` passes between `P71` and `P72` — then proceed to Phase 2 (locking VV depth/projection/lightmap onto `MakeUp-UltraFast`).

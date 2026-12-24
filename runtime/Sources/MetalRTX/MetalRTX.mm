@@ -1,4 +1,4 @@
-// MetalRTX.mm — Phase 1+2+3 Custom Metal Runtime, 16-Slot MRT Pool, Optional VV Bridge, SS Shadows & Deep GPU Probe (v0.7.0)
+// MetalRTX.mm — Phase 1+2+3 Custom Metal Runtime, 16-Slot MRT Pool, VV P71 Hook + Debug View, SS Shadows & Deep GPU Probe (v0.7.1)
 //
 // Features:
 //   - Zero Vibrant Visuals dependency.
@@ -73,6 +73,7 @@
 @property (nonatomic, strong) id<MTLRenderPipelineState> ssShadowPSO;
 @property (nonatomic, strong) id<MTLRenderPipelineState> synthGBufferPSO;
 @property (nonatomic, strong) id<MTLRenderPipelineState> vvGbufBridgePSO;
+@property (nonatomic, strong) id<MTLRenderPipelineState> vvDebugViewPSO;
 @property (nonatomic, strong) id<MTLComputePipelineState> probePSO;
 @property (nonatomic, strong) id<MTLComputePipelineState> depthProbePSO;
 @property (nonatomic, strong) id<MTLComputePipelineState> texDepthProbePSO;
@@ -94,7 +95,9 @@
 @property (nonatomic, strong) id<MTLTexture> vvGbufC0;           // same-frame ref: VV RGBA16Uint
 @property (nonatomic, strong) id<MTLTexture> vvGbufC1;           // same-frame ref: VV RGBA8Unorm (albedo)
 @property (nonatomic, strong) id<MTLTexture> vvGbufC2;           // same-frame ref: VV RGBA16Float (world normals)
+@property (nonatomic, strong) id<MTLTexture> vvOpaqueDepthRaw;   // same-frame ref: VV D32F_S8 opaque depth
 @property (nonatomic, strong) id<MTLTexture> vvPostWaterDepthRaw;// same-frame ref: VV D32F_S8 post-water depth
+@property (nonatomic, strong) id<MTLTexture> vvLitHDRCopyTex;    // RGBA16Float snapshot of P38 RG11B10Float (Lit/Alb debug only)
 @property (nonatomic, strong) id<MTLTexture> shadowWhiteTex;     // 1x1 RGBA16Float (1.0,1.0,1.0,1.0) unshadowed daylight
 @property (nonatomic, strong) id<MTLTexture> depthWhiteTex;      // 1x1 R32Float (1.0) far-plane fallback
 @property (nonatomic, strong) id<MTLTexture> noise256Tex;        // 256x256 RGBA8Unorm procedural noise fallback
@@ -280,7 +283,7 @@ struct ActiveWorldFrame {
     float liveCamBasis[9] = {};
     MTLPixelFormat colorFormat = MTLPixelFormatBGRA8Unorm;
     MTLPixelFormat depthFormat = MTLPixelFormatDepth32Float_Stencil8;
-    MetalRTXSettingsSnapshot settings = {YES, 0.35f, 0.35f, 1.05f, 0.20f, 1.0f, YES, NO, 0, 0, 1.00f, YES, NO, 0, NO};
+    MetalRTXSettingsSnapshot settings = {YES, 0.35f, 0.35f, 1.05f, 0.20f, 1.0f, YES, NO, 0, 0, 1.00f, YES, NO, 0, NO, 0};
 };
 
 struct LiveEnvTracker {
@@ -364,12 +367,22 @@ struct VVLiveState {
     bool seenShadowThisFrame = false;
     bool opaqueDepthCopied = false;
     bool postWaterDepthCopied = false;
+    bool vvPostProcessedThisFrame = false;
+    bool litHDRCapturedThisFrame = false;
+    __weak id<MTLCommandBuffer> litHDRCmdBuf = nil;
     id<MTLTexture> c0 = nil;
     id<MTLTexture> c1 = nil;
     id<MTLTexture> c2 = nil;
     id<MTLTexture> opaqueDepthRaw = nil;
     id<MTLTexture> postWaterDepthRaw = nil;
+    id<MTLTexture> litHDRRaw = nil;
     NSUInteger gbufW = 0, gbufH = 0;
+};
+
+struct VVP71ActiveEnc {
+    __weak id<MTLCommandBuffer> cmdBuf = nil;
+    id<MTLTexture> colorTex = nil;
+    uint32_t drawCount = 0;
 };
 
 struct RedirectedEncoderInfo {
@@ -458,6 +471,13 @@ std::unordered_map<uintptr_t, VVProbeActiveEnc> &vvProbeEncMap() { static auto *
 std::mutex &vvLiveMutex() { static auto *v = new std::mutex(); return *v; }
 VVLiveState &vvLiveState() { static auto *v = new VVLiveState(); return *v; }
 std::atomic<uintptr_t> &vvP38EncoderPtr() { static auto *v = new std::atomic<uintptr_t>(0); return *v; }
+std::atomic<uintptr_t> &vvLitHDREncoderPtr() { static auto *v = new std::atomic<uintptr_t>(0); return *v; }
+std::atomic<bool> &vvP71Armed() { static auto *v = new std::atomic<bool>(false); return *v; }
+std::mutex &vvP71Mutex() { static auto *v = new std::mutex(); return *v; }
+std::unordered_map<uintptr_t, VVP71ActiveEnc> &vvP71EncMap() {
+    static auto *v = new std::unordered_map<uintptr_t, VVP71ActiveEnc>();
+    return *v;
+}
 
 // Trivially initialized globals ONLY.
 static bool g_vvProbeAutoArmed = false;
@@ -996,6 +1016,13 @@ BOOL ensurePostProcessPipelines(id<MTLDevice> device, MTLPixelFormat outputColor
         if (res.kawaseUpPSO && (!res.compositePSO || !res.quadCopyPSO || !res.rgba16fCopyPSO || !res.depthCopyPSO || !res.normalWaterPSO || !res.ssShadowPSO || !res.synthGBufferPSO || res.psoColorFormat != outputColorFormat)) {
             res.compositePSO = buildFullscreenPSO(res, vs, @"mrtx_composite_fs", outputColorFormat, @"MRTX_Composite", &addedToArchive, &psoErr);
             res.quadCopyPSO = buildFullscreenPSO(res, vs, @"mrtx_copy_fs", outputColorFormat, @"MRTX_Copy", &addedToArchive, &psoErr);
+            if (!res.vvDebugViewPSO || res.psoColorFormat != outputColorFormat) {
+                NSError *dbgErr = nil;
+                res.vvDebugViewPSO = buildFullscreenPSO(res, vs, @"mrtx_vv_debug_view_frag", outputColorFormat, @"MRTX_VVDebugView", &addedToArchive, &dbgErr);
+                if (!res.vvDebugViewPSO) {
+                    NSLog(@"[MetalRTX] mrtx_vv_debug_view_frag PSO error (Standard mode unaffected): %@", dbgErr.localizedDescription ?: @"unknown");
+                }
+            }
             if (!res.rgba16fCopyPSO) {
                 res.rgba16fCopyPSO = buildFullscreenPSO(res, vs, @"mrtx_copy_fs", MTLPixelFormatRGBA16Float, @"MRTX_CopyRGBA16F", &addedToArchive, &psoErr);
             }
@@ -1231,11 +1258,51 @@ static inline NSString *shortFmtName(MTLPixelFormat fmt) {
 
 static constexpr size_t kMaxPassGraphEntries = 128;
 
+void captureAttachment(AttachmentSnapshot &out, MTLRenderPassAttachmentDescriptor *att, int32_t index);
+
+static void recordInternalPassForFrameDump(MTLRenderPassDescriptor *rpd,
+                                           NSString *label,
+                                           uint32_t fixedDraws) {
+    if (!rpd) return;
+    std::lock_guard<std::mutex> lock(captureMutex());
+    FrameDump &cur = currentFrame();
+    if (captureState().load(std::memory_order_relaxed) != static_cast<int>(CaptureState::Capturing) ||
+        cur.passes.size() >= kMaxPassesPerFrame) {
+        return;
+    }
+    PassSnapshot pass;
+    pass.passIndex = static_cast<uint32_t>(cur.passes.size());
+    pass.commandBufferLabel = "MRTX";
+    pass.encoderLabel = fromNSString(label);
+    pass.totalDrawCalls = fixedDraws;
+    for (NSUInteger i = 0; i < 8; ++i) {
+        MTLRenderPassColorAttachmentDescriptor *ca = rpd.colorAttachments[i];
+        if (ca && ca.texture) {
+            AttachmentSnapshot snap;
+            captureAttachment(snap, ca, static_cast<int32_t>(i));
+            pass.colorAttachments.push_back(std::move(snap));
+        }
+    }
+    if (rpd.depthAttachment && rpd.depthAttachment.texture) {
+        pass.hasDepth = true;
+        captureAttachment(pass.depthAttachment, rpd.depthAttachment, -1);
+    }
+    if (rpd.stencilAttachment && rpd.stencilAttachment.texture) {
+        pass.hasStencil = true;
+        captureAttachment(pass.stencilAttachment, rpd.stencilAttachment, -1);
+    }
+    cur.totalDrawCalls += fixedDraws;
+    cur.passes.push_back(std::move(pass));
+}
+
 static void recordPassGraphDescriptor(MTLRenderPassDescriptor *rpd,
                                       NSString *label,
                                       id<MTLRenderCommandEncoder> enc,
                                       bool isInternal,
                                       uint32_t fixedDraws) {
+    if (isInternal && rpd && isCapturingFrame().load(std::memory_order_acquire)) {
+        recordInternalPassForFrameDump(rpd, label, fixedDraws);
+    }
     if (!passGraphRecording().load(std::memory_order_relaxed) || !rpd) return;
     std::lock_guard<std::mutex> lock(passGraphMutex());
     auto &entries = passGraphEntries();
@@ -2033,6 +2100,64 @@ void encodeVVGBufferBridge(id<MTLCommandBuffer> cmdBuf,
     recordPassGraphDescriptor(rpd, @"MRTX_VVGBufferBridge", nil, true, 1);
 }
 
+void encodeVVDebugView(id<MTLCommandBuffer> cmdBuf,
+                       id<MTLTexture> target,
+                       const ActiveWorldFrame &frame) {
+    MRTXRenderResources *res = g_res;
+    if (!cmdBuf || !target || !res || !res.vvDebugViewPSO) return;
+
+    const BOOL manualNow = manualProbeRequested().exchange(false, std::memory_order_acq_rel);
+    if (manualNow) {
+        std::lock_guard<std::mutex> lock(passGraphMutex());
+        passGraphTag() = fromNSString([NSString stringWithFormat:@"VVDebug/%d", frame.settings.vvDebugView]);
+        passGraphArmed().store(true, std::memory_order_release);
+    }
+
+    id<MTLTexture> c1 = (res.vvGbufC1 && (res.vvGbufC1.usage & MTLTextureUsageShaderRead) != 0)
+        ? res.vvGbufC1 : (res.worldColor ?: res.shadowWhiteTex);
+    id<MTLTexture> c2 = (res.vvGbufC2 && (res.vvGbufC2.usage & MTLTextureUsageShaderRead) != 0)
+        ? res.vvGbufC2 : (res.gbufNormalWaterTex ?: res.shadowWhiteTex);
+    id<MTLTexture> dR32 = res.vvPostWaterDepthTex ?: (res.vvOpaqueDepthTex ?: res.depthWhiteTex);
+    id<MTLTexture> sh0 = res.vvShadowSlice0View ?: res.worldDepth;
+    id<MTLTexture> lit = (res.vvLitHDRCopyTex && (res.vvLitHDRCopyTex.usage & MTLTextureUsageShaderRead) != 0)
+        ? res.vvLitHDRCopyTex : c1;
+    if (!c1 || !c2 || !dR32 || !sh0 || !lit) return;
+
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = target;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+    SEL encSel = @selector(renderCommandEncoderWithDescriptor:);
+    IMP origEncImp = getOrigImp(cmdBuf, encSel);
+    if (!origEncImp) return;
+    id<MTLRenderCommandEncoder> enc =
+        reinterpret_cast<id<MTLRenderCommandEncoder> (*)(id, SEL, MTLRenderPassDescriptor *)>(origEncImp)(cmdBuf, encSel, rpd);
+    if (!enc) return;
+
+    metalrtx::PostProcessUniforms u{};
+    u.exposure = static_cast<float>(frame.settings.vvDebugView);
+    u.isDepthReversed = 0.0f;
+    u.nearPlane = 0.025f;
+    u.farPlane = 512.0f;
+    u.texelSizeX = 1.0f / static_cast<float>(std::max<NSUInteger>(target.width, 1));
+    u.texelSizeY = 1.0f / static_cast<float>(std::max<NSUInteger>(target.height, 1));
+
+    enc.label = @"MRTX_VVDebugView";
+    [enc setRenderPipelineState:res.vvDebugViewPSO];
+    [enc setFragmentTexture:c1 atIndex:0];
+    [enc setFragmentTexture:c2 atIndex:1];
+    [enc setFragmentTexture:dR32 atIndex:2];
+    [enc setFragmentTexture:sh0 atIndex:3];
+    [enc setFragmentTexture:lit atIndex:4];
+    if (res.linearSampler)  [enc setFragmentSamplerState:res.linearSampler atIndex:0];
+    if (res.nearestSampler) [enc setFragmentSamplerState:res.nearestSampler atIndex:1];
+    [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    recordPassGraphDescriptor(rpd, @"MRTX_VVDebugView", nil, true, 1);
+}
+
 void setIdentity4x4(float m[16]) {
     for (int i = 0; i < 16; ++i) m[i] = (i % 5 == 0) ? 1.0f : 0.0f;
 }
@@ -2767,13 +2892,36 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
     metalrtx::MRTXExtendedUniforms eu{};
     populateFrameAndExtendedUniforms(frame, res, fu, eu);
 
+    const BOOL useVVBridge = (frame.vvActive && res.vvGbufBridgePSO != nil &&
+                              res.vvGbufC0 != nil && res.vvGbufC1 != nil &&
+                              res.vvGbufC2 != nil && res.vvOpaqueDepthTex != nil);
+    id<MTLTexture> probeDepthTex =
+        (useVVBridge && res.vvPostWaterDepthRaw && (res.vvPostWaterDepthRaw.usage & MTLTextureUsageShaderRead) != 0)
+        ? res.vvPostWaterDepthRaw
+        : ((useVVBridge && res.vvOpaqueDepthRaw && (res.vvOpaqueDepthRaw.usage & MTLTextureUsageShaderRead) != 0)
+            ? res.vvOpaqueDepthRaw
+            : res.worldDepth);
+    id<MTLTexture> opaqueProbeTex = (useVVBridge && res.vvOpaqueDepthTex)
+        ? res.vvOpaqueDepthTex : res.opaqueDepthTex;
+
+    // For native packs (e.g. MetalRTX_Cinema) running in VV mode, seed worldColor from live VV albedo.
+    const BOOL isNativePack = [pack.info.packType isEqualToString:@"native_metal"];
+    if (frame.vvActive && !pack.needsSynthGBuffer && res.vvGbufC1 && res.quadCopyPSO && res.worldColor &&
+        (res.vvGbufC1.usage & MTLTextureUsageShaderRead) != 0) {
+        metalrtx::PostProcessUniforms seedU{};
+        encodeFullscreenPass(cmdBuf, res.worldColor, res.quadCopyPSO,
+                             res.vvGbufC1, nil, nil,
+                             res.linearSampler, nil, seedU, @"MRTX_VVSeedWorldColor");
+    }
+
     if (probeBuf) {
         if (depthProbeBuf) {
-            encodeDepthProbe(cmdBuf, res.depthProbePSO, res.worldDepth, depthProbeBuf, 0, @"MRTX_DepthProbe_World");
-            encodeDepthProbe(cmdBuf, res.texDepthProbePSO, res.opaqueDepthTex, depthProbeBuf, 2u * sizeof(float) * 4u, @"MRTX_DepthProbe_Opaque");
+            encodeDepthProbe(cmdBuf, res.depthProbePSO, probeDepthTex, depthProbeBuf, 0, @"MRTX_DepthProbe_World");
+            encodeDepthProbe(cmdBuf, res.texDepthProbePSO, opaqueProbeTex, depthProbeBuf, 2u * sizeof(float) * 4u, @"MRTX_DepthProbe_Opaque");
         }
         encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta,
-                              res.worldColor, res.worldDepth, @"worldColor", @"BedrockInput");
+                              (frame.vvActive && res.vvGbufC1) ? res.vvGbufC1 : res.worldColor,
+                              probeDepthTex, @"worldColor", frame.vvActive ? @"VVAlbedoInput" : @"BedrockInput");
     }
 
     // Initialize 16-slot lazy ping-pong read state (colortex0..colortex15).
@@ -2783,16 +2931,12 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
         activeColortex[i] = getPoolSlotTex(pack.colortexPingA, i);
     }
 
-    const BOOL isNativePack = [pack.info.packType isEqualToString:@"native_metal"];
     MRTXGBufferContract *gc = pack.info.gbufferContract;
     const NSInteger scSlot  = (gc && gc.sceneColorSlot >= 0 && gc.sceneColorSlot < 16) ? gc.sceneColorSlot : 0;
     const NSInteger lmSlot  = (gc && gc.lightmapSlot >= 0 && gc.lightmapSlot < 16) ? gc.lightmapSlot : 1;
     const NSInteger nrmSlot = (gc && gc.normalSlot >= 0 && gc.normalSlot < 16) ? gc.normalSlot : 2;
     const NSInteger matSlot = (gc && gc.materialSlot >= 0 && gc.materialSlot < 16) ? gc.materialSlot : -1;
 
-    const BOOL useVVBridge = (frame.vvActive && res.vvGbufBridgePSO != nil &&
-                              res.vvGbufC0 != nil && res.vvGbufC1 != nil &&
-                              res.vvGbufC2 != nil && res.vvOpaqueDepthTex != nil);
     const BOOL useVVShadowNow = (useVVBridge && frame.settings.vvShadowBridgeEnabled &&
                                  res.vvShadowSlice0View != nil && res.depthCopyPSO != nil);
     if (useVVShadowNow) {
@@ -2836,7 +2980,7 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
             encodeSynthShadow(cmdBuf, su);
             if (probeBuf && res.ssShadowTex) {
                 encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta,
-                                      res.ssShadowTex, res.worldDepth, @"ss_shadow", @"SSShadowHalf");
+                                      res.ssShadowTex, probeDepthTex, @"ss_shadow", @"SSShadowHalf");
             }
         }
 
@@ -2858,13 +3002,13 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
             if (tNorm) { activeColortex[nrmSlot] = tNorm; pingFlip[nrmSlot] = false; }
             if (tMat)  { activeColortex[matSlot] = tMat;  pingFlip[matSlot] = false; }
             if (probeBuf) {
-                encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta, tScene, res.worldDepth,
+                encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta, tScene, probeDepthTex,
                                       bridgeTag, [NSString stringWithFormat:@"o0:C%ld(scene)", (long)scSlot]);
-                if (tLM) encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta, tLM, res.worldDepth,
+                if (tLM) encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta, tLM, probeDepthTex,
                                                bridgeTag, [NSString stringWithFormat:@"o1:C%ld(lm)", (long)lmSlot]);
-                if (tNorm) encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta, tNorm, res.worldDepth,
+                if (tNorm) encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta, tNorm, probeDepthTex,
                                                  bridgeTag, [NSString stringWithFormat:@"o2:C%ld(norm)", (long)nrmSlot]);
-                if (tMat) encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta, tMat, res.worldDepth,
+                if (tMat) encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta, tMat, probeDepthTex,
                                                 bridgeTag, [NSString stringWithFormat:@"o3:C%ld(mat)", (long)matSlot]);
             }
         }
@@ -2875,7 +3019,7 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
         activeColortex[1] = res.gbufNormalWaterTex;
         if (probeBuf) {
             encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta,
-                                  res.gbufNormalWaterTex, res.worldDepth, @"gbufNormalWater", @"C1");
+                                  res.gbufNormalWaterTex, probeDepthTex, @"gbufNormalWater", @"C1");
         }
     }
 
@@ -2888,15 +3032,18 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
             id<MTLTexture> ctA = getPoolSlotTex(pack.colortexPingA, i);
             if (!ctA) continue;
             if ((pack.seedColorMask & bit) != 0 && res.rgba16fCopyPSO && res.worldColor) {
+                id<MTLTexture> seedSrc = (useVVBridge && res.vvGbufC1 &&
+                                          (res.vvGbufC1.usage & MTLTextureUsageShaderRead) != 0)
+                    ? res.vvGbufC1 : res.worldColor;
                 encodeFullscreenPass(cmdBuf, ctA, res.rgba16fCopyPSO,
-                                     res.worldColor, nil, nil,
+                                     seedSrc, nil, nil,
                                      res.linearSampler, nil, rawSeedU,
                                      [NSString stringWithFormat:@"MRTX_SeedLive_C%d", i]);
                 activeColortex[i] = ctA;
                 pingFlip[i] = false;
                 if ((pack.mipmappedColortexMask & bit) != 0) encodeGenerateMipmapsSafe(cmdBuf, ctA);
                 if (probeBuf) {
-                    encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta, ctA, res.worldDepth,
+                    encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta, ctA, probeDepthTex,
                                           @"seedLive", [NSString stringWithFormat:@"C%d", i]);
                 }
             } else {
@@ -3112,7 +3259,7 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
             }
             if (probeBuf && wt) {
                 encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta,
-                                      wt, res.worldDepth, cp.name, writtenLabelList[i] ?: @"o?");
+                                      wt, probeDepthTex, cp.name, writtenLabelList[i] ?: @"o?");
             }
         }
         outputs[cp.outputName] = primaryTarget;
@@ -3188,7 +3335,7 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
     if (probeBuf && probeMeta.count > 0) {
         if ((realDrawableColor.usage & MTLTextureUsageShaderRead) != 0) {
             encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta,
-                                  realDrawableColor, res.worldDepth, @"presented", @"drawable");
+                                  realDrawableColor, probeDepthTex, @"presented", @"drawable");
         } else if (probeHeader) {
             [probeHeader appendFormat:@"  [NOTE] drawable is RenderTarget-only (%lux%lu); [POST_COPY] computed from finalSourceTex.\n",
                                       (unsigned long)realDrawableColor.width, (unsigned long)realDrawableColor.height];
@@ -3309,7 +3456,7 @@ void executePostProcessOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
 
     // Run active .mclpack pass graph if compiled and ready.
     if (activePack && activePack.ready) {
-        if (!frame.opaqueDepthCaptured) {
+        if (!frame.vvActive && !frame.opaqueDepthCaptured) {
             encodeOpaqueDepthSnapshot(cmdBuf);
         }
         @try {
@@ -3322,6 +3469,19 @@ void executePostProcessOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
     }
 
     // Built-in default pipeline.
+    if (frame.vvActive && res.vvGbufC1 && res.quadCopyPSO && res.worldColor &&
+        (res.vvGbufC1.usage & MTLTextureUsageShaderRead) != 0) {
+        metalrtx::PostProcessUniforms seedU{};
+        encodeFullscreenPass(cmdBuf, res.worldColor, res.quadCopyPSO,
+                             res.vvGbufC1, nil, nil,
+                             res.linearSampler, nil, seedU, @"MRTX_VVSeedWorldColor");
+    }
+    id<MTLTexture> builtinDepthTex =
+        (frame.vvActive && res.vvPostWaterDepthRaw && (res.vvPostWaterDepthRaw.usage & MTLTextureUsageShaderRead) != 0)
+        ? res.vvPostWaterDepthRaw
+        : ((frame.vvActive && res.vvOpaqueDepthRaw && (res.vvOpaqueDepthRaw.usage & MTLTextureUsageShaderRead) != 0)
+            ? res.vvOpaqueDepthRaw
+            : res.worldDepth);
     id<MTLTexture> compositeTarget = useMetalFX ? res.postOut : realDrawableColor;
 
     metalrtx::PostProcessUniforms u{};
@@ -3341,7 +3501,7 @@ void executePostProcessOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
         u.texelSizeX = 1.0f / static_cast<float>(std::max<NSUInteger>(res.worldColor.width, 1));
         u.texelSizeY = 1.0f / static_cast<float>(std::max<NSUInteger>(res.worldColor.height, 1));
         encodeFullscreenPass(cmdBuf, res.bloomA, res.bloomExtractPSO,
-                             res.worldColor, res.worldDepth, nil, res.linearSampler, res.nearestSampler, u, @"MRTX_BloomExtract");
+                             res.worldColor, builtinDepthTex, nil, res.linearSampler, res.nearestSampler, u, @"MRTX_BloomExtract");
 
         u.texelSizeX = 1.0f / static_cast<float>(std::max<NSUInteger>(res.bloomA.width, 1));
         u.texelSizeY = 1.0f / static_cast<float>(std::max<NSUInteger>(res.bloomA.height, 1));
@@ -3368,7 +3528,7 @@ void executePostProcessOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
     u.texelSizeX = 1.0f / static_cast<float>(std::max<NSUInteger>(res.worldColor.width, 1));
     u.texelSizeY = 1.0f / static_cast<float>(std::max<NSUInteger>(res.worldColor.height, 1));
     encodeFullscreenPass(cmdBuf, compositeTarget, res.compositePSO,
-                         res.worldColor, res.worldDepth, res.bloomA, res.linearSampler, res.nearestSampler, u, @"MRTX_Composite");
+                         res.worldColor, builtinDepthTex, res.bloomA, res.linearSampler, res.nearestSampler, u, @"MRTX_Composite");
 
     // Optional MetalFX Spatial Upscaling to native full drawable resolution.
     // ALWAYS copies upscaleOut -> realDrawableColor via a fullscreen render pass
@@ -3996,10 +4156,24 @@ void mrx_setFragmentTexturesRange(id self, SEL _cmd, const id<MTLTexture> __unsa
     if (orig) reinterpret_cast<void (*)(id, SEL, const id<MTLTexture> __unsafe_unretained *, NSRange)>(orig)(self, _cmd, textures, range);
 }
 
+static inline void vvP71RecordDraw(id enc) {
+    if (!vvP71Armed().load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> lock(vvP71Mutex());
+    auto &map = vvP71EncMap();
+    auto it = map.find(reinterpret_cast<uintptr_t>((__bridge void *)enc));
+    if (it != map.end()) {
+        it->second.drawCount++;
+    }
+}
+
+static void vvMaybeCaptureLitHDROnEnd(id enc);
+static void vvMaybeRunOnP71End(id enc);
+
 void mrx_drawPrimitives(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger vs, NSUInteger vc) {
     clearPendingPass3IfMatch(self);
     recordPassGraphDraw(self);
     vvProbeRecordDraw(self);
+    vvP71RecordDraw(self);
     if (isCapturingFrame().load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(captureMutex());
         recordDrawLocked(self, false, static_cast<NSUInteger>(t), vc, 0, 1, static_cast<int64_t>(vs), 0);
@@ -4012,6 +4186,7 @@ void mrx_drawPrimitivesInst(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger vs
     clearPendingPass3IfMatch(self);
     recordPassGraphDraw(self);
     vvProbeRecordDraw(self);
+    vvP71RecordDraw(self);
     if (isCapturingFrame().load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(captureMutex());
         recordDrawLocked(self, false, static_cast<NSUInteger>(t), vc, 0, ic, static_cast<int64_t>(vs), 0);
@@ -4024,6 +4199,7 @@ void mrx_drawPrimitivesInstBase(id self, SEL _cmd, MTLPrimitiveType t, NSUIntege
     clearPendingPass3IfMatch(self);
     recordPassGraphDraw(self);
     vvProbeRecordDraw(self);
+    vvP71RecordDraw(self);
     if (isCapturingFrame().load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(captureMutex());
         recordDrawLocked(self, false, static_cast<NSUInteger>(t), vc, 0, ic, static_cast<int64_t>(vs), bi);
@@ -4036,6 +4212,7 @@ void mrx_drawIndexed(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger count, MT
     clearPendingPass3IfMatch(self);
     recordPassGraphDraw(self);
     vvProbeRecordDraw(self);
+    vvP71RecordDraw(self);
     if (isCapturingFrame().load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(captureMutex());
         recordDrawLocked(self, true, static_cast<NSUInteger>(t), count, static_cast<NSUInteger>(it), 1, 0, 0);
@@ -4048,6 +4225,7 @@ void mrx_drawIndexedInst(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger count
     clearPendingPass3IfMatch(self);
     recordPassGraphDraw(self);
     vvProbeRecordDraw(self);
+    vvP71RecordDraw(self);
     if (isCapturingFrame().load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(captureMutex());
         recordDrawLocked(self, true, static_cast<NSUInteger>(t), count, static_cast<NSUInteger>(it), ic, 0, 0);
@@ -4060,6 +4238,7 @@ void mrx_drawIndexedInstBase(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger c
     clearPendingPass3IfMatch(self);
     recordPassGraphDraw(self);
     vvProbeRecordDraw(self);
+    vvP71RecordDraw(self);
     if (isCapturingFrame().load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(captureMutex());
         recordDrawLocked(self, true, static_cast<NSUInteger>(t), count, static_cast<NSUInteger>(it), ic, static_cast<int64_t>(bv), bi);
@@ -4104,6 +4283,10 @@ void mrx_endEncoding(id self, SEL _cmd) {
     if (orig) reinterpret_cast<void (*)(id, SEL)>(orig)(self, _cmd);
     // Run read-only 1-frame [VV_GBUF_PROBE] blit copy AFTER the render encoder ends.
     vvProbeOnEndEncoding(self);
+    // Snapshot P38 RG11B10Float HDR output for Lit/Alb debug view (vvDebugView == 5 only).
+    vvMaybeCaptureLitHDROnEnd(self);
+    // Execute MetalRTX bridge + pack graph (or VV Debug View) right after VV P71 blit and before P72 UI.
+    vvMaybeRunOnP71End(self);
 }
 
 // ---------------------------------------------------------------------------
@@ -4128,6 +4311,167 @@ bool isDrawableColorTarget(id<MTLTexture> tex) {
     return false;
 }
 
+static void vvP71RegisterEncoder(id<MTLCommandBuffer> cmdBuf,
+                                 MTLRenderPassDescriptor *rpd,
+                                 id<MTLRenderCommandEncoder> enc) {
+    if (!cmdBuf || !rpd || !enc) return;
+    NSUInteger cCount = 0;
+    for (NSUInteger i = 0; i < 8; ++i) {
+        MTLRenderPassColorAttachmentDescriptor *ca = rpd.colorAttachments[i];
+        if (ca && ca.texture) cCount++;
+    }
+    MTLRenderPassColorAttachmentDescriptor *ca0 = rpd.colorAttachments[0];
+    if (cCount != 1 || !ca0 || !ca0.texture || !isDrawableColorTarget(ca0.texture)) return;
+
+    std::lock_guard<std::mutex> lock(vvLiveMutex());
+    VVLiveState &vs = vvLiveState();
+    if (!vs.activeThisFrame || !vs.seenShadowThisFrame || vs.vvPostProcessedThisFrame) return;
+
+    std::lock_guard<std::mutex> pLock(vvP71Mutex());
+    VVP71ActiveEnc entry;
+    entry.cmdBuf = cmdBuf;
+    entry.colorTex = ca0.texture;
+    entry.drawCount = 0;
+    vvP71EncMap()[reinterpret_cast<uintptr_t>((__bridge void *)enc)] = std::move(entry);
+    vvP71Armed().store(true, std::memory_order_release);
+}
+
+static void vvMaybeCaptureLitHDROnEnd(id enc) {
+    uintptr_t p = reinterpret_cast<uintptr_t>((__bridge void *)enc);
+    uintptr_t expected = p;
+    if (!vvLitHDREncoderPtr().compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) return;
+
+    id<MTLCommandBuffer> cmdBuf = nil;
+    id<MTLTexture> src = nil;
+    {
+        std::lock_guard<std::mutex> lock(vvLiveMutex());
+        VVLiveState &vs = vvLiveState();
+        cmdBuf = vs.litHDRCmdBuf;
+        src = vs.litHDRRaw;
+        vs.litHDRCmdBuf = nil;
+    }
+    if (!cmdBuf || !src || !g_res || !g_res.rgba16fCopyPSO) return;
+    if (MetalRTXMenuGetSettings().vvDebugView != 5) return;
+    if ((src.usage & MTLTextureUsageShaderRead) == 0) return;
+
+    @try {
+        if (!g_res.vvLitHDRCopyTex ||
+            g_res.vvLitHDRCopyTex.width != src.width ||
+            g_res.vvLitHDRCopyTex.height != src.height) {
+            g_res.vvLitHDRCopyTex = makePrivateTexture(cmdBuf.device,
+                                                       src.width, src.height,
+                                                       MTLPixelFormatRGBA16Float,
+                                                       MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead,
+                                                       @"MRTX_VVLitHDRCopy");
+        }
+        if (g_res.vvLitHDRCopyTex) {
+            metalrtx::PostProcessUniforms dummy{};
+            encodeFullscreenPass(cmdBuf, g_res.vvLitHDRCopyTex, g_res.rgba16fCopyPSO,
+                                 src, nil, nil,
+                                 g_res.linearSampler, nil, dummy, @"MRTX_VVLitHDRCopy");
+        }
+    } @catch (NSException *ex) {
+        NSLog(@"[MetalRTX] VV Lit/Alb snapshot error: %@", ex);
+    }
+}
+
+static void vvMaybeRunOnP71End(id enc) {
+    if (!vvP71Armed().load(std::memory_order_acquire)) return;
+    VVP71ActiveEnc entry{};
+    {
+        std::lock_guard<std::mutex> pLock(vvP71Mutex());
+        auto &map = vvP71EncMap();
+        auto it = map.find(reinterpret_cast<uintptr_t>((__bridge void *)enc));
+        if (it == map.end()) return;
+        entry = std::move(it->second);
+        map.erase(it);
+        if (map.empty()) vvP71Armed().store(false, std::memory_order_release);
+    }
+    // Only VV's single-draw fullscreen world-to-drawable blit (P71) triggers here;
+    // skips 0-draw clears and multi-draw P72 UI passes.
+    if (entry.drawCount != 1) return;
+
+    id<MTLCommandBuffer> cmdBuf = entry.cmdBuf;
+    id<MTLTexture> colorTex = entry.colorTex;
+    if (!cmdBuf || !colorTex) return;
+
+    id<MTLTexture> c0 = nil, c1 = nil, c2 = nil, opaqueRaw = nil, postWaterRaw = nil;
+    MTLPixelFormat depthFmt = MTLPixelFormatDepth32Float_Stencil8;
+    {
+        std::lock_guard<std::mutex> lock(vvLiveMutex());
+        VVLiveState &vs = vvLiveState();
+        if (!vs.activeThisFrame || !vs.seenShadowThisFrame || vs.vvPostProcessedThisFrame) return;
+        vs.vvPostProcessedThisFrame = true;
+        c0 = vs.c0;
+        c1 = vs.c1;
+        c2 = vs.c2;
+        opaqueRaw = vs.opaqueDepthRaw;
+        postWaterRaw = vs.postWaterDepthRaw;
+        if (opaqueRaw && opaqueRaw.pixelFormat != MTLPixelFormatInvalid) {
+            depthFmt = opaqueRaw.pixelFormat;
+        }
+    }
+
+    MetalRTXSettingsSnapshot settings = MetalRTXMenuGetSettings();
+    if (!settings.shadersEnabled) return;
+
+    @try {
+        if (!ensurePostProcessPipelines(cmdBuf.device, colorTex.pixelFormat)) return;
+        NSUInteger fw = colorTex.width;
+        NSUInteger fh = colorTex.height;
+        float scale = settings.renderScale;
+        if (scale < 0.70f) scale = 0.65f;
+        else if (scale < 0.88f) scale = 0.75f;
+        else scale = 1.00f;
+
+        NSUInteger rw = std::max<NSUInteger>(64, (static_cast<NSUInteger>(std::llround(fw * scale)) & ~static_cast<NSUInteger>(1)));
+        NSUInteger rh = std::max<NSUInteger>(64, (static_cast<NSUInteger>(std::llround(fh * scale)) & ~static_cast<NSUInteger>(1)));
+        if (scale >= 0.99f) { rw = fw; rh = fh; }
+
+        BOOL wantScale = (rw < fw || rh < fh);
+        BOOL wantFX = (wantScale && settings.useMetalFXSpatial);
+        if (!ensureOffscreenTextures(cmdBuf.device, rw, rh, fw, fh,
+                                     colorTex.pixelFormat, depthFmt, wantFX)) {
+            return;
+        }
+        [[MRTXPackManager shared] ensureDeviceInitialized:cmdBuf.device];
+
+        // Sync same-frame VV texture references in case g_res was lazily allocated on P71 of Frame 1.
+        if (g_res) {
+            if (c0) g_res.vvGbufC0 = c0;
+            if (c1) g_res.vvGbufC1 = c1;
+            if (c2) g_res.vvGbufC2 = c2;
+            if (opaqueRaw) g_res.vvOpaqueDepthRaw = opaqueRaw;
+            if (postWaterRaw) g_res.vvPostWaterDepthRaw = postWaterRaw;
+        }
+
+        ActiveWorldFrame vvFrame{};
+        vvFrame.inWorld = false;
+        vvFrame.isScaledDown = wantScale;
+        vvFrame.isDepthReversed = false;
+        vvFrame.opaqueDepthCaptured = true;
+        vvFrame.vvActive = true;
+        vvFrame.fullW = fw;
+        vvFrame.fullH = fh;
+        vvFrame.renderW = rw;
+        vvFrame.renderH = rh;
+        vvFrame.scaleX = static_cast<double>(rw) / static_cast<double>(std::max<NSUInteger>(fw, 1));
+        vvFrame.scaleY = static_cast<double>(rh) / static_cast<double>(std::max<NSUInteger>(fh, 1));
+        vvFrame.startTime = CACurrentMediaTime();
+        vvFrame.colorFormat = colorTex.pixelFormat;
+        vvFrame.depthFormat = depthFmt;
+        vvFrame.settings = settings;
+
+        if (settings.vvDebugView != 0) {
+            encodeVVDebugView(cmdBuf, colorTex, vvFrame);
+        } else {
+            executePostProcessOnCommandBuffer(cmdBuf, colorTex, vvFrame);
+        }
+    } @catch (NSException *ex) {
+        writeErrorLogAsync([NSString stringWithFormat:@"VV P71 post-process exception: %@", ex]);
+    }
+}
+
 void onFrameBoundaryPresent() {
     MetalRTXMenuNotifyFramePresented();
     flushOrArmPassGraphOnPresent();
@@ -4141,19 +4485,33 @@ void onFrameBoundaryPresent() {
             g_res.vvGbufC0 = nil;
             g_res.vvGbufC1 = nil;
             g_res.vvGbufC2 = nil;
+            g_res.vvOpaqueDepthRaw = nil;
             g_res.vvPostWaterDepthRaw = nil;
+            g_res.vvLitHDRCopyTex = nil;
             g_res.vvShadowSlice0View = nil;
             g_res.vvShadowArraySourcePtr = 0;
+        } else if (g_res && MetalRTXMenuGetSettings().vvDebugView != 5) {
+            g_res.vvLitHDRCopyTex = nil;
         }
         vs.activeThisFrame = false;
         vs.seenShadowThisFrame = false;
         vs.opaqueDepthCopied = false;
         vs.postWaterDepthCopied = false;
+        vs.vvPostProcessedThisFrame = false;
+        vs.litHDRCapturedThisFrame = false;
+        vs.litHDRCmdBuf = nil;
         vs.c0 = nil; vs.c1 = nil; vs.c2 = nil;
         vs.opaqueDepthRaw = nil;
         vs.postWaterDepthRaw = nil;
+        vs.litHDRRaw = nil;
+    }
+    {
+        std::lock_guard<std::mutex> pLock(vvP71Mutex());
+        vvP71EncMap().clear();
+        vvP71Armed().store(false, std::memory_order_release);
     }
     vvP38EncoderPtr().store(0, std::memory_order_release);
+    vvLitHDREncoderPtr().store(0, std::memory_order_release);
 
     // Reset stuck world state if Pass 11 did not fire this frame (e.g. menu/loading screens).
     pendingPass3EncoderPtr().store(0, std::memory_order_release);
@@ -4235,6 +4593,7 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
                         g_res.vvGbufC0 = vs.c0;
                         g_res.vvGbufC1 = vs.c1;
                         g_res.vvGbufC2 = vs.c2;
+                        g_res.vvOpaqueDepthRaw = vs.opaqueDepthRaw;
                     }
                 } else if (vs.activeThisFrame && !vs.seenShadowThisFrame && cCount == 0 &&
                            da && da.texture && da.texture.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 &&
@@ -4429,10 +4788,29 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
         if (p38ca0 && p38ca0.texture && p38ca0.texture.pixelFormat == MTLPixelFormatRG11B10Float &&
             !descriptor.colorAttachments[1].texture) {
             bool isVV = false;
-            { std::lock_guard<std::mutex> lock(vvLiveMutex()); isVV = vvLiveState().activeThisFrame; }
+            bool tagLitHDR = false;
+            {
+                std::lock_guard<std::mutex> lock(vvLiveMutex());
+                VVLiveState &vs = vvLiveState();
+                isVV = vs.activeThisFrame;
+                if (isVV && vs.seenShadowThisFrame && !vs.litHDRCapturedThisFrame &&
+                    p38ca0.texture.width == vs.gbufW && p38ca0.texture.height == vs.gbufH &&
+                    MetalRTXMenuGetSettings().vvDebugView == 5) {
+                    vs.litHDRCapturedThisFrame = true;
+                    vs.litHDRRaw = p38ca0.texture;
+                    vs.litHDRCmdBuf = cmdBuf;
+                    tagLitHDR = true;
+                }
+            }
             if (isVV) {
                 vvP38EncoderPtr().store(reinterpret_cast<uintptr_t>((__bridge void *)encoder), std::memory_order_release);
             }
+            if (tagLitHDR) {
+                vvLitHDREncoderPtr().store(reinterpret_cast<uintptr_t>((__bridge void *)encoder), std::memory_order_release);
+            }
+        }
+        if (!redirectThisPass) {
+            vvP71RegisterEncoder(cmdBuf, descriptor, encoder);
         }
         recordPassGraphDescriptor(descriptor, encoder.label, encoder, false, 0);
         vvProbeRegisterEncoder(cmdBuf, descriptor, encoder);
@@ -4695,7 +5073,7 @@ static void MetalRTXInit(void) {
             NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier] ?: @"unknown";
             NSString *appVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?";
             NSString *banner = [NSString stringWithFormat:
-                @"=== MetalRTX v0.7.0 Session Log ===\n"
+                @"=== MetalRTX v0.7.1 Session Log ===\n"
                 @"Started: %@\n"
                 @"Device:  %@\n"
                 @"iOS:     %ld.%ld.%ld\n"
@@ -4726,7 +5104,7 @@ static void MetalRTXInit(void) {
                 }
             };
             int rc = rebind_symbols(rebs, 1);
-            NSLog(@"[MetalRTX v0.7.0] initialized (fishhook rc=%d)", rc);
+            NSLog(@"[MetalRTX v0.7.1] initialized (fishhook rc=%d)", rc);
 
             MetalRTXMenuInstallWithRetry(15, MetalRTXRequestFrameDump, getActiveMetalDevice);
         }

@@ -1,4 +1,4 @@
-// MetalRTXMenu.mm — Lightweight v0.7.0 iOS/iPadOS UI for MetalRTX.
+// MetalRTXMenu.mm — Lightweight v0.7.1 iOS/iPadOS UI for MetalRTX.
 // Plain UIKit controls only (zero blur views, zero system popup menus),
 // draggable "MRTX · FPS" capsule pill, inline collapsible pack switcher,
 // horizontally scrollable profile bar, live v0.5 telemetry footer,
@@ -12,8 +12,8 @@
 #import <UIKit/UIKit.h>
 #import <os/lock.h>
 
-static NSString *const kMRTXVersionBanner = @"MetalRTX v0.7.0";
-static NSString *const kMRTXVersionBadge  = @"v0.7.0";
+static NSString *const kMRTXVersionBanner = @"MetalRTX v0.7.1";
+static NSString *const kMRTXVersionBadge  = @"v0.7.1";
 
 static os_unfair_lock g_settingsLock = OS_UNFAIR_LOCK_INIT;
 static MetalRTXSettingsSnapshot g_settings = {
@@ -31,7 +31,8 @@ static MetalRTXSettingsSnapshot g_settings = {
     YES,   // packSoftTonemap
     NO,    // ssShadowsEnabled (default OFF for java_converted packs; toggleable in Performance tab)
     0,     // dimensionOverride (Auto)
-    NO     // vvShadowBridgeEnabled (default OFF until P38 shadow matrix offset verified)
+    NO,    // vvShadowBridgeEnabled (default OFF until P38 shadow matrix offset verified)
+    0      // vvDebugView (0=Off, 1=Albedo, 2=Normals, 3=Depth, 4=Shadow0, 5=Lit/Alb)
 };
 static BOOL g_settingsLoaded = NO;
 static MetalRTXDumpCallback g_dumpCallback = nullptr;
@@ -60,6 +61,7 @@ static NSString *const kKeySSShadowsEnabled  = @"com.metalrtx.ssShadowsEnabled";
 static NSString *const kKeyV061SSDefaulted   = @"com.metalrtx.v061SSDefaulted";
 static NSString *const kKeyDimensionOverride = @"com.metalrtx.dimensionOverride";
 static NSString *const kKeyVVShadowBridge    = @"com.metalrtx.vvShadowBridgeEnabled";
+static NSString *const kKeyVVDebugView       = @"com.metalrtx.vvDebugView";
 
 static inline float clampf(float v, float lo, float hi) {
     if (v < lo) return lo;
@@ -113,6 +115,7 @@ static void saveSettingsLocked(const MetalRTXSettingsSnapshot *s) {
     [ud setBool:YES forKey:kKeyV061SSDefaulted];
     [ud setInteger:s->dimensionOverride forKey:kKeyDimensionOverride];
     [ud setBool:s->vvShadowBridgeEnabled forKey:kKeyVVShadowBridge];
+    [ud setInteger:s->vvDebugView forKey:kKeyVVDebugView];
 }
 
 static MetalRTXSettingsSnapshot defaultSettingsSnapshot(void) {
@@ -131,7 +134,8 @@ static MetalRTXSettingsSnapshot defaultSettingsSnapshot(void) {
         YES,   // packSoftTonemap
         NO,    // ssShadowsEnabled (default OFF for java_converted packs)
         0,     // dimensionOverride (Auto)
-        NO     // vvShadowBridgeEnabled (default OFF)
+        NO,    // vvShadowBridgeEnabled (default OFF)
+        0      // vvDebugView (0=Off)
     };
     return d;
 }
@@ -187,6 +191,10 @@ extern "C" void MetalRTXMenuLoadSettings(void) {
                 }
                 if ([ud objectForKey:kKeyVVShadowBridge]) {
                     g_settings.vvShadowBridgeEnabled = [ud boolForKey:kKeyVVShadowBridge];
+                }
+                if ([ud objectForKey:kKeyVVDebugView]) {
+                    NSInteger vdv = [ud integerForKey:kKeyVVDebugView];
+                    g_settings.vvDebugView = (vdv >= 0 && vdv <= 5) ? (int)vdv : 0;
                 }
             }
         }
@@ -251,6 +259,7 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
 @property (nonatomic, weak) UISwitch *packSoftTonemapSwitch;
 @property (nonatomic, weak) UISwitch *ssShadowsSwitch;
 @property (nonatomic, weak) UISwitch *vvShadowSwitch;
+@property (nonatomic, weak) UISegmentedControl *vvDebugControl;
 @property (nonatomic, weak) UISegmentedControl *dimensionControl;
 @property (nonatomic, weak) UIButton *dumpButton;
 
@@ -1352,6 +1361,38 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
                                                    outSwitch:&vvSw]];
     self.vvShadowSwitch = vvSw;
 
+    UIView *vvDbgSection = [[UIView alloc] init];
+    vvDbgSection.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *vvDbgLbl = [self makeLabel:@"VV Debug View"
+                                   font:[UIFont systemFontOfSize:12.0 weight:UIFontWeightMedium]
+                                  color:[UIColor colorWithWhite:0.92 alpha:1.0]];
+    UISegmentedControl *vvDbgSeg = [[UISegmentedControl alloc] initWithItems:@[@"Off", @"Albedo", @"Normals", @"Depth", @"Shadow0", @"Lit/Alb"]];
+    vvDbgSeg.translatesAutoresizingMaskIntoConstraints = NO;
+    vvDbgSeg.apportionsSegmentWidthsByContent = YES;
+    vvDbgSeg.selectedSegmentIndex = (s.vvDebugView >= 0 && s.vvDebugView <= 5) ? s.vvDebugView : 0;
+    vvDbgSeg.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.07];
+    vvDbgSeg.selectedSegmentTintColor = [UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:0.28];
+    [vvDbgSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.76 alpha:1.0],
+                                       NSFontAttributeName: [UIFont systemFontOfSize:9.5 weight:UIFontWeightMedium]}
+                            forState:UIControlStateNormal];
+    [vvDbgSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor],
+                                       NSFontAttributeName: [UIFont systemFontOfSize:9.5 weight:UIFontWeightSemibold]}
+                            forState:UIControlStateSelected];
+    [vvDbgSeg addTarget:self action:@selector(onVVDebugViewChanged:) forControlEvents:UIControlEventValueChanged];
+    [vvDbgSection addSubview:vvDbgLbl];
+    [vvDbgSection addSubview:vvDbgSeg];
+    [NSLayoutConstraint activateConstraints:@[
+        [vvDbgLbl.topAnchor constraintEqualToAnchor:vvDbgSection.topAnchor],
+        [vvDbgLbl.leadingAnchor constraintEqualToAnchor:vvDbgSection.leadingAnchor],
+        [vvDbgSeg.topAnchor constraintEqualToAnchor:vvDbgLbl.bottomAnchor constant:5.0],
+        [vvDbgSeg.leadingAnchor constraintEqualToAnchor:vvDbgSection.leadingAnchor],
+        [vvDbgSeg.trailingAnchor constraintEqualToAnchor:vvDbgSection.trailingAnchor],
+        [vvDbgSeg.bottomAnchor constraintEqualToAnchor:vvDbgSection.bottomAnchor],
+        [vvDbgSeg.heightAnchor constraintEqualToConstant:28.0]
+    ]];
+    [perfTab addArrangedSubview:vvDbgSection];
+    self.vvDebugControl = vvDbgSeg;
+
     UIView *dimSection = [[UIView alloc] init];
     dimSection.translatesAutoresizingMaskIntoConstraints = NO;
     UILabel *dimLbl = [self makeLabel:@"Dimension Override"
@@ -1687,6 +1728,15 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     os_unfair_lock_unlock(&g_settingsLock);
 }
 
+- (void)onVVDebugViewChanged:(UISegmentedControl *)sender {
+    int idx = (int)sender.selectedSegmentIndex;
+    if (idx < 0 || idx > 5) idx = 0;
+    os_unfair_lock_lock(&g_settingsLock);
+    g_settings.vvDebugView = idx;
+    saveSettingsLocked(&g_settings);
+    os_unfair_lock_unlock(&g_settingsLock);
+}
+
 - (void)onDimensionChanged:(UISegmentedControl *)sender {
     int dO = (sender.selectedSegmentIndex >= 0 && sender.selectedSegmentIndex <= 3) ? (int)sender.selectedSegmentIndex : 0;
     os_unfair_lock_lock(&g_settingsLock);
@@ -1743,6 +1793,7 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     if (self.packSoftTonemapSwitch) self.packSoftTonemapSwitch.on = defs.packSoftTonemap;
     if (self.ssShadowsSwitch) self.ssShadowsSwitch.on = defs.ssShadowsEnabled;
     if (self.vvShadowSwitch) self.vvShadowSwitch.on = defs.vvShadowBridgeEnabled;
+    if (self.vvDebugControl) self.vvDebugControl.selectedSegmentIndex = defs.vvDebugView;
     if (self.dimensionControl) self.dimensionControl.selectedSegmentIndex = defs.dimensionOverride;
 
     [[MRTXPackManager shared] resetActivePackDefaultsWithDevice:[self currentDevice]];
