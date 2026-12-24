@@ -1,4 +1,4 @@
-// MetalRTXMenu.mm — Lightweight v0.7.2 iOS/iPadOS UI for MetalRTX.
+// MetalRTXMenu.mm — Lightweight v0.7.3 iOS/iPadOS UI for MetalRTX.
 // Plain UIKit controls only (zero blur views, zero system popup menus),
 // draggable "MRTX · FPS" capsule pill, inline collapsible pack switcher,
 // horizontally scrollable profile bar, live v0.5 telemetry footer,
@@ -12,8 +12,8 @@
 #import <UIKit/UIKit.h>
 #import <os/lock.h>
 
-static NSString *const kMRTXVersionBanner = @"MetalRTX v0.7.2";
-static NSString *const kMRTXVersionBadge  = @"v0.7.2";
+static NSString *const kMRTXVersionBanner = @"MetalRTX v0.7.3";
+static NSString *const kMRTXVersionBadge  = @"v0.7.3";
 
 static os_unfair_lock g_settingsLock = OS_UNFAIR_LOCK_INIT;
 static MetalRTXSettingsSnapshot g_settings = {
@@ -249,6 +249,7 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
 @property (nonatomic, weak) UIStackView *dynamicStack;
 @property (nonatomic, weak) NSLayoutConstraint *scrollHeightConstraint;
 
+@property (nonatomic, weak) UIScrollView *perfScrollView;
 @property (nonatomic, weak) UIStackView *perfTabStack;
 @property (nonatomic, weak) UISegmentedControl *scaleControl;
 @property (nonatomic, weak) UISegmentedControl *weatherControl;
@@ -1200,21 +1201,46 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     [shadersTab addArrangedSubview:scroll];
     [rootStack addArrangedSubview:shadersTab];
 
-    // 2e. Performance Tab (tight vertical flow, zero wasted gaps)
+    // 2e. Performance Tab inside a lightweight scroll container so labels never clip/overlap on any screen height.
+    UIScrollView *perfScroll = [[UIScrollView alloc] init];
+    perfScroll.translatesAutoresizingMaskIntoConstraints = NO;
+    perfScroll.userInteractionEnabled = YES;
+    perfScroll.showsVerticalScrollIndicator = YES;
+    perfScroll.alwaysBounceVertical = NO;
+    perfScroll.clipsToBounds = YES;
+    perfScroll.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    perfScroll.hidden = YES;
+    self.perfScrollView = perfScroll;
+
     UIStackView *perfTab = [[UIStackView alloc] init];
     perfTab.translatesAutoresizingMaskIntoConstraints = NO;
     perfTab.userInteractionEnabled = YES;
     perfTab.axis = UILayoutConstraintAxisVertical;
     perfTab.distribution = UIStackViewDistributionFill;
-    perfTab.spacing = 8.0;
+    perfTab.spacing = 10.0;
     perfTab.hidden = YES;
     self.perfTabStack = perfTab;
+
+    [perfScroll addSubview:perfTab];
+    NSLayoutConstraint *perfMatchH = [perfScroll.heightAnchor constraintEqualToAnchor:perfTab.heightAnchor constant:6.0];
+    perfMatchH.priority = UILayoutPriorityDefaultHigh;
+    [perfScroll setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisVertical];
+    [NSLayoutConstraint activateConstraints:@[
+        [perfTab.topAnchor constraintEqualToAnchor:perfScroll.contentLayoutGuide.topAnchor constant:2.0],
+        [perfTab.bottomAnchor constraintEqualToAnchor:perfScroll.contentLayoutGuide.bottomAnchor constant:-4.0],
+        [perfTab.leadingAnchor constraintEqualToAnchor:perfScroll.contentLayoutGuide.leadingAnchor],
+        [perfTab.trailingAnchor constraintEqualToAnchor:perfScroll.contentLayoutGuide.trailingAnchor],
+        [perfTab.widthAnchor constraintEqualToAnchor:perfScroll.frameLayoutGuide.widthAnchor],
+        perfMatchH
+    ]];
 
     UIView *scaleSection = [[UIView alloc] init];
     scaleSection.translatesAutoresizingMaskIntoConstraints = NO;
     UILabel *scaleLbl = [self makeLabel:@"Render Scale"
                                    font:[UIFont systemFontOfSize:12.0 weight:UIFontWeightMedium]
                                   color:[UIColor colorWithWhite:0.92 alpha:1.0]];
+    [scaleLbl setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
+    [scaleLbl setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
     UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:@[@"100%", @"75%", @"65%"]];
     seg.translatesAutoresizingMaskIntoConstraints = NO;
     if (s.renderScale < 0.70f) seg.selectedSegmentIndex = 2;
@@ -1234,6 +1260,7 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     [NSLayoutConstraint activateConstraints:@[
         [scaleLbl.topAnchor constraintEqualToAnchor:scaleSection.topAnchor],
         [scaleLbl.leadingAnchor constraintEqualToAnchor:scaleSection.leadingAnchor],
+        [scaleLbl.trailingAnchor constraintEqualToAnchor:scaleSection.trailingAnchor],
         [seg.topAnchor constraintEqualToAnchor:scaleLbl.bottomAnchor constant:6.0],
         [seg.leadingAnchor constraintEqualToAnchor:scaleSection.leadingAnchor],
         [seg.trailingAnchor constraintEqualToAnchor:scaleSection.trailingAnchor],
@@ -1284,6 +1311,8 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     UILabel *weatherLbl = [self makeLabel:@"Weather Override"
                                      font:[UIFont systemFontOfSize:12.0 weight:UIFontWeightMedium]
                                     color:[UIColor colorWithWhite:0.92 alpha:1.0]];
+    [weatherLbl setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
+    [weatherLbl setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
     UISegmentedControl *weatherSeg = [[UISegmentedControl alloc] initWithItems:@[@"Auto", @"Clear", @"Rain", @"Storm"]];
     weatherSeg.translatesAutoresizingMaskIntoConstraints = NO;
     weatherSeg.selectedSegmentIndex = (s.weatherOverride >= 0 && s.weatherOverride <= 3) ? s.weatherOverride : 0;
@@ -1299,9 +1328,10 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     [weatherSection addSubview:weatherLbl];
     [weatherSection addSubview:weatherSeg];
     [NSLayoutConstraint activateConstraints:@[
-        [weatherLbl.topAnchor constraintEqualToAnchor:weatherSection.topAnchor],
+        [weatherLbl.topAnchor constraintEqualToAnchor:weatherSection.topAnchor constant:2.0],
         [weatherLbl.leadingAnchor constraintEqualToAnchor:weatherSection.leadingAnchor],
-        [weatherSeg.topAnchor constraintEqualToAnchor:weatherLbl.bottomAnchor constant:5.0],
+        [weatherLbl.trailingAnchor constraintEqualToAnchor:weatherSection.trailingAnchor],
+        [weatherSeg.topAnchor constraintEqualToAnchor:weatherLbl.bottomAnchor constant:6.0],
         [weatherSeg.leadingAnchor constraintEqualToAnchor:weatherSection.leadingAnchor],
         [weatherSeg.trailingAnchor constraintEqualToAnchor:weatherSection.trailingAnchor],
         [weatherSeg.bottomAnchor constraintEqualToAnchor:weatherSection.bottomAnchor],
@@ -1315,6 +1345,8 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     UILabel *timeLbl = [self makeLabel:@"Time Override"
                                   font:[UIFont systemFontOfSize:12.0 weight:UIFontWeightMedium]
                                  color:[UIColor colorWithWhite:0.92 alpha:1.0]];
+    [timeLbl setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
+    [timeLbl setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
     UISegmentedControl *timeSeg = [[UISegmentedControl alloc] initWithItems:@[@"Auto", @"Noon", @"Sunset", @"Night"]];
     timeSeg.translatesAutoresizingMaskIntoConstraints = NO;
     timeSeg.selectedSegmentIndex = (s.timeOverride >= 0 && s.timeOverride <= 3) ? s.timeOverride : 0;
@@ -1330,9 +1362,10 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     [timeSection addSubview:timeLbl];
     [timeSection addSubview:timeSeg];
     [NSLayoutConstraint activateConstraints:@[
-        [timeLbl.topAnchor constraintEqualToAnchor:timeSection.topAnchor],
+        [timeLbl.topAnchor constraintEqualToAnchor:timeSection.topAnchor constant:2.0],
         [timeLbl.leadingAnchor constraintEqualToAnchor:timeSection.leadingAnchor],
-        [timeSeg.topAnchor constraintEqualToAnchor:timeLbl.bottomAnchor constant:5.0],
+        [timeLbl.trailingAnchor constraintEqualToAnchor:timeSection.trailingAnchor],
+        [timeSeg.topAnchor constraintEqualToAnchor:timeLbl.bottomAnchor constant:6.0],
         [timeSeg.leadingAnchor constraintEqualToAnchor:timeSection.leadingAnchor],
         [timeSeg.trailingAnchor constraintEqualToAnchor:timeSection.trailingAnchor],
         [timeSeg.bottomAnchor constraintEqualToAnchor:timeSection.bottomAnchor],
@@ -1366,6 +1399,8 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     UILabel *vvDbgLbl = [self makeLabel:@"VV Debug View"
                                    font:[UIFont systemFontOfSize:12.0 weight:UIFontWeightMedium]
                                   color:[UIColor colorWithWhite:0.92 alpha:1.0]];
+    [vvDbgLbl setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
+    [vvDbgLbl setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
     UISegmentedControl *vvDbgSeg = [[UISegmentedControl alloc] initWithItems:@[@"Off", @"Albedo", @"Normals", @"Depth", @"Shadow0", @"Lit/Alb"]];
     vvDbgSeg.translatesAutoresizingMaskIntoConstraints = NO;
     vvDbgSeg.apportionsSegmentWidthsByContent = YES;
@@ -1382,9 +1417,10 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     [vvDbgSection addSubview:vvDbgLbl];
     [vvDbgSection addSubview:vvDbgSeg];
     [NSLayoutConstraint activateConstraints:@[
-        [vvDbgLbl.topAnchor constraintEqualToAnchor:vvDbgSection.topAnchor],
+        [vvDbgLbl.topAnchor constraintEqualToAnchor:vvDbgSection.topAnchor constant:2.0],
         [vvDbgLbl.leadingAnchor constraintEqualToAnchor:vvDbgSection.leadingAnchor],
-        [vvDbgSeg.topAnchor constraintEqualToAnchor:vvDbgLbl.bottomAnchor constant:5.0],
+        [vvDbgLbl.trailingAnchor constraintEqualToAnchor:vvDbgSection.trailingAnchor],
+        [vvDbgSeg.topAnchor constraintEqualToAnchor:vvDbgLbl.bottomAnchor constant:6.0],
         [vvDbgSeg.leadingAnchor constraintEqualToAnchor:vvDbgSection.leadingAnchor],
         [vvDbgSeg.trailingAnchor constraintEqualToAnchor:vvDbgSection.trailingAnchor],
         [vvDbgSeg.bottomAnchor constraintEqualToAnchor:vvDbgSection.bottomAnchor],
@@ -1398,6 +1434,8 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     UILabel *dimLbl = [self makeLabel:@"Dimension Override"
                                  font:[UIFont systemFontOfSize:12.0 weight:UIFontWeightMedium]
                                 color:[UIColor colorWithWhite:0.92 alpha:1.0]];
+    [dimLbl setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
+    [dimLbl setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
     UISegmentedControl *dimSeg = [[UISegmentedControl alloc] initWithItems:@[@"Auto", @"OW", @"Nether", @"End"]];
     dimSeg.translatesAutoresizingMaskIntoConstraints = NO;
     dimSeg.selectedSegmentIndex = (s.dimensionOverride >= 0 && s.dimensionOverride <= 3) ? s.dimensionOverride : 0;
@@ -1413,9 +1451,10 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     [dimSection addSubview:dimLbl];
     [dimSection addSubview:dimSeg];
     [NSLayoutConstraint activateConstraints:@[
-        [dimLbl.topAnchor constraintEqualToAnchor:dimSection.topAnchor],
+        [dimLbl.topAnchor constraintEqualToAnchor:dimSection.topAnchor constant:2.0],
         [dimLbl.leadingAnchor constraintEqualToAnchor:dimSection.leadingAnchor],
-        [dimSeg.topAnchor constraintEqualToAnchor:dimLbl.bottomAnchor constant:5.0],
+        [dimLbl.trailingAnchor constraintEqualToAnchor:dimSection.trailingAnchor],
+        [dimSeg.topAnchor constraintEqualToAnchor:dimLbl.bottomAnchor constant:6.0],
         [dimSeg.leadingAnchor constraintEqualToAnchor:dimSection.leadingAnchor],
         [dimSeg.trailingAnchor constraintEqualToAnchor:dimSection.trailingAnchor],
         [dimSeg.bottomAnchor constraintEqualToAnchor:dimSection.bottomAnchor],
@@ -1464,7 +1503,7 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
     [actionRow addArrangedSubview:resetBtn];
     [actionRow addArrangedSubview:dumpBtn];
     [perfTab addArrangedSubview:actionRow];
-    [rootStack addArrangedSubview:perfTab];
+    [rootStack addArrangedSubview:perfScroll];
 
     // Pill position constraints (draggable with safe-area clamping).
     NSLayoutConstraint *pillTop = [pillBtn.topAnchor constraintEqualToAnchor:safe.topAnchor constant:48.0];
@@ -1597,6 +1636,9 @@ extern "C" MetalRTXSettingsSnapshot MetalRTXMenuGetSettings(void) {
         self.optionsScrollView.hidden = showPerf;
     }
     self.shadersTabStack.hidden = showPerf;
+    if (self.perfScrollView) {
+        self.perfScrollView.hidden = !showPerf;
+    }
     self.perfTabStack.hidden = !showPerf;
     if (self.panelView && self.panelView.superview) {
         [self.optionsScrollView setNeedsLayout];

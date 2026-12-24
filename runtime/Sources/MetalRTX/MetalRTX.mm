@@ -1,4 +1,4 @@
-// MetalRTX.mm — Phase 1+2+3 Custom Metal Runtime, 16-Slot MRT Pool, VV G-Buffer/Shadow/Depth Lock + Debug View, SS Shadows & Deep GPU Probe (v0.7.2)
+// MetalRTX.mm — Phase 1+2+3 Custom Metal Runtime, 16-Slot MRT Pool, VV Lit HDR Bridge + Live Matrices + Clean Seeding (v0.7.3)
 //
 // Features:
 //   - Zero Vibrant Visuals dependency.
@@ -42,6 +42,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -97,7 +98,7 @@
 @property (nonatomic, strong) id<MTLTexture> vvGbufC2;           // same-frame ref: VV RGBA16Float (world normals)
 @property (nonatomic, strong) id<MTLTexture> vvOpaqueDepthRaw;   // same-frame ref: VV D32F_S8 opaque depth
 @property (nonatomic, strong) id<MTLTexture> vvPostWaterDepthRaw;// same-frame ref: VV D32F_S8 post-water depth
-@property (nonatomic, strong) id<MTLTexture> vvLitHDRCopyTex;    // RGBA16Float snapshot of P38 RG11B10Float (Lit/Alb debug only)
+@property (nonatomic, strong) id<MTLTexture> vvLitHDRTex;        // RGBA16Float snapshot of final full-res pre-blit VV HDR (P74)
 @property (nonatomic, strong) id<MTLTexture> shadowWhiteTex;     // 1x1 RGBA16Float (1.0,1.0,1.0,1.0) unshadowed daylight
 @property (nonatomic, strong) id<MTLTexture> depthWhiteTex;      // 1x1 R32Float (1.0) far-plane fallback
 @property (nonatomic, strong) id<MTLTexture> noise256Tex;        // 256x256 RGBA8Unorm procedural noise fallback
@@ -265,6 +266,7 @@ struct ActiveWorldFrame {
     bool pass3MatrixDone = false;
     bool hasLiveMatrices = false;
     bool hasLiveCamBasis = false;
+    bool hasLiveCamPos = false;
     bool hasLiveFrameTime = false;
     bool vvActive = false;
     uint32_t worldPassIndex = 0;
@@ -281,6 +283,7 @@ struct ActiveWorldFrame {
     float liveViewProj[16] = {};
     float liveInvViewProj[16] = {};
     float liveCamBasis[9] = {};
+    float liveCamPos[3] = {0.0f, 64.0f, 0.0f};
     MTLPixelFormat colorFormat = MTLPixelFormatBGRA8Unorm;
     MTLPixelFormat depthFormat = MTLPixelFormatDepth32Float_Stencil8;
     MetalRTXSettingsSnapshot settings = {YES, 0.35f, 0.35f, 1.05f, 0.20f, 1.0f, YES, NO, 0, 0, 1.00f, YES, NO, 0, NO, 0};
@@ -365,11 +368,19 @@ struct VVProbeCaptureData {
 struct VVLiveState {
     bool activeThisFrame = false;
     bool seenShadowThisFrame = false;
+    bool p06MatchedThisFrame = false;
     bool p47MatchedThisFrame = false;
     bool shadow0CapturedThisFrame = false;
     bool opaqueDepthCopied = false;
     bool postWaterDepthCopied = false;
     bool vvPostProcessedThisFrame = false;
+    bool hasVVCamPos = false;
+    float vvCamPos[3] = {0.0f, 64.0f, 0.0f};
+    bool hasVVProj = false;
+    float vvProj[16] = {};
+    float vvProjInv[16] = {};
+    bool hasVVView = false;
+    float vvView[9] = {};
     id<MTLTexture> c0 = nil;
     id<MTLTexture> c1 = nil;
     id<MTLTexture> c2 = nil;
@@ -378,6 +389,24 @@ struct VVLiveState {
     id<MTLTexture> shadowArrayRaw = nil;
     id<MTLTexture> litHDRRaw = nil;
     NSUInteger gbufW = 0, gbufH = 0;
+};
+
+struct VVBufferProbeDump {
+    bool activeThisFrame = false;
+    bool hasP06V0 = false;
+    uint64_t p06V0Offset = 0, p06V0Len = 0;
+    size_t p06V0Count = 0;
+    float p06V0[128] = {};
+    bool hasP06V1 = false;
+    uint64_t p06V1Offset = 0, p06V1Len = 0;
+    size_t p06V1Count = 0;
+    float p06V1[128] = {};
+    bool hasP43F0 = false;
+    uint64_t p43F0Offset = 0, p43F0Len = 0;
+    size_t p43F0Count = 0;
+    float p43F0[128] = {};
+    uint8_t diagLoggedMask = 0;
+    std::string diagNotes;
 };
 
 struct VVP71ActiveEnc {
@@ -471,8 +500,12 @@ std::unordered_map<uintptr_t, VVProbeActiveEnc> &vvProbeEncMap() { static auto *
 
 std::mutex &vvLiveMutex() { static auto *v = new std::mutex(); return *v; }
 VVLiveState &vvLiveState() { static auto *v = new VVLiveState(); return *v; }
+std::atomic<uintptr_t> &vvP06EncoderPtr() { static auto *v = new std::atomic<uintptr_t>(0); return *v; }
 std::atomic<uintptr_t> &vvP38EncoderPtr() { static auto *v = new std::atomic<uintptr_t>(0); return *v; }
 std::atomic<bool> &vvLightingActive() { static auto *v = new std::atomic<bool>(false); return *v; }
+std::atomic<bool> &vvBufDumpRequested() { static auto *v = new std::atomic<bool>(false); return *v; }
+std::mutex &vvBufProbeMutex() { static auto *v = new std::mutex(); return *v; }
+VVBufferProbeDump &vvBufProbeData() { static auto *v = new VVBufferProbeDump(); return *v; }
 std::atomic<bool> &vvP71Armed() { static auto *v = new std::atomic<bool>(false); return *v; }
 std::mutex &vvP71Mutex() { static auto *v = new std::mutex(); return *v; }
 std::unordered_map<uintptr_t, VVP71ActiveEnc> &vvP71EncMap() {
@@ -482,6 +515,7 @@ std::unordered_map<uintptr_t, VVP71ActiveEnc> &vvP71EncMap() {
 
 // Trivially initialized globals ONLY.
 static bool g_vvProbeAutoArmed = false;
+static bool g_vvBufDumpAutoDone = false;
 static bool g_vvShadowViewFailLogged = false;
 static uint32_t g_vvPresentCount = 0;
 static bool g_cametalLayerSwizzled = false;
@@ -2084,7 +2118,7 @@ void encodeVVGBufferBridge(id<MTLCommandBuffer> cmdBuf,
     float mvRows[12] = {
         mv[0], mv[1], mv[2],  0.0f,
         mv[4], mv[5], mv[6],  0.0f,
-        mv[8], mv[9], mv[10], 0.0f
+        mv[8], mv[9], mv[10], (res.vvLitHDRTex != nil) ? 1.0f : 0.0f
     };
     enc.label = @"MRTX_VVGBufferBridge";
     [enc setRenderPipelineState:res.vvGbufBridgePSO];
@@ -2093,6 +2127,7 @@ void encodeVVGBufferBridge(id<MTLCommandBuffer> cmdBuf,
     [enc setFragmentTexture:res.vvGbufC2 atIndex:2];
     [enc setFragmentTexture:res.vvOpaqueDepthTex atIndex:3];
     [enc setFragmentTexture:(res.vvPostWaterDepthTex ?: res.vvOpaqueDepthTex) atIndex:4];
+    [enc setFragmentTexture:(res.vvLitHDRTex ?: res.vvGbufC1) atIndex:5];
     if (res.linearSampler) [enc setFragmentSamplerState:res.linearSampler atIndex:0];
     if (res.nearestSampler) [enc setFragmentSamplerState:res.nearestSampler atIndex:1];
     [enc setFragmentBytes:&su length:sizeof(su) atIndex:0];
@@ -2122,8 +2157,8 @@ void encodeVVDebugView(id<MTLCommandBuffer> cmdBuf,
     id<MTLTexture> dR32 = res.vvPostWaterDepthTex ?: (res.vvOpaqueDepthTex ?: res.depthWhiteTex);
     id<MTLTexture> sh0 = (res.vvShadowR32Tex && (res.vvShadowR32Tex.usage & MTLTextureUsageShaderRead) != 0)
         ? res.vvShadowR32Tex : res.depthWhiteTex;
-    id<MTLTexture> lit = (res.vvLitHDRCopyTex && (res.vvLitHDRCopyTex.usage & MTLTextureUsageShaderRead) != 0)
-        ? res.vvLitHDRCopyTex : c1;
+    id<MTLTexture> lit = (res.vvLitHDRTex && (res.vvLitHDRTex.usage & MTLTextureUsageShaderRead) != 0)
+        ? res.vvLitHDRTex : c1;
     if (!c1 || !c2 || !dR32 || !sh0 || !lit) return;
 
     MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -2437,7 +2472,15 @@ void populateFrameAndExtendedUniforms(const ActiveWorldFrame &frame,
     float prevMV[16];
     float prevCamPos[4] = {0.0f, 64.0f, 0.0f, 1.0f};
     float eyeSmooth[2] = {240.0f, 240.0f};
-    const float camPos[4] = {0.0f, 64.0f, 0.0f, 1.0f};
+    float camPos[4] = {0.0f, 64.0f, 0.0f, 1.0f};
+    if (frame.hasLiveCamPos &&
+        std::isfinite(frame.liveCamPos[0]) &&
+        std::isfinite(frame.liveCamPos[1]) &&
+        std::isfinite(frame.liveCamPos[2])) {
+        camPos[0] = frame.liveCamPos[0];
+        camPos[1] = frame.liveCamPos[1];
+        camPos[2] = frame.liveCamPos[2];
+    }
 
     {
         std::lock_guard<std::mutex> lock(renderMutex());
@@ -3018,12 +3061,9 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
             if ((pack.referencedColortexMask & bit) == 0) continue;
             id<MTLTexture> ctA = getPoolSlotTex(pack.colortexPingA, i);
             if (!ctA) continue;
-            if ((pack.seedColorMask & bit) != 0 && res.rgba16fCopyPSO && res.worldColor) {
-                id<MTLTexture> seedSrc = (useVVBridge && res.vvGbufC1 &&
-                                          (res.vvGbufC1.usage & MTLTextureUsageShaderRead) != 0)
-                    ? res.vvGbufC1 : res.worldColor;
+            if (!useVVBridge && (pack.seedColorMask & bit) != 0 && res.rgba16fCopyPSO && res.worldColor) {
                 encodeFullscreenPass(cmdBuf, ctA, res.rgba16fCopyPSO,
-                                     seedSrc, nil, nil,
+                                     res.worldColor, nil, nil,
                                      res.linearSampler, nil, rawSeedU,
                                      [NSString stringWithFormat:@"MRTX_SeedLive_C%d", i]);
                 activeColortex[i] = ctA;
@@ -3034,8 +3074,11 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                                           @"seedLive", [NSString stringWithFormat:@"C%d", i]);
                 }
             } else {
-                encodeClearColorTexture(cmdBuf, ctA, 0.0, 0.0, 0.0, 1.0,
+                const double clearAlpha = useVVBridge ? 0.0 : 1.0;
+                encodeClearColorTexture(cmdBuf, ctA, 0.0, 0.0, 0.0, clearAlpha,
                                         [NSString stringWithFormat:@"MRTX_Clear_C%d", i]);
+                activeColortex[i] = ctA;
+                pingFlip[i] = false;
             }
         }
     }
@@ -3045,8 +3088,10 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                             eu.gbufferModelView[1] * (eu.gbufferModelView[4] * eu.gbufferModelView[10] - eu.gbufferModelView[6] * eu.gbufferModelView[8]) +
                             eu.gbufferModelView[2] * (eu.gbufferModelView[4] * eu.gbufferModelView[9] - eu.gbufferModelView[5] * eu.gbufferModelView[8]);
         const BOOL projFallback = !(frame.hasLiveMatrices && eu.gbufferProjection[0] > 0.35f && eu.gbufferProjection[0] < 4.0f);
-        const BOOL mvFallback = !frame.hasLiveCamBasis || (std::fabs(eu.gbufferModelView[0] - 1.0f) < 1e-4f && std::fabs(eu.gbufferModelView[1]) < 1e-4f);
-        [probeHeader appendFormat:@"\n[%@] [UNIFORMS_FULL %@/%@] frame=%u res=(%.0f,%.0f) drawableRes=(%lux%lu) renderScale=%.2f metalFX=%d fastMath=%d ssShadows=%d vvBridge=%d vvShadows=%d dim=%d packExp=%.2f softTM=%d worldTime=%.0f sunAngle=%.4f sunPos=(%.2f,%.2f,%.2f) upPos=(%.2f,%.2f,%.2f) camPos=(%.1f,%.1f,%.1f) eyeB=(%.0f,%.0f) rain=%.2f wet=%.2f projDiag=(%.3f,%.3f,%.3f,%.3f) projFallback=%d mvDet=%.3f mvFallback=%d gbufContract=(scene=%ld,norm=%ld,lm=%ld,mat=%ld)\n",
+        const BOOL mvFallback = frame.vvActive
+            ? !frame.hasLiveCamBasis
+            : (!frame.hasLiveCamBasis || (std::fabs(eu.gbufferModelView[0] - 1.0f) < 1e-4f && std::fabs(eu.gbufferModelView[1]) < 1e-4f));
+        [probeHeader appendFormat:@"\n[%@] [UNIFORMS_FULL %@/%@] frame=%u res=(%.0f,%.0f) drawableRes=(%lux%lu) renderScale=%.2f metalFX=%d fastMath=%d ssShadows=%d vvBridge=%d vvShadows=%d vvCamLive=%d dim=%d packExp=%.2f softTM=%d worldTime=%.0f sunAngle=%.4f sunPos=(%.2f,%.2f,%.2f) upPos=(%.2f,%.2f,%.2f) camPos=(%.1f,%.1f,%.1f) eyeB=(%.0f,%.0f) rain=%.2f wet=%.2f projDiag=(%.3f,%.3f,%.3f,%.3f) projFallback=%d mvDet=%.3f mvFallback=%d gbufContract=(scene=%ld,norm=%ld,lm=%ld,mat=%ld)\n",
                                   [NSDate date], probePackLabel, probeProfileLabel,
                                   eu.frameCounter,
                                   fu.resolution[0], fu.resolution[1],
@@ -3057,6 +3102,7 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                                   frame.settings.ssShadowsEnabled ? 1 : 0,
                                   useVVBridge ? 1 : 0,
                                   useVVShadowNow ? 1 : 0,
+                                  frame.hasLiveCamPos ? 1 : 0,
                                   frame.settings.dimensionOverride,
                                   frame.settings.packExposureGain,
                                   frame.settings.packSoftTonemap ? 1 : 0,
@@ -3401,6 +3447,13 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                                               qTL, qTR, qBL, qBR,
                                               nanCnt, infCnt, negCnt,
                                               [flags componentsJoinedByString:@"|"]];
+
+                            if ([pid isEqualToString:@"vv_gbuffer_bridge"] && ([tgt hasPrefix:@"o0:"] || [tgt hasPrefix:@"o1:"])) {
+                                [out appendFormat:@"[VV_BRIDGE_STATS %@/%@] %@ avg=(%.4f,%.4f,%.4f) minRGB=%.4f maxRGB=%.4f sky=(%.3f,%.3f,%.3f) terr=(%.3f,%.3f,%.3f)\n",
+                                                  capturedPack, capturedProfile, tgt,
+                                                  avgR, avgG, avgB, minRGB, maxRGB,
+                                                  skyR, skyG, skyB, terrR, terrG, terrB];
+                            }
 
                             if ([pid isEqualToString:@"final"]) {
                                 float pAvgR = isNativeSnap ? std::clamp(avgR, 0.0f, 1.0f) : mrtxPostCopyChannel(avgR, maxRGB, gainSnapshot, tmSnapshot);
@@ -3975,9 +4028,241 @@ void trackBufferSlot(id self, bool isVertex, id<MTLBuffer> buffer, NSUInteger of
     }
 }
 
+static bool tryExtractVVPerspectiveProj(const float mIn[16],
+                                        float outGL[16],
+                                        float invOutGL[16],
+                                        std::string &note) {
+    for (int i = 0; i < 16; ++i) {
+        if (!std::isfinite(mIn[i])) return false;
+    }
+    bool transposed = false;
+    float m[16];
+    const bool colPersp = (std::fabs(std::fabs(mIn[11]) - 1.0f) < 0.01f && std::fabs(mIn[15]) < 0.01f);
+    const bool rowPersp = (std::fabs(std::fabs(mIn[14]) - 1.0f) < 0.01f && std::fabs(mIn[15]) < 0.01f);
+    if (colPersp) {
+        std::memcpy(m, mIn, sizeof(m));
+    } else if (rowPersp) {
+        transposed = true;
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 4; ++c) m[c * 4 + r] = mIn[r * 4 + c];
+        }
+    } else {
+        return false;
+    }
+
+    if (m[0] <= 0.1f || m[0] >= 8.0f || m[5] <= 0.1f || m[5] >= 8.0f) return false;
+    if (std::fabs(m[1]) > 0.02f || std::fabs(m[2]) > 0.02f || std::fabs(m[3]) > 0.02f ||
+        std::fabs(m[4]) > 0.02f || std::fabs(m[6]) > 0.02f || std::fabs(m[7]) > 0.02f ||
+        std::fabs(m[12]) > 0.02f || std::fabs(m[13]) > 0.02f ||
+        std::fabs(m[8]) > 0.05f || std::fabs(m[9]) > 0.05f ||
+        std::fabs(m[14]) < 1e-5f) {
+        return false;
+    }
+
+    std::memcpy(outGL, m, sizeof(float) * 16);
+    const char *zKind = "GL[-1,1]";
+    if (std::fabs(m[10]) < 0.05f && m[14] > 0.0f) {
+        // Reverse-Z Metal [0,1] (inf far, near -> 1.0) -> OpenGL [-1,1] (z_gl = 1 - 2 * z_m).
+        outGL[2]  = m[3]  - 2.0f * m[2];
+        outGL[6]  = m[7]  - 2.0f * m[6];
+        outGL[10] = m[11] - 2.0f * m[10];
+        outGL[14] = m[15] - 2.0f * m[14];
+        zKind = "MetalRevZ->GL";
+    } else if (std::fabs(m[10]) >= 0.05f &&
+               (((m[11] < 0.0f) && (m[10] < 0.0f) && (m[14] < 0.0f) && ((m[14] / m[11]) < 0.045f)) ||
+                ((m[11] > 0.0f) && (m[10] > 0.0f) && (m[14] < 0.0f)))) {
+        // Standard-Z Metal [0,1] (RH: m11<0,m10<0,m14<0; LH: m11>0,m10>0,m14<0) -> OpenGL [-1,1] (z_gl = 2 * z_m - 1).
+        outGL[2]  = 2.0f * m[2]  - m[3];
+        outGL[6]  = 2.0f * m[6]  - m[7];
+        outGL[10] = 2.0f * m[10] - m[11];
+        outGL[14] = 2.0f * m[14] - m[15];
+        zKind = "MetalStdZ->GL";
+    }
+
+    if (outGL[0] <= 0.35f || outGL[0] >= 4.0f || outGL[5] <= 0.35f || outGL[5] >= 4.0f) return false;
+    if (!invertMatrix4x4(outGL, invOutGL)) return false;
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "%s,%s,diag=(%.3f,%.3f,%.3f,%.3f)",
+                  transposed ? "rowMajor" : "colMajor", zKind,
+                  outGL[0], outGL[5], outGL[10], outGL[14]);
+    note = buf;
+    return true;
+}
+
+static bool tryExtractVVOrthonormalRot3x3(const float m[16], float outRows[9]) {
+    for (int i = 0; i < 16; ++i) {
+        if (!std::isfinite(m[i])) return false;
+    }
+    if (std::fabs(m[3]) > 0.05f || std::fabs(m[7]) > 0.05f || std::fabs(m[11]) > 0.05f ||
+        std::fabs(m[15] - 1.0f) > 0.05f) {
+        return false;
+    }
+    const float c0[3] = {m[0], m[1], m[2]};
+    const float c1[3] = {m[4], m[5], m[6]};
+    const float c2[3] = {m[8], m[9], m[10]};
+    auto lenSq = [](const float *v) { return v[0]*v[0] + v[1]*v[1] + v[2]*v[2]; };
+    auto dot3  = [](const float *a, const float *b) { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; };
+    float l0 = lenSq(c0), l1 = lenSq(c1), l2 = lenSq(c2);
+    if (l0 < 0.85f || l0 > 1.15f || l1 < 0.85f || l1 > 1.15f || l2 < 0.85f || l2 > 1.15f) return false;
+    if (std::fabs(dot3(c0, c1)) > 0.08f || std::fabs(dot3(c0, c2)) > 0.08f || std::fabs(dot3(c1, c2)) > 0.08f) {
+        return false;
+    }
+    const float det = c0[0] * (c1[1]*c2[2] - c1[2]*c2[1]) -
+                      c1[0] * (c0[1]*c2[2] - c0[2]*c2[1]) +
+                      c2[0] * (c0[1]*c1[2] - c0[2]*c1[1]);
+    if (det < 0.85f || det > 1.15f) return false;
+    // Skip exact identity matrix so mvFallback stays honest if a dummy identity block appears.
+    if (std::fabs(m[0] - 1.0f) < 1e-4f && std::fabs(m[5] - 1.0f) < 1e-4f && std::fabs(m[10] - 1.0f) < 1e-4f &&
+        std::fabs(m[1]) < 1e-4f && std::fabs(m[2]) < 1e-4f && std::fabs(m[4]) < 1e-4f &&
+        std::fabs(m[6]) < 1e-4f && std::fabs(m[8]) < 1e-4f && std::fabs(m[9]) < 1e-4f) {
+        return false;
+    }
+    // Store row-major 3x3 rows (matching populateFrameAndExtendedUniforms' mv assembly).
+    outRows[0] = m[0]; outRows[1] = m[4]; outRows[2] = m[8];
+    outRows[3] = m[1]; outRows[4] = m[5]; outRows[5] = m[9];
+    outRows[6] = m[2]; outRows[7] = m[6]; outRows[8] = m[10];
+    return true;
+}
+
+static void inspectVVUniformBuffer(bool isP06, uint32_t slotIndex, id<MTLBuffer> buffer, NSUInteger offset) {
+    if (!buffer || buffer.storageMode == MTLStorageModePrivate || !buffer.contents) return;
+    if (buffer.length <= offset || (buffer.length - offset) < 64) return;
+    const size_t availFloats = std::min<size_t>((buffer.length - offset) / sizeof(float), 128);
+    if (availFloats < 16) return;
+
+    float f[128] = {};
+    const uint8_t *src = static_cast<const uint8_t *>(buffer.contents) + offset;
+    std::memcpy(f, src, availFloats * sizeof(float));
+
+    // 1. Live camPos from P43 fragBuf[0] (verified floats [4..6] = -camPos, [20..21] = gbufW, gbufH).
+    bool camMatched = false;
+    if (!isP06 && slotIndex == 0 && availFloats >= 24) {
+        std::lock_guard<std::mutex> lock(vvLiveMutex());
+        VVLiveState &vs = vvLiveState();
+        if (vs.gbufW >= 1024 && vs.gbufH >= 512 &&
+            std::fabs(f[20] - static_cast<float>(vs.gbufW)) <= 2.0f &&
+            std::fabs(f[21] - static_cast<float>(vs.gbufH)) <= 2.0f &&
+            std::isfinite(f[4]) && std::isfinite(f[5]) && std::isfinite(f[6])) {
+            const float mag = std::fabs(f[4]) + std::fabs(f[5]) + std::fabs(f[6]);
+            if (mag > 1e-4f && mag < 1e8f) {
+                vs.vvCamPos[0] = -f[4];
+                vs.vvCamPos[1] = -f[5];
+                vs.vvCamPos[2] = -f[6];
+                vs.hasVVCamPos = true;
+                camMatched = true;
+            }
+        }
+    }
+
+    // 2. Scan 4-float aligned blocks for Projection & ModelView candidates.
+    bool gotProj = false, gotView = false;
+    size_t projOff = 0, viewOff = 0;
+    float projOut[16] = {}, projInv[16] = {}, viewRows[9] = {};
+    std::string projNote;
+    for (size_t base = 0; base + 16 <= availFloats; base += 4) {
+        if (!gotProj && tryExtractVVPerspectiveProj(&f[base], projOut, projInv, projNote)) {
+            gotProj = true;
+            projOff = base;
+        }
+        if (!gotView && tryExtractVVOrthonormalRot3x3(&f[base], viewRows)) {
+            gotView = true;
+            viewOff = base;
+        }
+        if (gotProj && gotView) break;
+    }
+
+    if (gotProj || gotView) {
+        std::lock_guard<std::mutex> lock(vvLiveMutex());
+        VVLiveState &vs = vvLiveState();
+        if (gotProj && !vs.hasVVProj) {
+            std::memcpy(vs.vvProj, projOut, sizeof(projOut));
+            std::memcpy(vs.vvProjInv, projInv, sizeof(projInv));
+            vs.hasVVProj = true;
+        }
+        if (gotView && !vs.hasVVView) {
+            std::memcpy(vs.vvView, viewRows, sizeof(viewRows));
+            vs.hasVVView = true;
+        }
+    }
+
+    // 3. One-shot 128-float diagnostic dump (first active VV frame or manual Dump Frame).
+    std::lock_guard<std::mutex> bLock(vvBufProbeMutex());
+    VVBufferProbeDump &bd = vvBufProbeData();
+    if (!bd.activeThisFrame) return;
+    if (isP06 && slotIndex == 0 && !bd.hasP06V0) {
+        bd.hasP06V0 = true;
+        bd.p06V0Offset = static_cast<uint64_t>(offset);
+        bd.p06V0Len = static_cast<uint64_t>(buffer.length);
+        bd.p06V0Count = availFloats;
+        std::memcpy(bd.p06V0, f, availFloats * sizeof(float));
+    } else if (isP06 && slotIndex == 1 && !bd.hasP06V1) {
+        bd.hasP06V1 = true;
+        bd.p06V1Offset = static_cast<uint64_t>(offset);
+        bd.p06V1Len = static_cast<uint64_t>(buffer.length);
+        bd.p06V1Count = availFloats;
+        std::memcpy(bd.p06V1, f, availFloats * sizeof(float));
+    } else if (!isP06 && slotIndex == 0 && !bd.hasP43F0) {
+        bd.hasP43F0 = true;
+        bd.p43F0Offset = static_cast<uint64_t>(offset);
+        bd.p43F0Len = static_cast<uint64_t>(buffer.length);
+        bd.p43F0Count = availFloats;
+        std::memcpy(bd.p43F0, f, availFloats * sizeof(float));
+    }
+    const uint8_t slotBit = static_cast<uint8_t>(1u << ((isP06 ? 0u : 4u) + (slotIndex & 3u)));
+    if ((bd.diagLoggedMask & slotBit) == 0) {
+        bd.diagLoggedMask |= slotBit;
+        char line[256];
+        std::snprintf(line, sizeof(line), "  %s[%u] floats=%zu cam=%d proj=%s view=%s\n",
+                      isP06 ? "P06_vb" : "P43_fb", slotIndex, availFloats,
+                      camMatched ? 1 : 0,
+                      gotProj ? (std::string("HIT@") + std::to_string(projOff) + "(" + projNote + ")").c_str() : "miss",
+                      gotView ? (std::string("HIT@") + std::to_string(viewOff)).c_str() : "miss");
+        if (bd.diagNotes.size() < 2048) bd.diagNotes += line;
+    }
+}
+
+static void flushVVBufferProbeAsync(VVBufferProbeDump &&dump) {
+    if (!g_ioQueue) return;
+    auto *heapDump = new VVBufferProbeDump(std::move(dump));
+    dispatch_async(g_ioQueue, ^{
+        @autoreleasepool {
+            std::unique_ptr<VVBufferProbeDump> ptr(heapDump);
+            if (!ptr->hasP06V0 && !ptr->hasP06V1 && !ptr->hasP43F0 && ptr->diagNotes.empty()) return;
+            NSMutableString *out = [NSMutableString stringWithFormat:@"\n[%@] [VV_BUF_PROBE]\n", [NSDate date]];
+            if (!ptr->diagNotes.empty()) {
+                [out appendFormat:@"MatrixMatch:\n%s", ptr->diagNotes.c_str()];
+            }
+            auto appendBuf = [&](NSString *title, bool present, uint64_t off, uint64_t len, size_t cnt, const float *arr) {
+                if (!present) {
+                    [out appendFormat:@"%@: not captured\n", title];
+                    return;
+                }
+                [out appendFormat:@"%@ (offset=%llu len=%llu floats=%zu):\n",
+                                  title, (unsigned long long)off, (unsigned long long)len, cnt];
+                for (size_t i = 0; i < cnt; i += 8) {
+                    NSMutableString *row = [NSMutableString stringWithFormat:@"  [%03zu..%03zu]", i, std::min(i + 7, cnt - 1)];
+                    for (size_t j = i; j < std::min(i + 8, cnt); ++j) {
+                        if (std::isfinite(arr[j])) [row appendFormat:@" %.4f", arr[j]];
+                        else [row appendString:@" NaN/Inf"];
+                    }
+                    [out appendFormat:@"%@\n", row];
+                }
+            };
+            appendBuf(@"P06_VertexBuf0", ptr->hasP06V0, ptr->p06V0Offset, ptr->p06V0Len, ptr->p06V0Count, ptr->p06V0);
+            appendBuf(@"P06_VertexBuf1", ptr->hasP06V1, ptr->p06V1Offset, ptr->p06V1Len, ptr->p06V1Count, ptr->p06V1);
+            appendBuf(@"P43_FragBuf0",   ptr->hasP43F0, ptr->p43F0Offset, ptr->p43F0Len, ptr->p43F0Count, ptr->p43F0);
+            MRTXSessionLogAppend(out);
+        }
+    });
+}
+
 void mrx_setVertexBuffer(id self, SEL _cmd, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger index) {
-    if (index == 0 && pendingPass3EncoderPtr().load(std::memory_order_acquire) == reinterpret_cast<uintptr_t>((__bridge void *)self)) {
+    uintptr_t encPtr = reinterpret_cast<uintptr_t>((__bridge void *)self);
+    if (index == 0 && pendingPass3EncoderPtr().load(std::memory_order_acquire) == encPtr) {
         tryCapturePass3LiveMatrices(self, index, buffer, offset);
+    }
+    if (index <= 3 && vvP06EncoderPtr().load(std::memory_order_relaxed) == encPtr) {
+        inspectVVUniformBuffer(true, static_cast<uint32_t>(index), buffer, offset);
     }
     trackBufferSlot(self, true, buffer, offset, index, false, 0);
     IMP orig = getOrigImp(self, _cmd);
@@ -3985,9 +4270,16 @@ void mrx_setVertexBuffer(id self, SEL _cmd, id<MTLBuffer> buffer, NSUInteger off
 }
 
 void mrx_setVertexBuffersRange(id self, SEL _cmd, const id<MTLBuffer> __unsafe_unretained *buffers, const NSUInteger *offsets, NSRange range) {
+    uintptr_t encPtr = reinterpret_cast<uintptr_t>((__bridge void *)self);
     if (buffers && offsets && range.location == 0 && range.length > 0 &&
-        pendingPass3EncoderPtr().load(std::memory_order_acquire) == reinterpret_cast<uintptr_t>((__bridge void *)self)) {
+        pendingPass3EncoderPtr().load(std::memory_order_acquire) == encPtr) {
         tryCapturePass3LiveMatrices(self, 0, buffers[0], offsets[0]);
+    }
+    if (buffers && offsets && vvP06EncoderPtr().load(std::memory_order_relaxed) == encPtr) {
+        for (NSUInteger i = 0; i < range.length; ++i) {
+            NSUInteger slot = range.location + i;
+            if (slot <= 3) inspectVVUniformBuffer(true, static_cast<uint32_t>(slot), buffers[i], offsets[i]);
+        }
     }
     if (isCapturingFrame().load(std::memory_order_acquire) && buffers && offsets) {
         for (NSUInteger i = 0; i < range.length; ++i) trackBufferSlot(self, true, buffers[i], offsets[i], range.location + i, false, 0);
@@ -4015,8 +4307,10 @@ void mrx_setVertexBytes(id self, SEL _cmd, const void *bytes, NSUInteger length,
 }
 
 void mrx_setFragmentBuffer(id self, SEL _cmd, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger index) {
-    if (index == 0 && vvP38EncoderPtr().load(std::memory_order_relaxed) == reinterpret_cast<uintptr_t>((__bridge void *)self)) {
-        if (vvProbeRecording().load(std::memory_order_relaxed) && buffer &&
+    uintptr_t encPtr = reinterpret_cast<uintptr_t>((__bridge void *)self);
+    if (index <= 2 && vvP38EncoderPtr().load(std::memory_order_relaxed) == encPtr) {
+        inspectVVUniformBuffer(false, static_cast<uint32_t>(index), buffer, offset);
+        if (index == 0 && vvProbeRecording().load(std::memory_order_relaxed) && buffer &&
             buffer.storageMode != MTLStorageModePrivate && buffer.contents &&
             buffer.length >= offset + 256) {
             std::lock_guard<std::mutex> lock(vvProbeMutex());
@@ -4036,20 +4330,25 @@ void mrx_setFragmentBuffer(id self, SEL _cmd, id<MTLBuffer> buffer, NSUInteger o
 }
 
 void mrx_setFragmentBuffersRange(id self, SEL _cmd, const id<MTLBuffer> __unsafe_unretained *buffers, const NSUInteger *offsets, NSRange range) {
-    if (vvProbeRecording().load(std::memory_order_relaxed) && buffers && offsets &&
-        range.location == 0 && range.length > 0 &&
-        vvP38EncoderPtr().load(std::memory_order_relaxed) == reinterpret_cast<uintptr_t>((__bridge void *)self)) {
-        id<MTLBuffer> b0 = buffers[0];
-        NSUInteger o0 = offsets[0];
-        if (b0 && b0.storageMode != MTLStorageModePrivate && b0.contents && b0.length >= o0 + 256) {
-            std::lock_guard<std::mutex> lock(vvProbeMutex());
-            auto data = vvProbeCurrentData();
-            if (data && !data->hasP38FragBuf0) {
-                const uint8_t *src = static_cast<const uint8_t *>(b0.contents) + o0;
-                std::memcpy(data->p38FragBuf0, src, sizeof(data->p38FragBuf0));
-                data->p38BufOffset = static_cast<uint64_t>(o0);
-                data->p38BufLength = static_cast<uint64_t>(b0.length);
-                data->hasP38FragBuf0 = true;
+    uintptr_t encPtr = reinterpret_cast<uintptr_t>((__bridge void *)self);
+    if (buffers && offsets && vvP38EncoderPtr().load(std::memory_order_relaxed) == encPtr) {
+        for (NSUInteger i = 0; i < range.length; ++i) {
+            NSUInteger slot = range.location + i;
+            if (slot <= 2) inspectVVUniformBuffer(false, static_cast<uint32_t>(slot), buffers[i], offsets[i]);
+        }
+        if (vvProbeRecording().load(std::memory_order_relaxed) && range.location == 0 && range.length > 0) {
+            id<MTLBuffer> b0 = buffers[0];
+            NSUInteger o0 = offsets[0];
+            if (b0 && b0.storageMode != MTLStorageModePrivate && b0.contents && b0.length >= o0 + 256) {
+                std::lock_guard<std::mutex> lock(vvProbeMutex());
+                auto data = vvProbeCurrentData();
+                if (data && !data->hasP38FragBuf0) {
+                    const uint8_t *src = static_cast<const uint8_t *>(b0.contents) + o0;
+                    std::memcpy(data->p38FragBuf0, src, sizeof(data->p38FragBuf0));
+                    data->p38BufOffset = static_cast<uint64_t>(o0);
+                    data->p38BufLength = static_cast<uint64_t>(b0.length);
+                    data->hasP38FragBuf0 = true;
+                }
             }
         }
     }
@@ -4323,6 +4622,8 @@ void mrx_endEncoding(id self, SEL _cmd) {
     clearPendingPass3IfMatch(self);
     {
         uintptr_t p = reinterpret_cast<uintptr_t>((__bridge void *)self);
+        uintptr_t expP06 = p;
+        vvP06EncoderPtr().compare_exchange_strong(expP06, 0, std::memory_order_release);
         uintptr_t expected = p;
         vvP38EncoderPtr().compare_exchange_strong(expected, 0, std::memory_order_release);
     }
@@ -4428,6 +4729,9 @@ static void vvMaybeRunOnP71End(id enc) {
 
     id<MTLTexture> c0 = nil, c1 = nil, c2 = nil, opaqueRaw = nil, postWaterRaw = nil;
     id<MTLTexture> shadowArrayRaw = nil, litHDRRaw = nil;
+    bool hasCamPos = false, hasVVProj = false, hasVVView = false;
+    float vvCamPos[3] = {0.0f, 64.0f, 0.0f};
+    float vvProj[16] = {}, vvProjInv[16] = {}, vvView[9] = {};
     NSUInteger gbufW = 0, gbufH = 0;
     MTLPixelFormat depthFmt = MTLPixelFormatDepth32Float_Stencil8;
     {
@@ -4444,9 +4748,35 @@ static void vvMaybeRunOnP71End(id enc) {
         litHDRRaw = vs.litHDRRaw;
         gbufW = vs.gbufW;
         gbufH = vs.gbufH;
+        hasCamPos = vs.hasVVCamPos;
+        if (hasCamPos) std::memcpy(vvCamPos, vs.vvCamPos, sizeof(vvCamPos));
+        hasVVProj = vs.hasVVProj;
+        if (hasVVProj) {
+            std::memcpy(vvProj, vs.vvProj, sizeof(vvProj));
+            std::memcpy(vvProjInv, vs.vvProjInv, sizeof(vvProjInv));
+        }
+        hasVVView = vs.hasVVView;
+        if (hasVVView) std::memcpy(vvView, vs.vvView, sizeof(vvView));
         if (opaqueRaw && opaqueRaw.pixelFormat != MTLPixelFormatInvalid) {
             depthFmt = opaqueRaw.pixelFormat;
         }
+    }
+
+    // Flush one-shot 128-float VV buffer diagnostic dump asynchronously (first VV frame or Dump Frame).
+    {
+        VVBufferProbeDump snap{};
+        bool shouldFlush = false;
+        {
+            std::lock_guard<std::mutex> bLock(vvBufProbeMutex());
+            VVBufferProbeDump &bd = vvBufProbeData();
+            if (bd.activeThisFrame) {
+                snap = std::move(bd);
+                bd = VVBufferProbeDump{};
+                shouldFlush = true;
+                g_vvBufDumpAutoDone = true;
+            }
+        }
+        if (shouldFlush) flushVVBufferProbeAsync(std::move(snap));
     }
 
     MetalRTXSettingsSnapshot settings = MetalRTXMenuGetSettings();
@@ -4490,21 +4820,22 @@ static void vvMaybeRunOnP71End(id enc) {
             ensureVVShadowR32Copy(cmdBuf);
         }
 
-        // Snapshot final full-res P78 RG11B10Float HDR output once right before P79 -> Lit/Alb debug view.
-        if (settings.vvDebugView == 5 && litHDRRaw && g_res && g_res.rgba16fCopyPSO &&
+        // Always copy final full-res P74 RG11B10Float HDR output into res.vvLitHDRTex every [VV Active] frame
+        // so MRTX_VVGBufferBridge feeds real lit HDR into o0 and computes a real per-pixel lightmap in o1.
+        if (litHDRRaw && g_res && g_res.rgba16fCopyPSO &&
             (litHDRRaw.usage & MTLTextureUsageShaderRead) != 0) {
-            if (!g_res.vvLitHDRCopyTex ||
-                g_res.vvLitHDRCopyTex.width != litHDRRaw.width ||
-                g_res.vvLitHDRCopyTex.height != litHDRRaw.height) {
-                g_res.vvLitHDRCopyTex = makePrivateTexture(cmdBuf.device,
-                                                           litHDRRaw.width, litHDRRaw.height,
-                                                           MTLPixelFormatRGBA16Float,
-                                                           MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead,
-                                                           @"MRTX_VVLitHDRCopy");
+            if (!g_res.vvLitHDRTex ||
+                g_res.vvLitHDRTex.width != litHDRRaw.width ||
+                g_res.vvLitHDRTex.height != litHDRRaw.height) {
+                g_res.vvLitHDRTex = makePrivateTexture(cmdBuf.device,
+                                                       litHDRRaw.width, litHDRRaw.height,
+                                                       MTLPixelFormatRGBA16Float,
+                                                       MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead,
+                                                       @"MRTX_VVLitHDR");
             }
-            if (g_res.vvLitHDRCopyTex) {
+            if (g_res.vvLitHDRTex) {
                 metalrtx::PostProcessUniforms dummy{};
-                encodeFullscreenPass(cmdBuf, g_res.vvLitHDRCopyTex, g_res.rgba16fCopyPSO,
+                encodeFullscreenPass(cmdBuf, g_res.vvLitHDRTex, g_res.rgba16fCopyPSO,
                                      litHDRRaw, nil, nil,
                                      g_res.linearSampler, nil, dummy, @"MRTX_VVLitHDRCopy");
             }
@@ -4516,6 +4847,15 @@ static void vvMaybeRunOnP71End(id enc) {
         vvFrame.isDepthReversed = false;
         vvFrame.opaqueDepthCaptured = true;
         vvFrame.vvActive = true;
+        vvFrame.hasLiveCamPos = hasCamPos;
+        if (hasCamPos) std::memcpy(vvFrame.liveCamPos, vvCamPos, sizeof(vvFrame.liveCamPos));
+        vvFrame.hasLiveMatrices = hasVVProj;
+        if (hasVVProj) {
+            std::memcpy(vvFrame.liveViewProj, vvProj, sizeof(vvFrame.liveViewProj));
+            std::memcpy(vvFrame.liveInvViewProj, vvProjInv, sizeof(vvFrame.liveInvViewProj));
+        }
+        vvFrame.hasLiveCamBasis = hasVVView;
+        if (hasVVView) std::memcpy(vvFrame.liveCamBasis, vvView, sizeof(vvFrame.liveCamBasis));
         vvFrame.fullW = fw;
         vvFrame.fullH = fh;
         vvFrame.renderW = rw;
@@ -4552,20 +4892,22 @@ void onFrameBoundaryPresent() {
             g_res.vvGbufC2 = nil;
             g_res.vvOpaqueDepthRaw = nil;
             g_res.vvPostWaterDepthRaw = nil;
-            g_res.vvLitHDRCopyTex = nil;
+            g_res.vvLitHDRTex = nil;
             g_res.vvShadowR32Tex = nil;
             g_res.vvShadowSlice0View = nil;
             g_res.vvShadowArraySourcePtr = 0;
-        } else if (g_res && MetalRTXMenuGetSettings().vvDebugView != 5) {
-            g_res.vvLitHDRCopyTex = nil;
         }
         vs.activeThisFrame = false;
         vs.seenShadowThisFrame = false;
+        vs.p06MatchedThisFrame = false;
         vs.p47MatchedThisFrame = false;
         vs.shadow0CapturedThisFrame = false;
         vs.opaqueDepthCopied = false;
         vs.postWaterDepthCopied = false;
         vs.vvPostProcessedThisFrame = false;
+        vs.hasVVCamPos = false;
+        vs.hasVVProj = false;
+        vs.hasVVView = false;
         vs.c0 = nil; vs.c1 = nil; vs.c2 = nil;
         vs.opaqueDepthRaw = nil;
         vs.postWaterDepthRaw = nil;
@@ -4573,11 +4915,19 @@ void onFrameBoundaryPresent() {
         vs.litHDRRaw = nil;
     }
     {
+        std::lock_guard<std::mutex> bLock(vvBufProbeMutex());
+        VVBufferProbeDump &bd = vvBufProbeData();
+        const bool armDump = (!g_vvBufDumpAutoDone) || vvBufDumpRequested().exchange(false, std::memory_order_acq_rel);
+        bd = VVBufferProbeDump{};
+        bd.activeThisFrame = armDump;
+    }
+    {
         std::lock_guard<std::mutex> pLock(vvP71Mutex());
         vvP71EncMap().clear();
         vvP71Armed().store(false, std::memory_order_release);
     }
     vvLightingActive().store(false, std::memory_order_release);
+    vvP06EncoderPtr().store(0, std::memory_order_release);
     vvP38EncoderPtr().store(0, std::memory_order_release);
 
     // Reset stuck world state if Pass 11 did not fire this frame (e.g. menu/loading screens).
@@ -4620,6 +4970,7 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
     BOOL hasPostProcessToRun = NO;
     BOOL capturePreWaterDepthNow = NO;
     BOOL markPass3EncoderPending = NO;
+    BOOL markVVPass06Encoder = NO;
     ActiveWorldFrame finishedFrame{};
     id<MTLTexture> realDrawableColorForPost = nil;
 
@@ -4659,6 +5010,10 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
                     da.texture.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 &&
                     !vs.seenShadowThisFrame) {
                     vs.activeThisFrame = true;
+                    if (!vs.p06MatchedThisFrame) {
+                        vs.p06MatchedThisFrame = true;
+                        markVVPass06Encoder = YES;
+                    }
                     vs.c0 = ca0.texture; vs.c1 = ca1.texture; vs.c2 = ca2.texture;
                     vs.opaqueDepthRaw = da.texture;
                     vs.gbufW = ca0.texture.width; vs.gbufH = ca0.texture.height;
@@ -4857,6 +5212,9 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
     if (!encoder) return nil;
 
     registerRenderEncoderClass(encoder);
+    if (markVVPass06Encoder) {
+        vvP06EncoderPtr().store(reinterpret_cast<uintptr_t>((__bridge void *)encoder), std::memory_order_release);
+    }
     if (descriptor) {
         MTLRenderPassColorAttachmentDescriptor *p38ca0 = descriptor.colorAttachments[0];
         MTLRenderPassColorAttachmentDescriptor *p38ca1 = descriptor.colorAttachments[1];
@@ -5142,6 +5500,7 @@ extern "C" void MetalRTXRequestFrameDump(void) {
     manualCaptureRequested().store(true, std::memory_order_release);
     manualProbeRequested().store(true, std::memory_order_release);
     vvProbeArmed().store(true, std::memory_order_release);
+    vvBufDumpRequested().store(true, std::memory_order_release);
     g_vvProbeAutoArmed = true;
     MetalRTXMenuSetDumpStatus(@"Armed...");
     NSLog(@"[MetalRTX] Manual 1-frame dump + GPU probe + VV probe armed");
@@ -5157,7 +5516,7 @@ static void MetalRTXInit(void) {
             NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier] ?: @"unknown";
             NSString *appVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?";
             NSString *banner = [NSString stringWithFormat:
-                @"=== MetalRTX v0.7.2 Session Log ===\n"
+                @"=== MetalRTX v0.7.3 Session Log ===\n"
                 @"Started: %@\n"
                 @"Device:  %@\n"
                 @"iOS:     %ld.%ld.%ld\n"
@@ -5188,7 +5547,7 @@ static void MetalRTXInit(void) {
                 }
             };
             int rc = rebind_symbols(rebs, 1);
-            NSLog(@"[MetalRTX v0.7.2] initialized (fishhook rc=%d)", rc);
+            NSLog(@"[MetalRTX v0.7.3] initialized (fishhook rc=%d)", rc);
 
             MetalRTXMenuInstallWithRetry(15, MetalRTXRequestFrameDump, getActiveMetalDevice);
         }

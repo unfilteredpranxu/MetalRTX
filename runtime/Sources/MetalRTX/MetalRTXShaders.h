@@ -3,7 +3,7 @@
 
 #include <cstdint>
 
-// Embedded Metal Shading Language (MSL) pipelines for MetalRTX v0.7.2.
+// Embedded Metal Shading Language (MSL) pipelines for MetalRTX v0.7.3.
 // Compiled once on-device via newLibraryWithSource: and cached in MTLBinaryArchive.
 // Strictly TBDR-friendly: full-screen triangle, zero ShaderWrite compute barriers,
 // zero raw blit-to-drawable, all working textures are Private (RenderTarget | ShaderRead).
@@ -48,7 +48,7 @@ struct MRTXFrameUniforms {
 static_assert(sizeof(MRTXFrameUniforms) == 368, "MRTXFrameUniforms must stay 368 bytes");
 
 // Extended live lighting, weather, and camera matrix block bound at [[buffer(1)]]
-// for MetalRTX v0.7.2 shaders (leaves [[buffer(0)]] 368-byte ABI untouched).
+// for MetalRTX v0.7.3 shaders (leaves [[buffer(0)]] 368-byte ABI untouched).
 struct MRTXExtendedUniforms {
     float gbufferProjection[16];
     float gbufferProjectionInverse[16];
@@ -545,7 +545,7 @@ struct SynthGBufferOut {
     float4 outMaterial [[color(3)]]; // mapped dynamically to colortex[materialSlot]
 };
 
-// Pack-aware synthetic G-buffer pre-pass (v0.7.2).
+// Pack-aware synthetic G-buffer pre-pass (v0.7.3).
 // Writes real live scene color into sceneColorSlot, real outdoor skylight + blocklight into
 // lightmapSlot/lightmapChannels, smooth reconstructed view/world/octahedral normals into normalSlot,
 // and sky/terrain material mask into materialSlot.
@@ -651,11 +651,11 @@ fragment SynthGBufferOut mrtx_synth_gbuffer_frag(
     return out;
 }
 
-// Optional Vibrant Visuals G-buffer bridge pre-pass (v0.7.2).
+// Optional Vibrant Visuals G-buffer bridge pre-pass (v0.7.3).
 // Used ONLY when VV opaque G-buffer (c0=RGBA16Uint, c1=RGBA8Unorm, c2=RGBA16Float) is active.
 // Standard (Fancy) mode continues using mrtx_synth_gbuffer_frag untouched.
-// View-space basis rows are passed via a separate 48-byte float4[3] buffer at [[buffer(1)]] so
-// MRTXSynthGBufferUniforms (64 B) keeps its exact ABI.
+// View-space basis rows + hasLitHDR flag (mvRows[2].w) are passed via a separate 48-byte
+// float4[3] buffer at [[buffer(1)]] so MRTXSynthGBufferUniforms (64 B) keeps its exact ABI.
 fragment SynthGBufferOut mrtx_vv_gbuffer_bridge_frag(
     FullscreenOut in [[stage_in]],
     texture2d<uint> vvGbufC0 [[texture(0)]],
@@ -663,13 +663,14 @@ fragment SynthGBufferOut mrtx_vv_gbuffer_bridge_frag(
     texture2d<float> vvGbufC2 [[texture(2)]],
     texture2d<float> vvOpaqueDepth [[texture(3)]],
     texture2d<float> vvPostWaterDepth [[texture(4)]],
+    texture2d<float> vvLitHDR [[texture(5)]],
     sampler linSamp [[sampler(0)]],
     sampler nearSamp [[sampler(1)]],
     constant MRTXSynthGBufferUniforms &su [[buffer(0)]],
     constant float4 *mvRows [[buffer(1)]]
 ) {
     float2 uvC = clamp(in.uv, 0.0, 1.0);
-    // Raw unlit albedo from VV C1 (RGBA8Unorm) — avoids double-lighting.
+    // Raw unlit albedo from VV C1 (RGBA8Unorm).
     float3 rawAlbedo = vvGbufC1.sample(linSamp, uvC).rgb;
     float3 cleanAlbedo = float3(
         isfinite(rawAlbedo.r) ? clamp(rawAlbedo.r, 0.0, 4.0) : 0.0,
@@ -677,25 +678,40 @@ fragment SynthGBufferOut mrtx_vv_gbuffer_bridge_frag(
         isfinite(rawAlbedo.b) ? clamp(rawAlbedo.b, 0.0, 4.0) : 0.0
     );
 
+    // Final full-res pre-blit VV HDR scene color (P74 RG11B10Float -> RGBA16Float).
+    // Falls back to unlit VV albedo only when vvLitHDR is unavailable (mvRows[2].w <= 0.5).
+    float hasLitHDR = mvRows[2].w;
+    float3 rawLit = (hasLitHDR > 0.5) ? vvLitHDR.sample(linSamp, uvC).rgb : cleanAlbedo;
+    float3 cleanLit = float3(
+        isfinite(rawLit.r) ? clamp(rawLit.r, 0.0, 65000.0) : 0.0,
+        isfinite(rawLit.g) ? clamp(rawLit.g, 0.0, 65000.0) : 0.0,
+        isfinite(rawLit.b) ? clamp(rawLit.b, 0.0, 65000.0) : 0.0
+    );
+
     float dOpaque = clamp(normalizeDepth(vvOpaqueDepth.sample(nearSamp, uvC).r, su.isDepthReversed), 0.0, 1.0);
     float dPostW  = clamp(normalizeDepth(vvPostWaterDepth.sample(nearSamp, uvC).r, su.isDepthReversed), 0.0, 1.0);
-    bool isSky = (dOpaque >= 0.9995);
+    bool isSky = (dOpaque >= 0.9999);
     bool isWater = (!isSky && abs(dPostW - dOpaque) > 1e-6 && dPostW < dOpaque);
     float waterMask = isWater ? 1.0 : 0.0;
 
-    // Sample C0 (RGBA16Uint) for emissive/material hint while keeping safe daylight baseline
-    // until on-device C0 histogram confirms exact bitfields.
+    // Sample C0 (RGBA16Uint) for emissive/material hint while keeping clean per-pixel lightmap.
     uint2 c0Size = uint2(max(vvGbufC0.get_width(), 1u), max(vvGbufC0.get_height(), 1u));
     uint2 c0Coord = uint2(min(uint(uvC.x * float(c0Size.x)), c0Size.x - 1u),
                           min(uint(uvC.y * float(c0Size.y)), c0Size.y - 1u));
     uint4 c0Px = vvGbufC0.read(c0Coord);
     (void)c0Px;
 
-    float3 linCol = srgbToLinear(cleanAlbedo);
-    float lum = luminance(linCol);
-    float emissive = isSky ? 0.0 : clamp(smoothstep(0.68, 1.25, lum), 0.0, 1.0);
-    float sl = isSky ? 1.0 : clamp(su.skyLightLevel, 0.15, 1.0);
-    float bl = isSky ? 0.0 : clamp(max(su.blockLightLevel, emissive), 0.0, 1.0);
+    // Per-pixel lightmap estimate from vvLitHDR vs vvAlbedo (zero NaNs).
+    float litLum = max(luminance(cleanLit), 0.0);
+    float albLum = max(luminance(cleanAlbedo), 0.02);
+    float ratio = clamp(litLum / albLum, 0.0, 2.0);
+    float sl = isSky ? 1.0 : clamp(0.05 + 0.95 * smoothstep(0.04, 1.25, ratio), 0.05, 1.0);
+    // Conservative warm-excess blockLight estimate (torches/lava add warm energy beyond albedo).
+    float litWarm = cleanLit.r - cleanLit.b;
+    float albWarm = cleanAlbedo.r - cleanAlbedo.b;
+    float warmExcess = max(litWarm - albWarm * ratio, 0.0);
+    float bl = isSky ? 0.0 : clamp(warmExcess * 1.4, 0.0, 1.0);
+    float emissive = isSky ? 0.0 : clamp(max(smoothstep(0.75, 1.50, litLum), bl * 0.85), 0.0, 1.0);
 
     float4 lmOut;
     if (su.lightmapChannelsMode == 1) {
@@ -739,14 +755,14 @@ fragment SynthGBufferOut mrtx_vv_gbuffer_bridge_frag(
     float4 matOut = float4(waterMask * 0.8, matGreen, matIdNorm, 1.0);
 
     SynthGBufferOut out;
-    out.outScene = float4(cleanAlbedo, 1.0);
+    out.outScene = float4(cleanLit, 1.0);
     out.outLightmap = lmOut;
     out.outNormal = normOut;
     out.outMaterial = matOut;
     return out;
 }
 
-// Vibrant Visuals X-Ray debug shader (v0.7.2).
+// Vibrant Visuals X-Ray debug shader (v0.7.3).
 // mode (stored in u.exposure): 1=Albedo, 2=Normals, 3=Depth, 4=Shadow0, 5=Lit/Alb.
 // Uses PostProcessUniforms (48 B) unchanged so all ABIs remain untouched.
 fragment float4 mrtx_vv_debug_view_frag(
