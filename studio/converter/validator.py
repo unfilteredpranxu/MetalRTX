@@ -9,6 +9,7 @@ import re
 from typing import Any
 
 from .contract import (
+    CUTOUT_DISCARD_CONSTANT_ID,
     EXTENDED_UNIFORMS_BUFFER_SLOT,
     EXTENDED_UNIFORMS_STRUCT_FIELDS,
     FORBIDDEN_GLSL_LEFTOVERS,
@@ -658,6 +659,8 @@ def validate_mclpack(pack_dir: str | Path) -> ValidationResult:
             for opt in (manifest.get("options") or [])
             if isinstance(opt, dict) and opt.get("binding") == "constant"
         }
+        if rt_target == "universal":
+            manifest_fc_slots.add(CUTOUT_DISCARD_CONSTANT_ID)
         for fc_slot in sorted(declared_fcs):
             if fc_slot not in manifest_fc_slots:
                 errors.append(

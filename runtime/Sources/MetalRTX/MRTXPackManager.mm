@@ -2105,11 +2105,13 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                 }
 
                 MTLFunctionConstantValues *fcv = [[MTLFunctionConstantValues alloc] init];
+                uint64_t usedConstMask = 0;
                 uint64_t hashKey = fnv1aBytes(info.packId.UTF8String, info.packId.length);
                 for (MRTXPackOption *opt in info.options) {
                     if (![opt.binding isEqualToString:@"constant"] || opt.slot < 0) continue;
                     id val = optionValues[opt.optionId] ?: opt.defaultVal;
                     NSUInteger idx = (NSUInteger)opt.slot;
+                    if (idx < 64) usedConstMask |= (1ULL << idx);
                     if ([opt.type isEqualToString:@"bool"]) {
                         bool b = [val boolValue];
                         [fcv setConstantValue:&b type:MTLDataTypeBool atIndex:idx];
@@ -2123,6 +2125,13 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                         [fcv setConstantValue:&fv type:MTLDataTypeFloat atIndex:idx];
                         hashKey = fnv1aBytes(&fv, sizeof(fv), hashKey);
                     }
+                }
+                const BOOL hasCutoutConstSlot = (info.formatVersion >= 2 ||
+                                                 [[info.runtimeTarget lowercaseString] isEqualToString:@"universal"]) &&
+                                                ((usedConstMask & (1ULL << 63)) == 0);
+                if (hasCutoutConstSlot) {
+                    bool cutoutOff = false;
+                    [fcv setConstantValue:&cutoutOff type:MTLDataTypeBool atIndex:63];
                 }
 
                 NSMutableDictionary<NSString *, id<MTLLibrary>> *libraries = [NSMutableDictionary dictionary];
@@ -2685,6 +2694,109 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                             passName, vertName, fragName,
                             (unsigned long)mrtSlots.count,
                             fmtLogNames.count ? [fmtLogNames componentsJoinedByString:@", "] : @"depth_only"]);
+
+                        // Build a specialized cutout PSO (fc63=true) from gbuffers_terrain when the pack
+                        // does not supply a separate gbuffers_terrain_cutout shader.
+                        if (hasCutoutConstSlot &&
+                            [passName.lowercaseString isEqualToString:@"gbuffers_terrain"] &&
+                            [srcText containsString:@"[[function_constant(63)]]"]) {
+                            BOOL hasExplicitCutout = NO;
+                            for (id rawCheck in rawPasses) {
+                                if ([rawCheck isKindOfClass:[NSDictionary class]]) {
+                                    NSString *rn = rawCheck[@"name"];
+                                    if ([rn isKindOfClass:[NSString class]] &&
+                                        [rn.lowercaseString isEqualToString:@"gbuffers_terrain_cutout"]) {
+                                        hasExplicitCutout = YES;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!hasExplicitCutout) {
+                                MTLFunctionConstantValues *fcvCutout = [[MTLFunctionConstantValues alloc] init];
+                                for (MRTXPackOption *opt in info.options) {
+                                    if (![opt.binding isEqualToString:@"constant"] || opt.slot < 0) continue;
+                                    id val = optionValues[opt.optionId] ?: opt.defaultVal;
+                                    NSUInteger idx = (NSUInteger)opt.slot;
+                                    if ([opt.type isEqualToString:@"bool"]) {
+                                        bool b = [val boolValue];
+                                        [fcvCutout setConstantValue:&b type:MTLDataTypeBool atIndex:idx];
+                                    } else if ([opt.type isEqualToString:@"int"] || [opt.type isEqualToString:@"enum"]) {
+                                        int32_t iv = [val intValue];
+                                        [fcvCutout setConstantValue:&iv type:MTLDataTypeInt atIndex:idx];
+                                    } else {
+                                        float fv = [val floatValue];
+                                        [fcvCutout setConstantValue:&fv type:MTLDataTypeFloat atIndex:idx];
+                                    }
+                                }
+                                bool cutoutOn = true;
+                                [fcvCutout setConstantValue:&cutoutOn type:MTLDataTypeBool atIndex:63];
+                                NSError *cutFnErr = nil;
+                                id<MTLFunction> fsCutout = [lib newFunctionWithName:fragName constantValues:fcvCutout error:&cutFnErr];
+                                if (fsCutout) {
+                                    rpd.fragmentFunction = fsCutout;
+                                    rpd.label = [NSString stringWithFormat:@"MRTX_Pack_%@_gbuffers_terrain_cutout", info.packId];
+                                    if (archive) rpd.binaryArchives = @[archive];
+                                    NSError *cutPsoErr = nil;
+                                    id<MTLRenderPipelineState> psoCutout = [device newRenderPipelineStateWithDescriptor:rpd error:&cutPsoErr];
+                                    if (!psoCutout && archive) {
+                                        rpd.binaryArchives = nil;
+                                        cutPsoErr = nil;
+                                        psoCutout = [device newRenderPipelineStateWithDescriptor:rpd error:&cutPsoErr];
+                                    }
+                                    if (psoCutout) {
+                                        if (archive && rpd.binaryArchives.count > 0) {
+                                            @try {
+                                                if ([archive addRenderPipelineFunctionsWithDescriptor:rpd error:nil]) {
+                                                    addedToArchive = YES;
+                                                }
+                                            } @catch (NSException *ex) {
+                                                NSLog(@"[MetalRTXPack] BinaryArchive cutout add exception: %@", ex);
+                                            }
+                                        }
+                                        MRTXCompiledPass *cutCP = [[MRTXCompiledPass alloc] init];
+                                        cutCP.name = @"gbuffers_terrain_cutout";
+                                        cutCP.stage = stage;
+                                        cutCP.sourceProgram = sourceProgram;
+                                        cutCP.vertexFunctionName = vertName;
+                                        cutCP.vertexLayout = vertLayout;
+                                        cutCP.vertexInputSlots = vertInputs;
+                                        cutCP.fragmentFunction = fragName;
+                                        cutCP.scale = cp.scale;
+                                        cutCP.inputNames = inNames;
+                                        cutCP.outputName = outName;
+                                        cutCP.outputTargets = outTargets;
+                                        cutCP.mrtColorSlots = mrtSlots;
+                                        cutCP.isMRT = isMRT;
+                                        cutCP.isVoidFragment = isVoidFrag;
+                                        cutCP.outputPixelFormat = cp.outputPixelFormat;
+                                        cutCP.isFinal = NO;
+                                        cutCP.blendEnabled = blendEnabled;
+                                        cutCP.blendSrcRGB = blendSrcRGB;
+                                        cutCP.blendDstRGB = blendDstRGB;
+                                        cutCP.blendSrcAlpha = blendSrcAlpha;
+                                        cutCP.blendDstAlpha = blendDstAlpha;
+                                        cutCP.hasAlphaTest = YES;
+                                        cutCP.alphaTestRef = 0.5f;
+                                        cutCP.depthWriteEnabled = depthWriteEnabled;
+                                        cutCP.cullMode = cullMode;
+                                        cutCP.flipBuffersMask = flipBuffersMask;
+                                        cutCP.pipelineState = psoCutout;
+                                        [compiledGeometryPasses addObject:cutCP];
+                                        MRTXPackManagerLogDebug([NSString stringWithFormat:
+                                            @"Universal GBuffer PSO: gbuffers_terrain_cutout (fc63=true) vs=%@ fs=%@ mrt=%lu formats=[%@]",
+                                            vertName, fragName,
+                                            (unsigned long)mrtSlots.count,
+                                            fmtLogNames.count ? [fmtLogNames componentsJoinedByString:@", "] : @"depth_only"]);
+                                    } else {
+                                        writePackErrorLog(info.packId, [NSString stringWithFormat:@"Cutout PSO error for gbuffers_terrain: %@",
+                                                                        cutPsoErr.localizedDescription ?: @"unknown"]);
+                                    }
+                                } else {
+                                    writePackErrorLog(info.packId, [NSString stringWithFormat:@"Cutout fn error for gbuffers_terrain: %@",
+                                                                    cutFnErr.localizedDescription ?: @"unknown"]);
+                                }
+                            }
+                        }
                     } else {
                         [compiledPasses addObject:cp];
                     }

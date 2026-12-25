@@ -8,6 +8,7 @@ import re
 from .contract import (
     ALL_KNOWN_SAMPLERS,
     BUFFER_ALIASES,
+    CUTOUT_DISCARD_CONSTANT_ID,
     DEFAULT_RUNTIME_TARGET,
     GEOM_ATLAS_TEXTURE_SLOT,
     GEOM_LIGHTMAP_TEXTURE_SLOT,
@@ -2743,6 +2744,30 @@ def patch_fragment_pass(
         )
         if "matid_float_tolerance" not in compat_tags:
             compat_tags.append("matid_float_tolerance")
+
+    # Generic cutout alpha-test discard gated by specialization constant 63 (MRTX_CUTOUT_DISCARD):
+    # - Opaque gbuffers_terrain PSO specializes fc63=false (dead-code eliminated by Apple Metal).
+    # - Cutout gbuffers_terrain_cutout PSO specializes fc63=true (discards gtexture alpha < 0.5 even on
+    #   R11F_G11F_B10F targets or targets packing material IDs into .a).
+    if (
+        is_geometry
+        and runtime_target == "universal"
+        and pass_name.lower() in ("gbuffers_terrain", "gbuffers_terrain_cutout")
+        and varying_link is not None
+        and "gtexture" in input_logical_names
+        and not any(mo.binding == "constant" and mo.slot == CUTOUT_DISCARD_CONSTANT_ID for mo in option_by_glsl.values())
+    ):
+        main_m = re.search(r"\bvoid\s+main\s*\(\s*(?:void)?\s*\)\s*\{", body)
+        if main_m:
+            spec_const_decls.append(
+                f"layout(constant_id = {CUTOUT_DISCARD_CONSTANT_ID}) const bool MRTX_CUTOUT_DISCARD = false;"
+            )
+            cutout_stmt = (
+                "\n    if (MRTX_CUTOUT_DISCARD && texture(_mrtx_tex_gtexture, _mrtx_v_uv0).a < 0.5) discard;\n"
+            )
+            body = body[: main_m.end()] + cutout_stmt + body[main_m.end() :]
+            if "cutout_fc63_discard" not in compat_tags:
+                compat_tags.append("cutout_fc63_discard")
 
     # Determine whether [[buffer(1)]] MRTXExtendedUniforms & [[buffer(2)]] MRTXShadowUniforms are needed.
     uses_extended_uniforms = bool(use_v08_ubos and ("mrtx_eu." in body))

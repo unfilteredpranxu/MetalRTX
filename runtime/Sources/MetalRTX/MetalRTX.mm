@@ -6050,15 +6050,19 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
     if (outWrittenMask) *outWrittenMask = univWrittenMask;
 
     // Step A: Clear or preserve every referenced colortex0..15 slot.
-    // Slots in persistentColortexMask with previous frame cleared are preserved; all others clear
-    // to [pack colortexClearColorAtSlot:i].
+    // While sky replay (gbuffers_skybasic) is not yet wired (M6), always clear colortex slots
+    // written by gbuffers_terrain/cutout so sky pixels never smear prior frames when turning;
+    // keep non-terrain persistent temporal/TAA/GI slots (e.g. C7) preserved across frames.
+    const uint32_t terrainWrittenMask = maskTerrain | maskCutout;
+    const BOOL hasSkyReplay = NO;
     for (int i = 0; i < 16; ++i) {
         const uint32_t bit = (1u << (uint32_t)i);
         if ((pack.referencedColortexMask & bit) == 0) continue;
         id<MTLTexture> ctA = getPoolSlotTex(pack.colortexPingA, i);
         id<MTLTexture> ctB = getPoolSlotTex(pack.colortexPingB, i);
         if (!ctA) continue;
-        const BOOL isPersistent = ((pack.persistentColortexMask & bit) != 0);
+        const BOOL forceTerrainClear = (!hasSkyReplay && ((terrainWrittenMask & bit) != 0));
+        const BOOL isPersistent = (((pack.persistentColortexMask & bit) != 0) && !forceTerrainClear);
         const BOOL prevValid = ((pack.persistentClearedMask & bit) != 0);
         if (isPersistent && prevValid) {
             if ((univWrittenMask & bit) != 0) {
@@ -6127,7 +6131,8 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
     };
 
     auto bindPassCommon = [&](id<MTLRenderCommandEncoder> enc, MRTXCompiledPass *gp,
-                              id<MTLTexture> const *outTex, int outCount) {
+                              id<MTLTexture> const *outTex, int outCount,
+                              id<MTLTexture> __strong const *readOverrides) {
         [enc setRenderPipelineState:gp.pipelineState];
         id<MTLDepthStencilState> dss = (gp.depthWriteEnabled || !res.planBDepthReadOnlyState)
             ? res.planBDepthWriteState : res.planBDepthReadOnlyState;
@@ -6153,8 +6158,10 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
             NSString *inName = gp.inputNames[ti];
             NSString *low = inName.lowercaseString;
             id<MTLTexture> tex = nil;
+            NSInteger ctxSlot = parseColortexSlotRuntime(inName);
             if ([low isEqualToString:@"normals"]) tex = res.neutralNormalTex;
             else if ([low isEqualToString:@"specular"]) tex = res.neutralSpecularTex;
+            else if (readOverrides && ctxSlot >= 0 && ctxSlot < 16 && readOverrides[ctxSlot]) tex = readOverrides[ctxSlot];
             else tex = resolvePackInputTexture(inName, res, pack, activeColortex, nil, NO, NO, NO);
             if (!tex || isOutputTexture(tex, outTex, outCount)) {
                 if ([low hasPrefix:@"depthtex"] || [low hasPrefix:@"dhdepthtex"]) tex = res.depthWhiteTex ?: res.shadowWhiteTex;
@@ -6167,9 +6174,11 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
             NSString *vName = gp.vertexInputSlots[vi];
             NSString *low = vName.lowercaseString;
             id<MTLTexture> vTex = nil;
+            NSInteger vCtxSlot = parseColortexSlotRuntime(vName);
             if ([low isEqualToString:@"normals"]) vTex = res.neutralNormalTex;
             else if ([low isEqualToString:@"specular"]) vTex = res.neutralSpecularTex;
             else if ([low isEqualToString:@"lightmap"] || [low isEqualToString:@"gtexture"]) vTex = res.shadowWhiteTex;
+            else if (readOverrides && vCtxSlot >= 0 && vCtxSlot < 16 && readOverrides[vCtxSlot]) vTex = readOverrides[vCtxSlot];
             else vTex = resolvePackInputTexture(vName, res, pack, activeColortex, nil, NO, NO, NO);
             if (!vTex || isOutputTexture(vTex, outTex, outCount)) {
                 vTex = ([low isEqualToString:@"noisetex"] || [low isEqualToString:@"noise"])
@@ -6181,8 +6190,9 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
     };
 
     auto replayKind = [&](id<MTLRenderCommandEncoder> enc, MRTXCompiledPass *gp,
-                          uint8_t wantKind, id<MTLTexture> const *outTex, int outCount) {
-        bindPassCommon(enc, gp, outTex, outCount);
+                          uint8_t wantKind, id<MTLTexture> const *outTex, int outCount,
+                          id<MTLTexture> __strong const *readOverrides) {
+        bindPassCommon(enc, gp, outTex, outCount, readOverrides);
         const bool bindVertLM = (gp.vertexInputSlots.count > 0);
         MTLCullMode curCull = static_cast<MTLCullMode>(0xFF);
         MTLWinding curWinding = static_cast<MTLWinding>(0xFF);
@@ -6288,10 +6298,10 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
         if (!enc) return NO;
         enc.label = @"MRTX_UnivGBufferTerrainPass";
         if (opCount > 0) {
-            replayKind(enc, terrainPass, 0u, outTex, outCount);
+            replayKind(enc, terrainPass, 0u, outTex, outCount, nullptr);
         }
         if (!splitCutoutPass && atCount > 0) {
-            replayKind(enc, cutoutPass, 1u, outTex, outCount);
+            replayKind(enc, cutoutPass, 1u, outTex, outCount, nullptr);
         }
         [enc endEncoding];
         recordPassGraphDescriptor(rpd, enc.label, nil, true, opCount + (splitCutoutPass ? 0u : atCount));
@@ -6305,7 +6315,7 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
             reinterpret_cast<id<MTLRenderCommandEncoder> (*)(id, SEL, MTLRenderPassDescriptor *)>(origEncImp)(cmdBuf, encSel, rpd);
         if (enc) {
             enc.label = @"MRTX_UnivGBufferCutoutPass";
-            replayKind(enc, cutoutPass, 1u, outTex, outCount);
+            replayKind(enc, cutoutPass, 1u, outTex, outCount, nullptr);
             [enc endEncoding];
             recordPassGraphDescriptor(rpd, enc.label, nil, true, atCount);
         }
@@ -6320,7 +6330,49 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
     }
 
     // Step D: Pass 2 (gbuffers_water).
+    // Snapshot any self-aliased colortexN (read AND written by waterPass, e.g. MakeUp C4 / SEUS C4,C5)
+    // from colortexPingA[N] -> colortexPingB[N] so gbuffers_water reads real pre-water data without RW hazards.
     if (trCount > 0) {
+        id<MTLTexture> waterReadOverrides[16] = {};
+        uint32_t selfAliasMask = 0;
+        for (NSString *inName in waterPass.inputNames) {
+            NSInteger ci = parseColortexSlotRuntime(inName);
+            if (ci >= 0 && ci < 16 && ((maskWater & (1u << (uint32_t)ci)) != 0)) {
+                selfAliasMask |= (1u << (uint32_t)ci);
+            }
+        }
+        for (NSString *vName in waterPass.vertexInputSlots) {
+            NSInteger ci = parseColortexSlotRuntime(vName);
+            if (ci >= 0 && ci < 16 && ((maskWater & (1u << (uint32_t)ci)) != 0)) {
+                selfAliasMask |= (1u << (uint32_t)ci);
+            }
+        }
+        if (selfAliasMask != 0) {
+            id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
+            if (blit) {
+                blit.label = @"MRTX_UnivPreWaterSnapshot";
+                for (int ci = 0; ci < 16; ++ci) {
+                    if ((selfAliasMask & (1u << (uint32_t)ci)) == 0) continue;
+                    id<MTLTexture> ctA = getPoolSlotTex(pack.colortexPingA, ci);
+                    id<MTLTexture> ctB = getPoolSlotTex(pack.colortexPingB, ci);
+                    if (ctA && ctB && ctA != ctB &&
+                        ctA.width == ctB.width && ctA.height == ctB.height &&
+                        ctA.pixelFormat == ctB.pixelFormat) {
+                        [blit copyFromTexture:ctA
+                                  sourceSlice:0
+                                  sourceLevel:0
+                                 sourceOrigin:MTLOriginMake(0, 0, 0)
+                                   sourceSize:MTLSizeMake(ctA.width, ctA.height, 1)
+                                    toTexture:ctB
+                             destinationSlice:0
+                             destinationLevel:0
+                            destinationOrigin:MTLOriginMake(0, 0, 0)];
+                        waterReadOverrides[ci] = ctB;
+                    }
+                }
+                [blit endEncoding];
+            }
+        }
         id<MTLTexture> outTex[8] = {};
         int outCount = 0;
         MTLRenderPassDescriptor *rpd = buildGeomRPD(waterPass, NO, outTex, &outCount);
@@ -6328,7 +6380,7 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
             reinterpret_cast<id<MTLRenderCommandEncoder> (*)(id, SEL, MTLRenderPassDescriptor *)>(origEncImp)(cmdBuf, encSel, rpd);
         if (enc) {
             enc.label = @"MRTX_UnivGBufferWaterPass";
-            replayKind(enc, waterPass, 2u, outTex, outCount);
+            replayKind(enc, waterPass, 2u, outTex, outCount, waterReadOverrides);
             [enc endEncoding];
             recordPassGraphDescriptor(rpd, enc.label, nil, true, trCount);
         }

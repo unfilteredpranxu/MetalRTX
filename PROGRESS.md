@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Universal G-Buffers — Milestone M5 (`MetalRTX.mm` universal G-buffer replay, `persistentColortexMask` fix & `ft1` atlas check) (DONE — committed locally on `universal-gbuffers`, not pushed)
-- **Last updated:** 2026-12-25 (Prompt 052)
+- **Active phase:** Universal G-Buffers — Pre-CI Audit Fixes (P0 template dedup + P1 cutout `fc63` + sky-smear clear + pre-water `colortex` snapshot) (DONE — committed locally on `universal-gbuffers`, not pushed)
+- **Last updated:** 2026-12-25 (Prompt 053)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -660,6 +660,16 @@
 - [x] Relaxed `s_MatTexture` (`ft1`) atlas check via `isStandardTerrainAtlasSize(w, h)` (`width >= 512 && height >= 512`) in `MetalRTXPlanBClassifier.h` + `MetalRTX.mm` and updated `runtime/tests/test_planb_classifier.cpp`.
 - [x] Verification PASS: ABI check (`PP=48 Frame=368 Ext=592 Synth=64 Shadow=256 PlanB=64 PlanBGBuf=32`), `test_planb_classifier` & `test_planb_math` (`g++` & `clang++ -std=c++17 -Wall -Wextra -Werror`), all 11 `runtime/Sources/MetalRTX/` files brace/paren/bracket balanced + zero ARC-banned property prefixes + zero `id<MTLRenderPipelineReflection>`, M5 invariant/compile-order checks (`6/6`, zero `useVVBridge` on `persistentColortexMask`), `python3 -m unittest discover -s studio/tests -v` (`Ran 30 tests in 79.179s — OK`), `git diff --check` clean.
 - [x] Handoff log `docs/agent_logs/2026-12-25_052_gemini-helium-xhigh_universal_gbuffers_m5_replay.md`.
+
+### Prompt 053 — Pre-CI Forensic Audit Fixes (1 P0 + 3 P1)
+
+- [x] **P0 (`studio/converter/msl_compiler.py`):** Added `_extract_top_level_template_blocks()` and `_dedup_spirv_cross_templates()` inside `compile_geometry_pair_to_msl()` so duplicate `template<...>` helpers (`mod`, `spvSMod`, `spvUnsafeArray`, etc.) emitted in both vertex and fragment stages appear only once in combined `.metal` files; added `test_audit_dedup_templates_and_cutout_fc63` in `studio/tests/test_studio.py`.
+- [x] **P1 #1 (`contract.py`, `glsl_patcher.py`, `validator.py`, `MRTXPackManager.mm`):** Added `CUTOUT_DISCARD_CONSTANT_ID = 63` (`MRTX_CUTOUT_DISCARD`), injected `if (MRTX_CUTOUT_DISCARD && texture(_mrtx_tex_gtexture, _mrtx_v_uv0).a < 0.5) discard;` in `gbuffers_terrain`/`gbuffers_terrain_cutout`, allowed slot `63` in `validator.py` for `"universal"`, set `fc63=false` on opaque `gbuffers_terrain`, and built a specialized `gbuffers_terrain_cutout` PSO (`fc63=true`) from the same library when no separate cutout file exists.
+- [x] **P1 #2 (`runtime/Sources/MetalRTX/MetalRTX.mm`):** In `encodeUniversalGBufferReplay` Step A, cleared `terrainWrittenMask` slots at frame start while `gbuffers_skybasic` is not yet replayed (eliminates sky smear on `clear=false` terrain slots like MakeUp `C1/C4` and Complementary `C4` while keeping non-terrain persistent temporal buffers preserved).
+- [x] **P1 #3 (`runtime/Sources/MetalRTX/MetalRTX.mm`):** Before Step D (`gbuffers_water`), blit-copied any self-aliased `colortexN` (read AND written by `waterPass`, e.g. MakeUp `C4`, SEUS `C4/C5`) from `colortexPingA[N]` → `colortexPingB[N]` (`MRTX_UnivPreWaterSnapshot`) and bound `colortexPingB[N]` via `waterReadOverrides` instead of `res.shadowWhiteTex`.
+- [x] Re-converted all 4 real packs in `shaders/raw/` → `shaders/prepared/` (`MakeUp-UltraFast-9.6b`: 17/17, `BSL_v10.1.10`: 22/22, `ComplementaryReimagined_r5.10.1`: 20/20, `SEUS-Renewed-v1.0.1`: 20/20) — all `PASSED | val=True (e=0)`, `dup_tpl=[]`, `leftovers=[]`, `bad_depth=[]`, `vbuf_coll=[]`, `terrain_fc63=True`, `terrain_discard=True` (`terrain_mod_count`: BSL=0, Comp=1, MakeUp=1, SEUS=1).
+- [x] Verification PASS: ABI check (`PP=48 Frame=368 Ext=592 Synth=64 Shadow=256 PlanB=64 PlanBGBuf=32`), `test_planb_classifier` & `test_planb_math` (`g++` & `clang++ -std=c++17 -Wall -Wextra -Werror`), all 11 `runtime/Sources/MetalRTX/` balance/ARC/zero-reflection audits, P1 runtime invariants, `python3 -m unittest discover -s studio/tests -v` (`Ran 31 tests in 121.986s — OK`), `git diff --check` clean, `shaders/` status empty.
+- [x] Handoff log `docs/agent_logs/2026-12-25_053_gemini-helium-xhigh_universal_gbuffers_audit_fixes.md`.
 
 ## Exact Next Step
 

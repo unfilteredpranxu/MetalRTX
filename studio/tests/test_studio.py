@@ -1844,6 +1844,54 @@ class EndToEndConversionTests(unittest.TestCase):
         _validate_uniforms_struct(src_full, "test.metal", errs_full)
         self.assertEqual(errs_full, [])
 
+    def test_audit_dedup_templates_and_cutout_fc63(self) -> None:
+        pack_root = self.tmpdir / "AuditFix_v1.0"
+        (pack_root / "shaders").mkdir(parents=True)
+        (pack_root / "shaders" / "gbuffers_terrain.vsh").write_text(
+            "#version 120\n"
+            "varying vec2 texcoord;\n"
+            "void main() {\n"
+            "    texcoord = mod(gl_MultiTexCoord0.xy, vec2(1.0));\n"
+            "    gl_Position = ftransform();\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "gbuffers_terrain.fsh").write_text(
+            "#version 120\n"
+            "/* DRAWBUFFERS:0 */\n"
+            "uniform sampler2D texture;\n"
+            "varying vec2 texcoord;\n"
+            "void main() {\n"
+            "    vec2 u = mod(texcoord, vec2(1.0));\n"
+            "    gl_FragData[0] = texture2D(texture, u);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "composite.fsh").write_text(
+            "#version 120\n"
+            "/* DRAWBUFFERS:0 */\n"
+            "uniform sampler2D colortex0;\n"
+            "varying vec2 texcoord;\n"
+            "void main() { gl_FragData[0] = texture2D(colortex0, texcoord); }\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "final.fsh").write_text(
+            "#version 120\n"
+            "uniform sampler2D colortex0;\n"
+            "varying vec2 texcoord;\n"
+            "void main() { gl_FragColor = texture2D(colortex0, texcoord); }\n",
+            encoding="utf-8",
+        )
+        res = convert_pack(pack_root, self.tmpdir / "out_audit", runtime_target="universal")
+        self.assertTrue(res.success, f"Audit fix test failed: {res.validation.errors} / {res.report['passes']}")
+        terr_msl = (Path(res.output_dir) / "shaders" / "gbuffers_terrain.metal").read_text(encoding="utf-8")
+        # Both .vsh and .fsh called mod(), but combined .metal must contain only ONE template mod().
+        self.assertEqual(terr_msl.count("inline Tx mod("), 1)
+        # Cutout discard gated by [[function_constant(63)]] must be present and validated.
+        self.assertIn("[[function_constant(63)]]", terr_msl)
+        self.assertIn("MRTX_CUTOUT_DISCARD", terr_msl)
+        self.assertIn("discard_fragment()", terr_msl)
+
 
 class WebServerTests(unittest.TestCase):
     def setUp(self) -> None:
