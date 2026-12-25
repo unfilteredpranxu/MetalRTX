@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
 - **Active phase:** Phase 1D — Plan B Runtime Reliability & Diagnostics (DONE ✅)
-- **Last updated:** 2026-12-25 (Prompt 038)
+- **Last updated:** 2026-12-25 (Prompt 039)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -498,6 +498,13 @@
 - [x] `runtime/Sources/MetalRTX/MetalRTXShaders.h` (`planb_renderchunk_fs`): removed unused `sampler samp [[sampler(0)]]` parameter; defined `constexpr sampler atlasSamp(mag_filter::nearest, min_filter::nearest, mip_filter::linear, address::clamp_to_edge);` inside the function and sample `s_MatTexture.sample(atlasSamp, matUV)`. `s_LightMapTexture` is not sampled in this function.
 - [x] Verification PASS: C++17 classifier test (`PLANB_CLASSIFIER_TESTS_PASS`), ABI struct sizes (`PP=48, Frame=368, Ext=592, Synth=64, Shadow=256, PlanB=64`), studio tests `22/22 OK`, static surgical audit PASS, `git diff --check` clean.
 - [x] Handoff log `docs/agent_logs/2026-12-25_038_deepseek-v4.1-flash-free_planb_ring_offset_atlas_sampler.md`.
+
+### Prompt 039 — Apple Clang Fix: MTLRenderPipelineReflection Class Type
+
+- [x] `runtime/Sources/MetalRTX/MetalRTX.mm` (`mrx_newRenderPipelineStateOptsCompletion`): replaced all 4 occurrences of `id<MTLRenderPipelineReflection>` with `MTLRenderPipelineReflection *` (class, not protocol).
+- [x] Grep audit: `rg -n "id<MTLRenderPipelineReflection>" runtime` has 0 matches; `MTLRenderPipelineReflection *` present in the completion hook.
+- [x] `git diff --check` clean; commit local only, no push.
+- [x] Handoff log `docs/agent_logs/2026-12-25_039_deepseek-v4.1-flash-free_planb_reflection_class_type.md`.
 
 ## Exact Next Step
 

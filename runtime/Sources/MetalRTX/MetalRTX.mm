@@ -7708,16 +7708,16 @@ void mrx_newRenderPipelineStateCompletion(id self, SEL _cmd, MTLRenderPipelineDe
 
 void mrx_newRenderPipelineStateOptsCompletion(id self, SEL _cmd, MTLRenderPipelineDescriptor *desc,
                                               MTLPipelineOption opts,
-                                              void (^completionHandler)(id<MTLRenderPipelineState>, id<MTLRenderPipelineReflection>, NSError *)) {
+                                              void (^completionHandler)(id<MTLRenderPipelineState>, MTLRenderPipelineReflection *, NSError *)) {
     recordGeomVertexDescriptor(desc);
     IMP orig = getOrigImp(self, _cmd);
     if (!orig) return;
-    void (^wrapped)(id<MTLRenderPipelineState>, id<MTLRenderPipelineReflection>, NSError *) =
-        [^(id<MTLRenderPipelineState> pso, id<MTLRenderPipelineReflection> reflection, NSError *err) {
+    void (^wrapped)(id<MTLRenderPipelineState>, MTLRenderPipelineReflection *, NSError *) =
+        [^(id<MTLRenderPipelineState> pso, MTLRenderPipelineReflection * reflection, NSError *err) {
             if (pso) planBRecordPipelineDescriptor(desc, pso, (id<MTLDevice>)self);
             if (completionHandler) completionHandler(pso, reflection, err);
         } copy];
-    reinterpret_cast<void (*)(id, SEL, MTLRenderPipelineDescriptor *, MTLPipelineOption, void (^)(id<MTLRenderPipelineState>, id<MTLRenderPipelineReflection>, NSError *))>(orig)(self, _cmd, desc, opts, wrapped);
+    reinterpret_cast<void (*)(id, SEL, MTLRenderPipelineDescriptor *, MTLPipelineOption, void (^)(id<MTLRenderPipelineState>, MTLRenderPipelineReflection *, NSError *))>(orig)(self, _cmd, desc, opts, wrapped);
 }
 
 void registerDeviceClass(id<MTLDevice> device) {
