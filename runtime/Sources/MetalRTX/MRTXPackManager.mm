@@ -3050,7 +3050,7 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                                       (unsigned long)skippedPassCount, hasFinal ? 1 : 0, elapsedMs];
                     if (gcLog) {
                         [blk appendFormat:@"  gbufferContract%@: scene=%ld norm=%ld(%@) lm=%ld(%@) mat=%ld recExp=%.2f softTM=%d\n",
-                                          info.isUniversalPack ? @" (legacy synth only, unused in universal)" : @"",
+                                          isUniversalPack ? @" (legacy synth only, unused in universal)" : @"",
                                           (long)gcLog.sceneColorSlot, (long)gcLog.normalSlot, gcLog.normalEncoding ?: @"view_01",
                                           (long)gcLog.lightmapSlot, gcLog.lightmapChannels ?: @"rg", (long)gcLog.materialSlot,
                                           gcLog.recommendedExposure, gcLog.preferSoftTonemap ? 1 : 0];

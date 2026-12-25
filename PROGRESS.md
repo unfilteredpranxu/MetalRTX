@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Gate 1 — BSL Golden Target: MRT Reconciliation + On-Device G-Buffer Debug View (DONE — committed and pushed on `universal-gbuffers`)
-- **Last updated:** 2026-12-25 (Prompt 054)
+- **Active phase:** Gate 1 — BSL Golden Target: MRT Reconciliation + On-Device G-Buffer Debug View (DONE — pushed `universal-gbuffers` + CI fix)
+- **Last updated:** 2026-12-25 (Prompt 055)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -679,6 +679,12 @@
 - [x] **On-Device G-Buffer Debug View (`MetalRTXMenu.h`, `MetalRTXMenu.mm`, `MetalRTXShaders.h`, `MetalRTX.mm`):** Added in-memory `GBuf Debug` cycle row under `Plan B` (`OFF` -> `C0 Albedo` -> `C1 Lightmap` -> `C2 Normals` -> `C3 Material` -> `Linear Depth` -> `OFF`, default `OFF`) + `mrtx_gbuf_debug_view_frag` (reusing `PostProcessUniforms` 48 B) blitting raw `C0..C3` right after `gbuffers_*` (before `deferred*`/`composite*`) or linearized `depthtex0` (`[0, 1]`, near = dark, far = bright, sky = `1.0`) before MetalFX upscale / hand / HUD.
 - [x] Verification PASS: ABI check (`PP=48 Frame=368 Ext=592 Synth=64 Shadow=256 PlanB=64 PlanBGBuf=32`), `test_planb_classifier` & `test_planb_math` (`g++` & `clang++ -std=c++17 -Wall -Wextra -Werror`), all 8 `runtime/Sources/MetalRTX/` files balanced + zero `id<MTLRenderPipelineReflection>` + zero unqualified `id<...> *` in `MetalRTX.mm`/`MRTXPackManager.mm`, `kPostProcessMSL` balanced, `python3 -m unittest discover -s studio/tests -v` (`Ran 32 tests in 106.223s — OK`), `git diff --check` clean.
 - [x] Handoff log `docs/agent_logs/2026-12-25_054_gemini-helium-high_gate1_bsl_mrt_and_gbuf_debug_view.md`.
+
+### Prompt 055 — 1-Line CI Compile Fix (`MRTXPackManager.mm:3053`)
+
+- [x] Replaced `info.isUniversalPack` (property lives on `MRTXCompiledPack`, not `MRTXPackInfo`) with in-scope `BOOL isUniversalPack` (already used at lines 2914 and 3016) in `runtime/Sources/MetalRTX/MRTXPackManager.mm:3053`.
+- [x] Verified `git diff --check` clean and zero remaining `info.isUniversalPack` references.
+- [x] Handoff log `docs/agent_logs/2026-12-25_055_gemini-helium-high_fix_isuniversalpack_log.md`.
 
 ## Exact Next Step
 
