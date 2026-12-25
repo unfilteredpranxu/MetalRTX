@@ -251,7 +251,7 @@ int main() {
     assert(planBClassifyPassKind(false, 0u) == 0u);
     assert(planBClassifyPassKind(false, 9u) == 0u);
 
-    // 9. Phase 2B: lightmap UV decoding (live ushort2Normalized 0..15/65535, int 0..15, norm [0,1]).
+    // 9. Phase 2B: lightmap UV decoding (live ushort2Normalized 0..15 / 0..240 / 65535, int 0..15 / 0..240, norm [0,1]).
     float bl = 0.0f, sl = 0.0f;
     planBDecodeLightmapUV(0.0f, 15.0f / 65535.0f, bl, sl);
     assert(std::fabs(bl - 0.0f) < 1e-5f && std::fabs(sl - 1.0f) < 1e-4f);
@@ -261,6 +261,10 @@ int main() {
     assert(std::fabs(bl - 0.0f) < 1e-5f && std::fabs(sl - (12.0f / 15.0f)) < 1e-4f);
     planBDecodeLightmapUV(15.0f / 65535.0f, 15.0f / 65535.0f, bl, sl);
     assert(std::fabs(bl - 1.0f) < 1e-4f && std::fabs(sl - 1.0f) < 1e-4f);
+    planBDecodeLightmapUV(0.0f, 240.0f / 65535.0f, bl, sl);
+    assert(std::fabs(bl - 0.0f) < 1e-5f && std::fabs(sl - 1.0f) < 1e-4f);
+    planBDecodeLightmapUV(128.0f / 65535.0f, 240.0f / 65535.0f, bl, sl);
+    assert(std::fabs(bl - (128.0f / 240.0f)) < 1e-4f && std::fabs(sl - 1.0f) < 1e-4f);
     planBDecodeLightmapUV(0.0f, 0.0f, bl, sl);
     assert(bl == 0.0f && sl == 0.0f);
     planBDecodeLightmapUV(7.0f, 15.0f, bl, sl);
@@ -270,7 +274,9 @@ int main() {
     planBDecodeLightmapUV(std::numeric_limits<float>::quiet_NaN(), -0.5f, bl, sl);
     assert(bl == 0.0f && sl == 0.0f);
     planBDecodeLightmapUV(20.0f, std::numeric_limits<float>::infinity(), bl, sl);
-    assert(bl == 1.0f && sl == 0.0f);
+    assert(std::fabs(bl - (20.0f / 240.0f)) < 1e-5f && sl == 0.0f);
+    planBDecodeLightmapUV(300.0f, 240.0f, bl, sl);
+    assert(bl == 1.0f && std::fabs(sl - 1.0f) < 1e-5f);
 
     // 10. Phase 2B: outward eye-facing view-space normal orientation & degenerate fallback.
     const float vp[3] = {1.0f, -2.0f, -5.0f}; // -viewPos = (-1, 2, 5)

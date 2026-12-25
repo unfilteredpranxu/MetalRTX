@@ -1444,14 +1444,15 @@ vertex PlanBGBufOut planb_gbuffer_vs(
     // Decode bit-15 flagged ushort2Normalized a_texcoord0 with 0xffff wrap guard.
     out.v_texcoord0 = (in.a_texcoord0 - step(0.5, in.a_texcoord0) * 0.5) * 2.0;
 
-    // Decode a_texcoord1 (blockLight, skyLight) to [0, 1] across ushort2Normalized / int / norm.
+    // Decode a_texcoord1 (blockLight, skyLight) to [0, 1] across 0..15 / 0..240 ushort2Normalized, int, and norm.
     float2 lm = in.a_texcoord1;
     float lmMax = max(lm.x, lm.y);
-    if (lmMax > 0.0 && lmMax < 0.002) {
-        lm *= 65535.0;
-    }
-    if (max(lm.x, lm.y) > 1.001) {
-        lm /= 15.0;
+    if (lmMax > 0.0 && lmMax < 0.0003) {
+        lm *= (65535.0 / 15.0);
+    } else if (lmMax >= 0.0003 && lmMax < 0.005) {
+        lm *= (65535.0 / 240.0);
+    } else if (lmMax > 1.001) {
+        lm /= (lmMax > 15.5 ? 240.0 : 15.0);
     }
     out.v_lightmap = clamp(lm, float2(0.0), float2(1.0));
     out.v_color0 = in.a_color0;
@@ -1467,7 +1468,8 @@ fragment PlanBGBufFragOut planb_gbuffer_fs(
     PlanBGBufOut in [[stage_in]],
     texture2d<float> s_LightMapTexture [[texture(0)]],
     texture2d<float> s_MatTexture [[texture(1)]],
-    depth2d<float> worldDepthTex [[texture(2)]],
+    texture2d<float> preWaterDepthTex [[texture(2)]],
+    depth2d<float> worldDepthTex [[texture(3)]],
     constant PlanBGBufferUniforms &u [[buffer(0)]]
 ) {
     constexpr sampler atlasSamp(mag_filter::nearest, min_filter::nearest, mip_filter::linear, address::clamp_to_edge);
@@ -1476,17 +1478,27 @@ fragment PlanBGBufFragOut planb_gbuffer_fs(
         discard_fragment();
     }
 
-    // Preserve entities/mobs/hand rendered in front of terrain by MRTX_SynthGBufferPrePass.
+    // Preserve entities/mobs/hand rendered in front of terrain/water by MRTX_SynthGBufferPrePass.
+    // Opaque/AlphaTest read pre-water snapshot so underwater terrain is never discarded by P10 water depth.
     if (u.isDepthReversed < 0.5) {
-        uint w = max(worldDepthTex.get_width(), 1u);
-        uint h = max(worldDepthTex.get_height(), 1u);
-        uint2 coord = uint2(min(uint(max(in.position.x, 0.0)), w - 1u),
-                            min(uint(max(in.position.y, 0.0)), h - 1u));
-        float worldD = worldDepthTex.read(coord);
-        if (worldD < 0.99999) {
-            float worldZ = planbLinearDepth(worldD, u.nearPlane, u.farPlane);
+        float refD = 1.0;
+        if (u.passKind != 2u) {
+            uint w = max(preWaterDepthTex.get_width(), 1u);
+            uint h = max(preWaterDepthTex.get_height(), 1u);
+            uint2 coord = uint2(min(uint(max(in.position.x, 0.0)), w - 1u),
+                                min(uint(max(in.position.y, 0.0)), h - 1u));
+            refD = preWaterDepthTex.read(coord).r;
+        } else {
+            uint w = max(worldDepthTex.get_width(), 1u);
+            uint h = max(worldDepthTex.get_height(), 1u);
+            uint2 coord = uint2(min(uint(max(in.position.x, 0.0)), w - 1u),
+                                min(uint(max(in.position.y, 0.0)), h - 1u));
+            refD = worldDepthTex.read(coord);
+        }
+        if (refD < 0.99999) {
+            float refZ = planbLinearDepth(refD, u.nearPlane, u.farPlane);
             float fragZ = planbLinearDepth(in.position.z, u.nearPlane, u.farPlane);
-            if (worldZ + 0.20 < fragZ) {
+            if (refZ + 0.20 < fragZ) {
                 discard_fragment();
             }
         }

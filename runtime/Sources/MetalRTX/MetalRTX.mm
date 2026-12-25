@@ -5654,7 +5654,9 @@ BOOL encodePlanBGBufferReplay(id<MTLCommandBuffer> cmdBuf,
     auto replayList = [&](id<MTLRenderCommandEncoder> enc, bool wantWater) {
         [enc setRenderPipelineState:planBPso];
         [enc setDepthStencilState:res.planBDepthWriteState];
-        [enc setFragmentTexture:res.worldDepth atIndex:2];
+        id<MTLTexture> preWaterTex = res.opaqueDepthTex ?: res.depthWhiteTex;
+        if (preWaterTex) [enc setFragmentTexture:preWaterTex atIndex:2];
+        [enc setFragmentTexture:res.worldDepth atIndex:3];
         MTLCullMode curCull = static_cast<MTLCullMode>(0xFF);
         MTLWinding curWinding = static_cast<MTLWinding>(0xFF);
         id<MTLBuffer> curVB0 = nil;

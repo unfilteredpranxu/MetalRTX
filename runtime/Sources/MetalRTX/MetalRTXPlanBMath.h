@@ -291,18 +291,21 @@ static inline uint8_t planBClassifyPassKind(bool blendingEnabled, uint32_t world
 }
 
 // Decode Bedrock Standard RenderChunk a_texcoord1 (blockLight, skyLight) to [0, 1].
-// Supports ushort2Normalized (0..15 / 65535.0), integer (0..15), and normalized [0, 1].
+// Supports ushort2Normalized (0..15 or 0..240 / 65535.0), integer (0..15 or 0..240), and normalized [0, 1].
 static inline void planBDecodeLightmapUV(float rawU, float rawV, float &outBL, float &outSL) {
     float u = std::isfinite(rawU) ? rawU : 0.0f;
     float v = std::isfinite(rawV) ? rawV : 0.0f;
     const float lmMax = std::max(u, v);
-    if (lmMax > 0.0f && lmMax < 0.002f) {
-        u *= 65535.0f;
-        v *= 65535.0f;
-    }
-    if (std::max(u, v) > 1.001f) {
-        u /= 15.0f;
-        v /= 15.0f;
+    if (lmMax > 0.0f && lmMax < 0.0003f) {
+        u *= (65535.0f / 15.0f);
+        v *= (65535.0f / 15.0f);
+    } else if (lmMax >= 0.0003f && lmMax < 0.005f) {
+        u *= (65535.0f / 240.0f);
+        v *= (65535.0f / 240.0f);
+    } else if (lmMax > 1.001f) {
+        const float denom = (lmMax > 15.5f) ? 240.0f : 15.0f;
+        u /= denom;
+        v /= denom;
     }
     outBL = std::clamp(u, 0.0f, 1.0f);
     outSL = std::clamp(v, 0.0f, 1.0f);

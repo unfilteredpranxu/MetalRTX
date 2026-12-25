@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 2B — Dedicated 4-MRT Plan B G-Buffer Replay Pass (`MRTX_PlanBGBufferPass`) (DONE — local commit, awaiting audit)
-- **Last updated:** 2026-12-25 (Prompt 046)
+- **Active phase:** Phase 2B — Dedicated 4-MRT Plan B G-Buffer Replay Pass (`MRTX_PlanBGBufferPass`) (DONE — pushed to `origin/plan-b-gbuffers`)
+- **Last updated:** 2026-12-25 (Prompt 047)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -573,6 +573,14 @@
 - [x] `runtime/tests/test_planb_math.cpp`: added unit tests for pass-kind classification, lightmap UV decode, view-normal orientation, SEUS spheremap round-trip, and octahedral bounds.
 - [x] Verification PASS: `test_planb_classifier` (`PLANB_CLASSIFIER_TESTS_PASS`), `test_planb_math` (`PLANB_MATH_TESTS_PASS`, `g++` & `clang++ -std=c++17 -Wall -Wextra -Werror`), ABI `PP=48 Frame=368 Ext=592 Synth=64 Shadow=256 PlanB=64 PlanBGBuf=32`, `studio/tests` `Ran 22 tests in 0.038s — OK (skipped=19)`, delimiter balance + compile-order (18/18) + ARC prop + shader symbol checks OK, `id<MTLRenderPipelineReflection>` 0 matches, `git diff --check` clean.
 - [x] Handoff log `docs/agent_logs/2026-12-25_046_antigravity_planb_phase2b_mrt_gbuffer.md` (committed locally on `plan-b-gbuffers`, not pushed).
+
+### Prompt 047 — Plan B Phase 2B Micro-Fix: Pre-Water Depth Discard & `0..240` Lightmap Band
+
+- [x] `runtime/Sources/MetalRTX/MetalRTXShaders.h` + `MetalRTX.mm`: split `preWaterDepthTex [[texture(2)]]` (`res.opaqueDepthTex ?: res.depthWhiteTex`, P09 `R32Float` snapshot) and `worldDepthTex [[texture(3)]]` (`res.worldDepth`); `planb_gbuffer_fs` checks `preWaterDepthTex.read(coord).r` for `passKind != 2u` (no underwater terrain discard) and `worldDepthTex.read(coord)` for `passKind == 2u`.
+- [x] `runtime/Sources/MetalRTX/MetalRTXPlanBMath.h` + `MetalRTXShaders.h` + `runtime/tests/test_planb_math.cpp`: added `0..240` lightmap band thresholds (`< 0.0003` → `65535/15`, `[0.0003, 0.005)` → `65535/240`, `> 1.001` → `/(lmMax > 15.5 ? 240 : 15)`) and unit tests (`240/65535→1.0`, `128/65535→128/240`, `20.0→20/240`, `300.0→1.0`).
+- [x] Confirmed `planBDepthMergePSO` (`colorAttachments[0].pixelFormat=Invalid`, `depthAttachmentPixelFormat=Depth32Float`) and `planBDepthMergeState` (`Always`, `depthWriteEnabled=YES`) at `MetalRTX.mm:1385-1412`, and `res.depthWhiteTex` is `1x1 R32Float`.
+- [x] Verification PASS: `test_planb_classifier` & `test_planb_math` (`g++` & `clang++ -std=c++17 -Wall -Wextra -Werror`), ABI `PP=48 Frame=368 Ext=592 Synth=64 Shadow=256 PlanB=64 PlanBGBuf=32`, `studio/tests` `Ran 22 tests in 0.043s — OK (skipped=19)`, balance checks OK, `git diff --check` clean, zero `id<MTLRenderPipelineReflection>`.
+- [x] Handoff log `docs/agent_logs/2026-12-25_047_antigravity_planb_phase2b_microfix.md`.
 
 ## Exact Next Step
 
