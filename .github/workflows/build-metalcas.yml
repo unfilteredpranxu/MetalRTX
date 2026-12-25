@@ -1,0 +1,41 @@
+name: Build MetalCAS (arm64-apple-ios)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-metalcas:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build MetalCAS.dylib (arm64, iOS 16+)
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos clang++ \
+            -arch arm64 \
+            -isysroot "$SDK_PATH" \
+            -miphoneos-version-min=16.0 \
+            -dynamiclib \
+            -std=c++17 \
+            -fobjc-arc \
+            -O2 \
+            -Wall -Wextra \
+            -install_name @rpath/MetalCAS.dylib \
+            -framework Foundation \
+            -framework Metal \
+            -framework QuartzCore \
+            MetalCAS.mm \
+            -o build/MetalCAS.dylib
+          codesign --force --sign - build/MetalCAS.dylib
+          ls -lh build/MetalCAS.dylib
+          file build/MetalCAS.dylib
+
+      - name: Upload MetalCAS.dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MetalCAS-dylib
+          path: build/MetalCAS.dylib
