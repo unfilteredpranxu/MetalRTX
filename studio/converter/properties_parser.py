@@ -17,6 +17,7 @@ from typing import Any
 
 from .contract import (
     CANONICAL_PROFILE_ORDER,
+    LEGACY_COLORTEX_ALIAS_TO_NAME,
     MAX_CONSTANT_SLOTS,
     MAX_UNIFORM_SLOTS,
     OPTIFINE_DEFAULT_CONSTANTS,
@@ -35,26 +36,43 @@ _PROFILE_CANON_MAP = {
 }
 
 _FORMAT_TO_MRTX: dict[str, tuple[str, str | None]] = {
-    "RGBA16F": ("rgba16f", None),
-    "RGBA16": ("rgba16f", "Normalized RGBA16 to rgba16f"),
-    "RGBA32F": ("rgba16f", "Normalized RGBA32F to rgba16f for Apple Silicon TBDR efficiency"),
-    "RGB16F": ("rgba16f", "Normalized RGB16F to rgba16f"),
-    "RGB16": ("rgba16f", "Normalized RGB16 to rgba16f"),
-    "R11F_G11F_B10F": ("rgba16f", "Normalized R11F_G11F_B10F to rgba16f"),
-    "RGBA8": ("bgra8", "Mapped RGBA8 to bgra8"),
-    "RGBA": ("bgra8", "Mapped RGBA to bgra8"),
-    "RGB8": ("bgra8", "Mapped RGB8 to bgra8"),
-    "RGB": ("bgra8", "Mapped RGB to bgra8"),
+    "R8": ("r8", None),
+    "R8_UNORM": ("r8", None),
+    "R8UNORM": ("r8", None),
+    "RG8": ("rg8", None),
+    "RG8_UNORM": ("rg8", None),
+    "RG8UNORM": ("rg8", None),
+    "RGBA8": ("rgba8", None),
+    "RGBA": ("rgba8", None),
+    "RGBA8_UNORM": ("rgba8", None),
+    "RGBA8UNORM": ("rgba8", None),
+    "RGB8": ("rgba8", "Expanded RGB8 to rgba8"),
+    "RGB": ("rgba8", "Expanded RGB to rgba8"),
+    "RGBA8_SNORM": ("rgba8_snorm", None),
+    "RGBA8SNORM": ("rgba8_snorm", None),
+    "RGB8_SNORM": ("rgba8_snorm", "Expanded RGB8_SNORM to rgba8_snorm"),
     "BGRA8": ("bgra8", None),
     "BGRA8UNORM": ("bgra8", None),
-    "R16F": ("rgba16f", "Normalized R16F to rgba16f"),
-    "RG16F": ("rgba16f", "Normalized RG16F to rgba16f"),
-    "R32F": ("rgba16f", "Normalized R32F to rgba16f"),
-    "RG32F": ("rgba16f", "Normalized RG32F to rgba16f"),
-    "R8": ("bgra8", "Normalized R8 to bgra8"),
-    "RG8": ("bgra8", "Normalized RG8 to bgra8"),
+    "BGRA8_UNORM": ("bgra8", None),
+    "R16F": ("r16f", None),
+    "R16": ("r16f", "Normalized R16 to r16f"),
+    "RG16F": ("rg16f", None),
+    "RG16": ("rg16f", "Normalized RG16 to rg16f"),
+    "RGBA16F": ("rgba16f", None),
+    "RGBA16": ("rgba16f", "Normalized RGBA16 to rgba16f"),
+    "RGB16F": ("rgba16f", "Expanded RGB16F to rgba16f"),
+    "RGB16": ("rgba16f", "Normalized RGB16 to rgba16f"),
+    "R32F": ("r32f", None),
+    "RG32F": ("rg32f", None),
+    "RGBA32F": ("rgba32f", None),
+    "RGB32F": ("rgba32f", "Expanded RGB32F to rgba32f"),
+    "RGB10_A2": ("rgb10_a2", None),
+    "RGB10A2": ("rgb10_a2", None),
+    "R11F_G11F_B10F": ("r11f_g11f_b10f", None),
+    "RG11B10F": ("r11f_g11f_b10f", None),
 }
 
+_COLORTEX_TOKEN = r"(?:colortex\d+|gcolor|gdepth|gnormal|composite|gaux[1-4])"
 _DEFINE_OPT_RE = re.compile(
     r"^[ \t]*(?P<commented>//[ \t]*)?#[ \t]*define[ \t]+(?P<name>[A-Za-z_][A-Za-z0-9_]*)"
     r"(?:[ \t]+(?P<value>[^/\r\n]*?))?[ \t]*(?://[ \t]*(?P<comment>.*))?$"
@@ -64,8 +82,35 @@ _CONST_OPT_RE = re.compile(
     r"[ \t]*=[ \t]*(?P<value>[^;\r\n]+);[ \t]*(?://[ \t]*(?P<comment>.*))?$"
 )
 _CONST_FORMAT_RE = re.compile(
-    r"^[ \t]*const[ \t]+int[ \t]+(?P<buf>colortex\d+|gcolor|gdepth|gnormal|composite)Format"
-    r"[ \t]*=[ \t]*(?P<fmt>[A-Za-z0-9_]+)[ \t]*;"
+    rf"^[ \t]*const[ \t]+int[ \t]+(?P<buf>{_COLORTEX_TOKEN})Format"
+    r"[ \t]*=[ \t]*(?P<fmt>[A-Za-z0-9_]+)[ \t]*;[ \t]*(?://.*|/\*.*\*/[ \t]*)?$"
+)
+_CONST_CLEAR_RE = re.compile(
+    rf"^[ \t]*const[ \t]+bool[ \t]+(?P<buf>{_COLORTEX_TOKEN})Clear"
+    r"[ \t]*=[ \t]*(?P<val>true|false)[ \t]*;[ \t]*(?://.*|/\*.*\*/[ \t]*)?$",
+    re.IGNORECASE,
+)
+_CONST_CLEAR_COLOR_RE = re.compile(
+    rf"^[ \t]*const[ \t]+vec4[ \t]+(?P<buf>{_COLORTEX_TOKEN})ClearColor"
+    r"[ \t]*=[ \t]*vec4[ \t]*\((?P<vals>[^)]+)\)[ \t]*;[ \t]*(?://.*|/\*.*\*/[ \t]*)?$",
+    re.IGNORECASE,
+)
+_CONST_MIPMAP_RE = re.compile(
+    rf"^[ \t]*const[ \t]+bool[ \t]+(?P<buf>{_COLORTEX_TOKEN})MipmapEnabled"
+    r"[ \t]*=[ \t]*(?P<val>true|false)[ \t]*;[ \t]*(?://.*|/\*.*\*/[ \t]*)?$",
+    re.IGNORECASE,
+)
+_COMMENT_FORMAT_RE = re.compile(
+    rf"(?://|/\*)[ \t]*(?P<buf>{_COLORTEX_TOKEN})Format[ \t]*[:=][ \t]*(?P<fmt>[A-Za-z0-9_]+)",
+    re.IGNORECASE,
+)
+_COMMENT_CLEAR_RE = re.compile(
+    rf"(?://|/\*)[ \t]*(?P<buf>{_COLORTEX_TOKEN})(?:\.clear|Clear)[ \t]*[:=][ \t]*(?P<val>true|false)",
+    re.IGNORECASE,
+)
+_COMMENT_MIPMAP_RE = re.compile(
+    rf"(?://|/\*)[ \t]*(?P<buf>{_COLORTEX_TOKEN})(?:\.mipmap|MipmapEnabled)[ \t]*[:=][ \t]*(?P<val>true|false)",
+    re.IGNORECASE,
 )
 _BRACKET_LIST_RE = re.compile(r"\[([^\]]+)\]")
 _FLOAT_RE = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?[fF]?$")
@@ -175,7 +220,336 @@ class ParsedPackConfig:
     optifine_constants: dict[str, tuple[str, str]]  # pack-wide OptiFine directive constants
     lang_labels: dict[str, str]
     value_labels: dict[str, dict[str, str]]
+    colortex_clear: dict[str, bool] = field(default_factory=dict)
+    colortex_clear_colors: dict[str, list[float]] = field(default_factory=dict)
+    colortex_mipmaps: dict[str, bool] = field(default_factory=dict)
+    flip_buffers_by_pass: dict[str, list[str]] = field(default_factory=dict)
+    blend_by_pass: dict[str, dict[str, Any]] = field(default_factory=dict)
+    alpha_test_by_pass: dict[str, dict[str, Any]] = field(default_factory=dict)
+    depth_write_by_pass: dict[str, bool] = field(default_factory=dict)
+    culling_by_pass: dict[str, str] = field(default_factory=dict)
+    shadow_config: dict[str, Any] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+
+
+def canonicalize_colortex_name(raw_name: str) -> str | None:
+    """Normalize colortex<N> and legacy aliases (gcolor..gaux4) -> canonical colortex0..colortex15."""
+    low = raw_name.strip().lower()
+    if low in LEGACY_COLORTEX_ALIAS_TO_NAME:
+        return LEGACY_COLORTEX_ALIAS_TO_NAME[low]
+    if low.startswith("colortex") and low[8:].isdigit():
+        idx = int(low[8:])
+        if 0 <= idx < 16:
+            return f"colortex{idx}"
+    return None
+
+
+def _parse_bool_token(val: str) -> bool | None:
+    low = val.strip().lower()
+    if low in ("true", "1", "on", "yes"):
+        return True
+    if low in ("false", "0", "off", "no"):
+        return False
+    return None
+
+
+def _parse_clear_color(val: str) -> list[float] | None:
+    cleaned = val.strip()
+    vm = re.match(r"^vec4\s*\(([^)]+)\)$", cleaned, re.IGNORECASE)
+    if vm:
+        cleaned = vm.group(1)
+    tokens = [t.strip().rstrip("fF") for t in re.split(r"[\s,]+", cleaned) if t.strip()]
+    if not tokens:
+        return None
+    nums: list[float] = []
+    for tok in tokens:
+        try:
+            nums.append(float(tok))
+        except ValueError:
+            return None
+    if len(nums) == 1:
+        return [nums[0], nums[0], nums[0], 1.0]
+    if len(nums) == 3:
+        return [nums[0], nums[1], nums[2], 1.0]
+    if len(nums) >= 4:
+        return nums[:4]
+    return None
+
+
+def _parse_blend_directive(val: str) -> dict[str, Any] | None:
+    tokens = [t.strip() for t in val.split() if t.strip()]
+    if not tokens:
+        return None
+    if len(tokens) == 1 and tokens[0].lower() in ("off", "false", "none", "0"):
+        return {"enabled": False}
+    if len(tokens) == 2:
+        return {
+            "enabled": True,
+            "src_rgb": tokens[0],
+            "dst_rgb": tokens[1],
+            "src_alpha": tokens[0],
+            "dst_alpha": tokens[1],
+        }
+    if len(tokens) >= 4:
+        return {
+            "enabled": True,
+            "src_rgb": tokens[0],
+            "dst_rgb": tokens[1],
+            "src_alpha": tokens[2],
+            "dst_alpha": tokens[3],
+        }
+    return None
+
+
+def _parse_alpha_test_directive(val: str) -> dict[str, Any] | None:
+    tokens = [t.strip() for t in val.split() if t.strip()]
+    if not tokens:
+        return None
+    if len(tokens) == 1 and tokens[0].lower() in ("off", "false", "none", "always"):
+        return {"enabled": False, "func": "always", "ref": 0.0}
+    if len(tokens) >= 2:
+        func = tokens[0].lower()
+        try:
+            ref = float(tokens[1].rstrip("fF"))
+        except ValueError:
+            return None
+        return {"enabled": func != "always", "func": func, "ref": ref}
+    return None
+
+
+def _parse_culling_directive(val: str) -> str | None:
+    low = val.strip().lower()
+    if low in ("true", "1", "on", "back"):
+        return "back"
+    if low in ("false", "0", "off", "none"):
+        return "none"
+    if low in ("front",):
+        return "front"
+    return None
+
+
+def _normalize_pass_key(raw_pass: str) -> str:
+    return raw_pass.strip().lower()
+
+
+def _parse_format_token(fmt_raw: str, label: str, warnings: list[str]) -> str:
+    fmt_upper = fmt_raw.strip().upper()
+    if fmt_upper in _FORMAT_TO_MRTX:
+        mapped, note = _FORMAT_TO_MRTX[fmt_upper]
+        if note:
+            warnings.append(f"{label}={fmt_raw}: {note}")
+        return mapped
+    warnings.append(f"Unknown {label}={fmt_raw}; defaulting to rgba16f")
+    return "rgba16f"
+
+
+def _strip_program_suffix(pass_token: str) -> str:
+    return _normalize_pass_key(pass_token)
+
+
+def parse_pipeline_directives(
+    kv: dict[str, str],
+    sources: list[str],
+    optifine_constants: dict[str, tuple[str, str]],
+) -> dict[str, Any]:
+    """Parse colortex clear/clearColor/mipmap, flip, blend, alphaTest, depthWrite, culling, and shadow directives."""
+    colortex_clear: dict[str, bool] = {}
+    colortex_clear_colors: dict[str, list[float]] = {}
+    colortex_mipmaps: dict[str, bool] = {}
+    flip_buffers_by_pass: dict[str, list[str]] = {}
+    blend_by_pass: dict[str, dict[str, Any]] = {}
+    alpha_test_by_pass: dict[str, dict[str, Any]] = {}
+    depth_write_by_pass: dict[str, bool] = {}
+    culling_by_pass: dict[str, str] = {}
+    warnings: list[str] = []
+
+    # 1. Source const & comment directives (lower precedence than shaders.properties).
+    for src in sources:
+        for line in src.replace("\r\n", "\n").split("\n"):
+            if "ClearColor" in line:
+                m_cc = _CONST_CLEAR_COLOR_RE.match(line)
+                if m_cc:
+                    canon = canonicalize_colortex_name(m_cc.group("buf"))
+                    parsed_cc = _parse_clear_color(m_cc.group("vals"))
+                    if canon and parsed_cc is not None:
+                        colortex_clear_colors.setdefault(canon, parsed_cc)
+                    continue
+            if "Clear" in line or ".clear" in line.lower():
+                m_cl = _CONST_CLEAR_RE.match(line) or _COMMENT_CLEAR_RE.search(line)
+                if m_cl:
+                    canon = canonicalize_colortex_name(m_cl.group("buf"))
+                    parsed_b = _parse_bool_token(m_cl.group("val"))
+                    if canon and parsed_b is not None:
+                        colortex_clear.setdefault(canon, parsed_b)
+                    continue
+            if "MipmapEnabled" in line or ".mipmap" in line.lower():
+                m_mp = _CONST_MIPMAP_RE.match(line) or _COMMENT_MIPMAP_RE.search(line)
+                if m_mp:
+                    canon = canonicalize_colortex_name(m_mp.group("buf"))
+                    parsed_b = _parse_bool_token(m_mp.group("val"))
+                    if canon and parsed_b is not None:
+                        colortex_mipmaps.setdefault(canon, parsed_b)
+
+    # 2. shaders.properties directives (authoritative override).
+    flip_state: dict[str, dict[str, bool]] = {}
+    for key, val in kv.items():
+        low_k = key.lower()
+        # colortex<N>.clear / gaux<N>.clear / colortex<N>Clear
+        m_clear = re.match(rf"^({_COLORTEX_TOKEN})(?:\.clear|clear)$", low_k)
+        if m_clear:
+            canon = canonicalize_colortex_name(m_clear.group(1))
+            parsed_b = _parse_bool_token(val)
+            if canon and parsed_b is not None:
+                colortex_clear[canon] = parsed_b
+            continue
+
+        # colortex<N>.clearColor / colortex<N>ClearColor
+        m_cc = re.match(rf"^({_COLORTEX_TOKEN})(?:\.clearcolor|clearcolor)$", low_k)
+        if m_cc:
+            canon = canonicalize_colortex_name(m_cc.group(1))
+            parsed_cc = _parse_clear_color(val)
+            if canon and parsed_cc is not None:
+                colortex_clear_colors[canon] = parsed_cc
+            else:
+                warnings.append(f"Invalid clearColor directive '{key}={val}'")
+            continue
+
+        # colortex<N>.mipmap / colortex<N>MipmapEnabled
+        m_mip = re.match(rf"^({_COLORTEX_TOKEN})(?:\.mipmap|mipmapenabled)$", low_k)
+        if m_mip:
+            canon = canonicalize_colortex_name(m_mip.group(1))
+            parsed_b = _parse_bool_token(val)
+            if canon and parsed_b is not None:
+                colortex_mipmaps[canon] = parsed_b
+            continue
+
+        # flip.<pass>.colortex<N> = true/false
+        if low_k.startswith("flip."):
+            parts = key.split(".")
+            if len(parts) == 3:
+                pkey = _strip_program_suffix(parts[1])
+                canon = canonicalize_colortex_name(parts[2])
+                parsed_b = _parse_bool_token(val)
+                if pkey and canon and parsed_b is not None:
+                    flip_state.setdefault(pkey, {})[canon] = parsed_b
+            continue
+
+        # blend.<pass> or blend.<pass>.<buf>
+        if low_k.startswith("blend."):
+            parts = key.split(".")
+            if len(parts) >= 2:
+                pkey = _strip_program_suffix(parts[1])
+                bval = _parse_blend_directive(val)
+                if bval is None:
+                    warnings.append(f"Invalid blend directive '{key}={val}'")
+                elif len(parts) == 2:
+                    existing = blend_by_pass.get(pkey)
+                    if existing and "buffers" in existing:
+                        bval["buffers"] = existing["buffers"]
+                    blend_by_pass[pkey] = bval
+                elif len(parts) == 3:
+                    canon = canonicalize_colortex_name(parts[2])
+                    if canon:
+                        entry = blend_by_pass.setdefault(pkey, {"enabled": bval["enabled"]})
+                        entry.setdefault("buffers", {})[canon] = bval
+            continue
+
+        # alphaTest.<pass> = off | <func> <ref>
+        if low_k.startswith("alphatest."):
+            parts = key.split(".", 1)
+            pkey = _strip_program_suffix(parts[1])
+            aval = _parse_alpha_test_directive(val)
+            if aval is not None:
+                alpha_test_by_pass[pkey] = aval
+            else:
+                warnings.append(f"Invalid alphaTest directive '{key}={val}'")
+            continue
+
+        # depthWrite.<pass> = true/false
+        if low_k.startswith("depthwrite."):
+            parts = key.split(".", 1)
+            pkey = _strip_program_suffix(parts[1])
+            parsed_b = _parse_bool_token(val)
+            if parsed_b is not None:
+                depth_write_by_pass[pkey] = parsed_b
+            continue
+
+        # culling.<pass> = true/false/back/front/none/off
+        if low_k.startswith("culling."):
+            parts = key.split(".", 1)
+            pkey = _strip_program_suffix(parts[1])
+            cval = _parse_culling_directive(val)
+            if cval is not None:
+                culling_by_pass[pkey] = cval
+            continue
+
+    for pkey, bmap in flip_state.items():
+        flipped = sorted(buf for buf, enabled in bmap.items() if enabled)
+        if flipped:
+            flip_buffers_by_pass[pkey] = flipped
+
+    # 3. Shadow configuration (shaders.properties overrides consts overrides OptiFine defaults).
+    def _const_int(name: str, default: int) -> int:
+        raw = kv.get(name)
+        if raw is not None and _INT_RE.match(raw.strip()):
+            return int(raw.strip())
+        if name in optifine_constants:
+            try:
+                return int(float(optifine_constants[name][1]))
+            except ValueError:
+                pass
+        return default
+
+    def _const_float(name: str, default: float) -> float:
+        raw = kv.get(name)
+        if raw is not None:
+            cand = raw.strip().rstrip("fF")
+            if _FLOAT_RE.match(cand) or _INT_RE.match(cand):
+                return float(cand)
+        if name in optifine_constants:
+            try:
+                return float(optifine_constants[name][1].rstrip("fF"))
+            except ValueError:
+                pass
+        return default
+
+    def _const_bool(name: str, default: bool) -> bool:
+        raw = kv.get(name)
+        if raw is not None:
+            parsed = _parse_bool_token(raw)
+            if parsed is not None:
+                return parsed
+        if name in optifine_constants:
+            parsed = _parse_bool_token(optifine_constants[name][1])
+            if parsed is not None:
+                return parsed
+        return default
+
+    hw_default = _const_bool("shadowHardwareFiltering", False)
+    hw0 = _const_bool("shadowHardwareFiltering0", hw_default)
+    hw1 = _const_bool("shadowHardwareFiltering1", hw_default)
+    shadow_config: dict[str, Any] = {
+        "resolution": _const_int("shadowMapResolution", 2048),
+        "distance": _const_float("shadowDistance", 120.0),
+        "sun_path_rotation": _const_float("sunPathRotation", 0.0),
+        "hardware_filtering": {
+            "shadowtex0": hw0,
+            "shadowtex1": hw1,
+        },
+    }
+
+    return {
+        "colortex_clear": colortex_clear,
+        "colortex_clear_colors": colortex_clear_colors,
+        "colortex_mipmaps": colortex_mipmaps,
+        "flip_buffers_by_pass": flip_buffers_by_pass,
+        "blend_by_pass": blend_by_pass,
+        "alpha_test_by_pass": alpha_test_by_pass,
+        "depth_write_by_pass": depth_write_by_pass,
+        "culling_by_pass": culling_by_pass,
+        "shadow_config": shadow_config,
+        "warnings": warnings,
+    }
 
 
 def _join_continuations(text: str) -> list[str]:
@@ -320,17 +694,11 @@ def parse_properties_file(
                 t = tok.strip()
                 if t and t not in sliders:
                     sliders.append(t)
-        elif key.startswith("colortex") and key.endswith("Format"):
-            buf_name = key[: -len("Format")]
-            fmt_upper = val.upper()
-            if fmt_upper in _FORMAT_TO_MRTX:
-                mapped, note = _FORMAT_TO_MRTX[fmt_upper]
-                colortex_formats[buf_name] = mapped
-                if note:
-                    warnings.append(f"{buf_name}Format={val}: {note}")
-            else:
-                colortex_formats[buf_name] = "rgba16f"
-                warnings.append(f"Unknown {buf_name}Format={val}; defaulting to rgba16f")
+        elif key.lower().endswith("format"):
+            base = key[: -len("Format")]
+            canon = canonicalize_colortex_name(base)
+            if canon is not None:
+                colortex_formats[canon] = _parse_format_token(val, key, warnings)
         elif key.startswith("texture."):
             entry = _parse_lut_descriptor(key, val)
             sampler_name = entry["sampler"]
@@ -478,18 +846,13 @@ def extract_options_and_formats(
 
     for src in sources:
         for line in src.replace("\r\n", "\n").split("\n"):
-            if "Format" in line:
-                fmt_m = _CONST_FORMAT_RE.match(line)
+            if "Format" in line or "format" in line:
+                fmt_m = _CONST_FORMAT_RE.match(line) or _COMMENT_FORMAT_RE.search(line)
                 if fmt_m:
-                    buf_name = fmt_m.group("buf")
-                    fmt_val = fmt_m.group("fmt").upper()
-                    if fmt_val in _FORMAT_TO_MRTX:
-                        mapped, note = _FORMAT_TO_MRTX[fmt_val]
-                        const_formats[buf_name] = mapped
-                        if note:
-                            warnings.append(f"const {buf_name}Format={fmt_val}: {note}")
-                    else:
-                        const_formats[buf_name] = "rgba16f"
+                    raw_buf = fmt_m.group("buf")
+                    canon_buf = canonicalize_colortex_name(raw_buf) or raw_buf
+                    fmt_val = fmt_m.group("fmt")
+                    const_formats[canon_buf] = _parse_format_token(fmt_val, f"const {raw_buf}Format", warnings)
                     continue
 
             if "const " in line:
@@ -683,6 +1046,9 @@ def build_pack_config(
     colortex_formats: dict[str, str] = {}
     colortex_formats.update(const_formats)
     colortex_formats.update(prop_formats)
+
+    directives = parse_pipeline_directives(kv, scan_sources, optifine_constants)
+    warnings.extend(directives["warnings"])
 
     sliders_index = {name: i for i, name in enumerate(sliders)}
     # Select candidates in smart priority order without overflowing MetalRTX limits:
@@ -889,5 +1255,14 @@ def build_pack_config(
         optifine_constants=optifine_constants,
         lang_labels=option_labels,
         value_labels=value_labels,
+        colortex_clear=directives["colortex_clear"],
+        colortex_clear_colors=directives["colortex_clear_colors"],
+        colortex_mipmaps=directives["colortex_mipmaps"],
+        flip_buffers_by_pass=directives["flip_buffers_by_pass"],
+        blend_by_pass=directives["blend_by_pass"],
+        alpha_test_by_pass=directives["alpha_test_by_pass"],
+        depth_write_by_pass=directives["depth_write_by_pass"],
+        culling_by_pass=directives["culling_by_pass"],
+        shadow_config=directives["shadow_config"],
         warnings=warnings,
     )

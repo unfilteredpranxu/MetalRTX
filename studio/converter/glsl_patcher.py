@@ -163,28 +163,120 @@ def _strip_comments_keep_newlines(src: str) -> str:
     return re.sub(r"//.*?$|/\*.*?\*/", repl, src, flags=re.MULTILINE | re.DOTALL)
 
 
+def _eval_simple_if_expr(expr: str, mc_version: int) -> bool | None:
+    """Evaluate simple preprocessor guards (#if 0/1, #if true/false, MC_VERSION cmp)."""
+    cleaned = expr.strip()
+    if cleaned in ("0", "false", "FALSE"):
+        return False
+    if cleaned in ("1", "true", "TRUE"):
+        return True
+    if "&&" in cleaned or "||" in cleaned:
+        return None
+    m_mc = re.fullmatch(r"\(?\s*MC_VERSION\s*(>=|<=|>|<|==|!=)\s*(\d+)\s*\)?", cleaned)
+    if not m_mc:
+        return None
+    op, rhs = m_mc.group(1), int(m_mc.group(2))
+    ops = {
+        ">=": lambda a, b: a >= b,
+        "<=": lambda a, b: a <= b,
+        ">": lambda a, b: a > b,
+        "<": lambda a, b: a < b,
+        "==": lambda a, b: a == b,
+        "!=": lambda a, b: a != b,
+    }
+    return ops[op](mc_version, rhs)
+
+
+def _parse_drawbuffers_all(raw_src: str, *, mc_version: int = 12104) -> list[int]:
+    """Parse /* DRAWBUFFERS:... */ and /* RENDERTARGETS:... */ across #if branches.
+
+    Skips //-commented lines and provably inactive #if 0 / MC_VERSION branches,
+    then returns the most complete deduplicated target list (preferring
+    RENDERTARGETS over DRAWBUFFERS and later directives on equal length).
+    """
+    # Stack entries: (state: True | False | None, branch_taken: bool, is_evaluable: bool)
+    stack: list[tuple[bool | None, bool, bool]] = []
+    candidates: list[tuple[int, int, int, list[int]]] = []  # (len, is_rt, order_idx, targets)
+    order_idx = 0
+
+    def _is_inactive() -> bool:
+        return any(s is False for s, _taken, _ev in stack)
+
+    def _dedup(vals: list[int]) -> list[int]:
+        out: list[int] = []
+        for v in vals:
+            if v not in out:
+                out.append(v)
+        return out
+
+    for line in raw_src.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            m_if = re.match(r"^#[ \t]*if[ \t]+(.+)$", stripped)
+            m_ifdef = re.match(r"^#[ \t]*if(?:n?def)\b", stripped)
+            m_elif = re.match(r"^#[ \t]*elif[ \t]+(.+)$", stripped)
+            if m_if and not stripped.startswith(("#ifdef", "#ifndef")):
+                expr = re.sub(r"//.*$|/\*.*?\*/", "", m_if.group(1)).strip()
+                ev = _eval_simple_if_expr(expr, mc_version)
+                if ev is None:
+                    stack.append((None, False, False))
+                else:
+                    stack.append((ev, ev, True))
+            elif m_ifdef:
+                stack.append((None, False, False))
+            elif m_elif and stack:
+                prev_state, taken, is_ev = stack[-1]
+                expr = re.sub(r"//.*$|/\*.*?\*/", "", m_elif.group(1)).strip()
+                ev = _eval_simple_if_expr(expr, mc_version) if is_ev else None
+                if not is_ev or ev is None:
+                    stack[-1] = (None, False, False)
+                elif taken:
+                    stack[-1] = (False, True, True)
+                else:
+                    stack[-1] = (ev, ev, True)
+            elif re.match(r"^#[ \t]*else\b", stripped) and stack:
+                prev_state, taken, is_ev = stack[-1]
+                if not is_ev or prev_state is None:
+                    stack[-1] = (None, False, False)
+                else:
+                    next_state = not taken
+                    stack[-1] = (next_state, True, True)
+            elif re.match(r"^#[ \t]*endif\b", stripped) and stack:
+                stack.pop()
+            continue
+
+        if _is_inactive():
+            continue
+
+        # Strip // single-line comments so commented examples don't hijack target lists.
+        no_line_comment = re.sub(r"//.*$", "", line)
+        for m in _DRAWBUFFERS_RE.finditer(no_line_comment):
+            parsed: list[int] = []
+            for ch in m.group(1):
+                try:
+                    parsed.append(int(ch, 16))
+                except ValueError:
+                    continue
+            dedup = _dedup(parsed)
+            if dedup:
+                candidates.append((len(dedup), 0, order_idx, dedup))
+                order_idx += 1
+        for rt in _RENDERTARGETS_RE.finditer(no_line_comment):
+            parsed = [int(p.strip()) for p in rt.group(1).split(",") if p.strip().isdigit()]
+            dedup = _dedup(parsed)
+            if dedup:
+                candidates.append((len(dedup), 1, order_idx, dedup))
+                order_idx += 1
+
+    if not candidates:
+        return []
+    _best_len, _best_rt, _best_idx, best_targets = max(candidates, key=lambda c: (c[0], c[1], c[2]))
+    return best_targets
+
+
 def _parse_drawbuffers(raw_src: str) -> list[int]:
-    m = _DRAWBUFFERS_RE.search(raw_src)
-    if m:
-        digits = m.group(1)
-        out = []
-        for ch in digits:
-            try:
-                out.append(int(ch, 16))
-            except ValueError:
-                continue
-        if out:
-            return out
-    rt = _RENDERTARGETS_RE.search(raw_src)
-    if rt:
-        out = []
-        for part in rt.group(1).split(","):
-            part = part.strip()
-            if part.isdigit():
-                out.append(int(part))
-        if out:
-            return out
-    return [0]
+    targets = _parse_drawbuffers_all(raw_src)
+    return targets if targets else [0]
 
 
 _BUILTIN_VARYING_TYPES = {
@@ -833,7 +925,7 @@ def patch_fragment_pass(
     drawbuffers = _parse_drawbuffers(raw_src)
     output_targets = [f"colortex{idx}" for idx in drawbuffers[:MAX_METAL_COLOR_ATTACHMENTS]]
     if len(drawbuffers) > 1:
-        if runtime_target in ("v0.5", "v0.6", "v0.8"):
+        if runtime_target in ("v0.5", "v0.6", "v0.8", "universal"):
             compat_tags.append("mrt_v05_native")
         else:
             compat_tags.append("mrt_single_attachment")
@@ -1347,7 +1439,7 @@ def patch_fragment_pass(
     for idx in sorted(out_slots.keys()):
         out_decls.append(f"layout(location = {idx}) out vec4 {out_slots[idx]};")
     if any(idx > 0 for idx in out_slots):
-        if runtime_target in ("v0.5", "v0.6", "v0.8"):
+        if runtime_target in ("v0.5", "v0.6", "v0.8", "universal"):
             if "mrt_v05_native" not in compat_tags:
                 compat_tags.append("mrt_v05_native")
         else:
@@ -1465,7 +1557,7 @@ def patch_fragment_pass(
     for tex_slot, canon in enumerate(ordered_canons):
         tex_var = f"_mrtx_tex_{canon}"
         # In MetalRTX v0.8.0 VV mode, depthtex0 binds MRTX_VVPostWaterDepth_R32F (texture2d<float>);
-        # in v0.4-v0.6 Standard mode, depthtex0 binds worldDepth Depth32Float_Stencil8 (depth2d<float>).
+        # in universal / v0.4-v0.6 Standard mode, depthtex0 binds hardware depth (depth2d<float>).
         is_depth0 = (canon == "depthtex0") and (runtime_target != "v0.8")
         is_depth_any = canon in _DEPTH_SAMPLERS
         # Use combined sampler2D in Vulkan GLSL 450 so user-defined helper functions

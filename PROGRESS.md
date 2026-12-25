@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 2B — Dedicated 4-MRT Plan B G-Buffer Replay Pass (`MRTX_PlanBGBufferPass`) (DONE — pushed to `origin/plan-b-gbuffers`)
-- **Last updated:** 2026-12-25 (Prompt 047)
+- **Active phase:** Universal G-Buffers — Milestone M1 (`studio/` schema, format preservation, directives, `universal` target) (DONE — committed locally on `universal-gbuffers`, not pushed)
+- **Last updated:** 2026-12-25 (Prompt 048)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -582,9 +582,23 @@
 - [x] Verification PASS: `test_planb_classifier` & `test_planb_math` (`g++` & `clang++ -std=c++17 -Wall -Wextra -Werror`), ABI `PP=48 Frame=368 Ext=592 Synth=64 Shadow=256 PlanB=64 PlanBGBuf=32`, `studio/tests` `Ran 22 tests in 0.043s — OK (skipped=19)`, balance checks OK, `git diff --check` clean, zero `id<MTLRenderPipelineReflection>`.
 - [x] Handoff log `docs/agent_logs/2026-12-25_047_antigravity_planb_phase2b_microfix.md`.
 
+### Prompt 048 — Universal G-Buffers Milestone M1 (`studio/` Schema, Directives & `universal` Target)
+
+- [x] Full `colortex` & `gaux1..4Format` preservation in `studio/converter/contract.py` + `studio/converter/properties_parser.py`:
+  - [x] Preserves `r8`, `rg8`, `rgba8`, `rgba8_snorm`, `bgra8`, `r16f`, `rg16f`, `rgba16f`, `r32f`, `rg32f`, `rgba32f`, `rgb10_a2`, `r11f_g11f_b10f` (fallback `rgba16f` only for unknown/unmapped GL formats).
+  - [x] Extended `_CONST_FORMAT_RE` for `gaux1..4Format` (canonicalized to `colortex4..7`) and trailing inline comments.
+  - [x] Added `parse_pipeline_directives()` parsing `colortex<N>.clear` / `clearColor`, `colortex<N>.mipmap`, `flip.<pass>.colortex<N>`, `blend.<pass>[.<buf>]`, `alphaTest.<pass>`, `depthWrite.<pass>`, `culling.<pass>`, and shadow config (`shadowMapResolution`, `shadowDistance`, `sunPathRotation`, `shadowHardwareFiltering*`).
+- [x] Unified `#if`-aware `_parse_drawbuffers_all()` / `_parse_drawbuffers()` in `studio/converter/glsl_patcher.py` (reused by `gbuffer_analyzer.py`), skipping `//` comments and provably inactive `#if 0` / `MC_VERSION` branches and choosing the most complete target list (preferring `RENDERTARGETS` on equal length).
+- [x] Added `runtime_target = "universal"` (`UNIVERSAL_FORMAT_VERSION = 2`) across `contract.py`, `glsl_patcher.py`, `msl_compiler.py`, `validator.py`, `pipeline.py`, and `mclpack_convert.py`: emits hardware `depth2d<float>` for `depthtex0` (preserving `"v0.8"` `texture2d<float>` backward compatibility) and native `MRTXFragOut` MRT structs.
+- [x] Extended `manifest.json` with top-level `colortex_formats`, `colortex_clear`, `colortex_clear_colors`, `colortex_mipmaps`, `shadow`, and per-pass `stage`, `vertex_function`, `vertex_layout`, `blend`, `alpha_test`, `depth_write`, `cull`, `flip_buffers`.
+- [x] Kept `shaders/` in `.gitignore` (untouched `shaders/raw/`) and updated `sanitize_pack_id()` + `pipeline.py` default naming so `"universal"` preserves full versioned names (incl. folders with dots like `UnivDemo_v1.2.3`) + `_universal` suffix.
+- [x] Added `test_m1_formats_gaux_directives_and_drawbuffers` and `test_m1_universal_target_depthtex0_and_manifest_schema` in `studio/tests/test_studio.py`; updated `WebServerTests` `runtime_targets` list.
+- [x] Verification PASS: `python3 -m unittest discover -s studio/tests -v` (`Ran 24 tests in 35.725s — OK`), `git diff --check` clean, zero `runtime/` edits.
+- [x] Handoff log `docs/agent_logs/2026-12-25_048_gemini-helium-xhigh_universal_gbuffers_m1_schema.md`.
+
 ## Exact Next Step
 
-**Build `MetalRTX v0.8.0` (after merging branch `metalrtx_v08_upgrade` into `main` & pushing when ready) and test Hero Pack `SEUS-Renewed-v1.0.1` on iPad A16:**
-1. Fast-forward `main` (`git -C /home/ocean/MetalRTX merge --ff-only metalrtx_v08_upgrade`) and push when ready (**not** pushed) so `.github/workflows/build-runtime.yml` builds `MetalRTX.dylib` **`v0.8.0`** on `macos-15-intel`.
-2. Inject `build/MetalRTX-v0.8.0.ipa` via `scripts/inject_dylib.py` and transfer via **LocalSend → LiveContainer** alongside `SEUS-Renewed-v1_0_1.mclpack.zip` (and the other 4 packs in `build/converted/`).
-3. Test `Skip Redundant VV` **OFF** first, then **ON**, and inspect `metalrtx_session_log.txt` for: (a) `[GEOM_RUNTIME_CHECK frame=60]` (`P06–P73` live indices, `MTLVertexDescriptor` strides/offsets, ring-buffer offsets); (b) `projSrc=P06_*@0x290 fov=75.0 projFallback=0`, `mvSrc=P06_*@0x250`, and `vvShadowMatLive=1 shadowSrc=DirLight@0x160`; (c) `[VV_BRIDGE_STATS]` exact decoded `unlitAlbedo`, `lightmap(bl,sl,emissive)`, `normals`, and `material(smooth,metal/wSL,matId)`; and (d) `waterPreserved` (`p42`/`p43` > 0) + `skippedP`/`skippedD` with intact UI/HUD/atlas.
+**Milestone M2 — `studio/` Universal Stage Discovery & Vertex+Fragment Compiler (on branch `universal-gbuffers`, no `runtime/` changes yet):**
+1. Extend `studio/converter/preprocessor.py` to discover and pair `.vsh` + `.fsh` for `shadow`, `gbuffers_*` (with OptiFine fallback inheritance), `deferred*`, `composite*`, and `final`.
+2. Add `patch_vertex_pass`, varying location linker (`.vsh` `out` ↔ `.fsh` `in`), and `-S vert` compilation in `msl_compiler.py` using Bedrock `RenderChunk` `buffer(0)`/`buffer(1)` + non-colliding vertex UBO slots (`buffer(2/3/4)`) and Metal `[0, 1]` Z clip-space output.
+3. Update `validator.py` for non-fullscreen vertex+fragment passes and test offline in M3 against `MakeUp-UltraFast` → `BSL` → `Complementary` → `SEUS-Renewed` from `shaders/raw/` into `shaders/prepared/`.

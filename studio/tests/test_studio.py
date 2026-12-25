@@ -1075,6 +1075,232 @@ class EndToEndConversionTests(unittest.TestCase):
         self.assertIn("texture2d<float> _mrtx_tex_depthtex0", comp_msl)
         self.assertIn("fract(", comp_msl)
 
+    def test_m1_formats_gaux_directives_and_drawbuffers(self) -> None:
+        from studio.converter.glsl_patcher import _parse_drawbuffers
+        from studio.converter.pipeline import sanitize_pack_id
+
+        # 1. Versioned naming for universal target.
+        self.assertEqual(
+            sanitize_pack_id("SEUS-Renewed-v1.0.1.zip", preserve_version=True, target_suffix="universal"),
+            "SEUS-Renewed-v1.0.1_universal",
+        )
+        self.assertEqual(
+            sanitize_pack_id("BSL_v10.1.10.zip", preserve_version=True, target_suffix="universal"),
+            "BSL_v10.1.10_universal",
+        )
+        self.assertEqual(sanitize_pack_id("MiniVibrant_Java.zip"), "MiniVibrant")
+
+        # 2. Conditional DRAWBUFFERS & RENDERTARGETS parsing across #if branches.
+        src_cond = (
+            "// /* DRAWBUFFERS:76543210 */\n"
+            "#if 0\n"
+            "/* DRAWBUFFERS:012345 */\n"
+            "#endif\n"
+            "#if MC_VERSION >= 260400\n"
+            "/* DRAWBUFFERS:01234 */\n"
+            "#else\n"
+            "/* DRAWBUFFERS:06 */\n"
+            "#ifdef EXTRA_NORMAL\n"
+            "/* DRAWBUFFERS:064 */\n"
+            "#endif\n"
+            "#endif\n"
+        )
+        self.assertEqual(_parse_drawbuffers(src_cond), [0, 6, 4])
+
+        src_rt = (
+            "/* DRAWBUFFERS:01 */\n"
+            "#ifdef USE_RT\n"
+            "/* RENDERTARGETS: 0, 2, 11 */\n"
+            "#endif\n"
+        )
+        self.assertEqual(_parse_drawbuffers(src_rt), [0, 2, 11])
+
+        src_tie = "/* DRAWBUFFERS:01 */\n/* RENDERTARGETS: 0, 4 */\n"
+        self.assertEqual(_parse_drawbuffers(src_tie), [0, 4])
+
+        # 3. Full colortex format preservation + gaux1..4Format + clear/mipmap/flip/blend/alphaTest/depthWrite/culling/shadow.
+        props = (
+            "colortex0Format=R8\n"
+            "colortex1Format=RG8\n"
+            "colortex2Format=RGBA8\n"
+            "colortex3Format=RGBA8_SNORM\n"
+            "colortex8Format=R16F\n"
+            "colortex9Format=RG16F\n"
+            "colortex10Format=RGBA16F\n"
+            "colortex11Format=R32F\n"
+            "colortex12Format=RG32F\n"
+            "colortex13Format=RGBA32F\n"
+            "colortex14Format=RGB10_A2\n"
+            "colortex15Format=R11F_G11F_B10F\n"
+            "colortex0.clear=false\n"
+            "colortex0.clearColor=0.1 0.2 0.3 1.0\n"
+            "colortex2.mipmap=true\n"
+            "flip.composite.colortex0=true\n"
+            "flip.composite.colortex1=false\n"
+            "blend.gbuffers_water=src_alpha one_minus_src_alpha one zero\n"
+            "alphaTest.gbuffers_terrain=greater 0.1\n"
+            "depthWrite.gbuffers_water=false\n"
+            "culling.gbuffers_terrain=back\n"
+            "culling.gbuffers_water=off\n"
+            "shadowMapResolution=1024\n"
+            "shadowDistance=96.0\n"
+            "sunPathRotation=-30.0\n"
+            "shadowHardwareFiltering=true\n"
+            "shadowHardwareFiltering1=false\n"
+        )
+        glsl_src = (
+            "const int gaux1Format = RG16F; // colortex4\n"
+            "const int gaux2Format = RGB10_A2;\n"
+            "const int gaux3Format = R11F_G11F_B10F;\n"
+            "const int gaux4Format = MY_UNKNOWN_FMT;\n"
+            "const bool colortex4Clear = false;\n"
+            "const vec4 colortex4ClearColor = vec4(0.5, 0.5, 0.5, 1.0);\n"
+            "const bool colortex5MipmapEnabled = true;\n"
+            "const int shadowMapResolution = 4096;\n"
+        )
+        cfg = build_pack_config("M1Pack", props, "", [glsl_src])
+        expected_fmts = {
+            "colortex0": "r8",
+            "colortex1": "rg8",
+            "colortex2": "rgba8",
+            "colortex3": "rgba8_snorm",
+            "colortex4": "rg16f",
+            "colortex5": "rgb10_a2",
+            "colortex6": "r11f_g11f_b10f",
+            "colortex7": "rgba16f",
+            "colortex8": "r16f",
+            "colortex9": "rg16f",
+            "colortex10": "rgba16f",
+            "colortex11": "r32f",
+            "colortex12": "rg32f",
+            "colortex13": "rgba32f",
+            "colortex14": "rgb10_a2",
+            "colortex15": "r11f_g11f_b10f",
+        }
+        for k, v in expected_fmts.items():
+            self.assertEqual(cfg.colortex_formats.get(k), v, f"{k} mismatch")
+
+        self.assertEqual(cfg.colortex_clear["colortex0"], False)
+        self.assertEqual(cfg.colortex_clear["colortex4"], False)
+        self.assertEqual(cfg.colortex_clear_colors["colortex0"], [0.1, 0.2, 0.3, 1.0])
+        self.assertEqual(cfg.colortex_clear_colors["colortex4"], [0.5, 0.5, 0.5, 1.0])
+        self.assertEqual(cfg.colortex_mipmaps["colortex2"], True)
+        self.assertEqual(cfg.colortex_mipmaps["colortex5"], True)
+        self.assertEqual(cfg.flip_buffers_by_pass["composite"], ["colortex0"])
+        self.assertEqual(
+            cfg.blend_by_pass["gbuffers_water"],
+            {
+                "enabled": True,
+                "src_rgb": "src_alpha",
+                "dst_rgb": "one_minus_src_alpha",
+                "src_alpha": "one",
+                "dst_alpha": "zero",
+            },
+        )
+        self.assertEqual(cfg.alpha_test_by_pass["gbuffers_terrain"], {"enabled": True, "func": "greater", "ref": 0.1})
+        self.assertEqual(cfg.depth_write_by_pass["gbuffers_water"], False)
+        self.assertEqual(cfg.culling_by_pass["gbuffers_terrain"], "back")
+        self.assertEqual(cfg.culling_by_pass["gbuffers_water"], "none")
+        # shaders.properties shadowMapResolution=1024 overrides const 4096.
+        self.assertEqual(
+            cfg.shadow_config,
+            {
+                "resolution": 1024,
+                "distance": 96.0,
+                "sun_path_rotation": -30.0,
+                "hardware_filtering": {"shadowtex0": True, "shadowtex1": False},
+            },
+        )
+
+    def test_m1_universal_target_depthtex0_and_manifest_schema(self) -> None:
+        pack_root = self.tmpdir / "UnivDemo_v1.2.3"
+        (pack_root / "shaders").mkdir(parents=True)
+        (pack_root / "shaders" / "shaders.properties").write_text(
+            "colortex0Format=R11F_G11F_B10F\n"
+            "colortex1Format=RG16F\n"
+            "colortex0.clear=false\n"
+            "colortex1.mipmap=true\n"
+            "flip.composite.colortex0=true\n"
+            "blend.composite=off\n"
+            "alphaTest.composite=greater 0.25\n"
+            "depthWrite.composite=false\n"
+            "culling.composite=off\n"
+            "shadowMapResolution=1024\n"
+            "shadowDistance=80.0\n"
+            "sunPathRotation=25.0\n"
+            "shadowHardwareFiltering=true\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "composite.fsh").write_text(
+            "#version 120\n"
+            "/* DRAWBUFFERS:01 */\n"
+            "uniform sampler2D colortex0;\n"
+            "uniform sampler2D depthtex0;\n"
+            "varying vec2 texcoord;\n"
+            "void main() {\n"
+            "    float d = texture2D(depthtex0, texcoord).r;\n"
+            "    vec3 c = texture2D(colortex0, texcoord).rgb;\n"
+            "    gl_FragData[0] = vec4(c * (0.5 + 0.5 * d), 1.0);\n"
+            "    gl_FragData[1] = vec4(d, d, 0.0, 1.0);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "final.fsh").write_text(
+            "#version 120\n"
+            "uniform sampler2D colortex0;\n"
+            "varying vec2 texcoord;\n"
+            "void main() {\n"
+            "    gl_FragColor = vec4(texture2D(colortex0, texcoord).rgb, 1.0);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+        res = convert_pack(pack_root, self.tmpdir / "out_univ", runtime_target="universal")
+        self.assertTrue(res.success, f"universal convert failed: {res.validation.errors}")
+        self.assertEqual(res.pack_id, "UnivDemo_v1.2.3_universal")
+        self.assertTrue(Path(res.output_dir).name == "UnivDemo_v1.2.3_universal.mclpack")
+
+        manifest = res.manifest
+        self.assertEqual(manifest["format_version"], 2)
+        self.assertEqual(manifest["runtime_target"], "universal")
+        self.assertEqual(manifest["colortex_formats"]["colortex0"], "r11f_g11f_b10f")
+        self.assertEqual(manifest["colortex_formats"]["colortex1"], "rg16f")
+        self.assertEqual(manifest["colortex_clear"]["colortex0"], False)
+        self.assertEqual(manifest["colortex_mipmaps"]["colortex1"], True)
+        self.assertEqual(manifest["shadow"]["resolution"], 1024)
+        self.assertEqual(manifest["shadow"]["distance"], 80.0)
+        self.assertEqual(manifest["shadow"]["sun_path_rotation"], 25.0)
+        self.assertEqual(manifest["shadow"]["hardware_filtering"], {"shadowtex0": True, "shadowtex1": True})
+
+        comp_pass = next(p for p in manifest["passes"] if p["name"] == "composite")
+        self.assertEqual(comp_pass["stage"], "composite")
+        self.assertEqual(comp_pass["vertex_function"], "mrtx_fullscreen_vs")
+        self.assertEqual(comp_pass["vertex_layout"], "fullscreen")
+        self.assertEqual(comp_pass["pixel_format"], "r11f_g11f_b10f")
+        self.assertEqual(comp_pass["blend"], {"enabled": False})
+        self.assertEqual(comp_pass["alpha_test"], {"enabled": True, "func": "greater", "ref": 0.25})
+        self.assertEqual(comp_pass["depth_write"], False)
+        self.assertEqual(comp_pass["cull"], "none")
+        self.assertEqual(comp_pass["flip_buffers"], ["colortex0"])
+
+        final_pass = next(p for p in manifest["passes"] if p["name"] == "final")
+        self.assertEqual(final_pass["stage"], "final")
+        self.assertEqual(final_pass["vertex_function"], "mrtx_fullscreen_vs")
+        self.assertEqual(final_pass["vertex_layout"], "fullscreen")
+
+        # Crucial: universal mode emits hardware depth2d<float> for depthtex0.
+        comp_msl = (Path(res.output_dir) / "shaders" / "composite.metal").read_text(encoding="utf-8")
+        self.assertIn("depth2d<float> _mrtx_tex_depthtex0", comp_msl)
+        self.assertNotIn("texture2d<float> _mrtx_tex_depthtex0", comp_msl)
+
+        # Ensure validator rejects mismatched format_version=1 on universal target.
+        bad_manifest_path = Path(res.output_dir) / "manifest.json"
+        bad_m = dict(manifest)
+        bad_m["format_version"] = 1
+        bad_manifest_path.write_text(json.dumps(bad_m), encoding="utf-8")
+        bad_val = validate_mclpack(res.output_dir)
+        self.assertFalse(bad_val.passed)
+
 
 class WebServerTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -1106,7 +1332,7 @@ class WebServerTests(unittest.TestCase):
             self.assertEqual(health["studio_version"], "0.6.0")
             self.assertIn("glslang_version", health["toolchain"])
             self.assertEqual(len(health["device_targets"]), 3)
-            self.assertEqual(health["runtime_targets"], ["v0.8", "v0.6", "v0.5", "v0.4"])
+            self.assertEqual(health["runtime_targets"], ["v0.8", "v0.6", "v0.5", "v0.4", "universal"])
 
         # POST two multipart uploads (device_target=ipad_a16) and test /api/download + /api/download-batch.
         def upload(fname: str, raw: bytes, target: str, runtime_target: str = "v0.5") -> dict:

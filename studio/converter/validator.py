@@ -23,10 +23,14 @@ from .contract import (
     SHADOW_TRIGGER_SAMPLERS,
     SHADOW_UNIFORMS_BUFFER_SLOT,
     SHADOW_UNIFORMS_STRUCT_FIELDS,
+    SUPPORTED_FORMAT_VERSIONS,
     SUPPORTED_OPTION_BINDINGS,
     SUPPORTED_OPTION_TYPES,
     SUPPORTED_PACK_TYPES,
+    SUPPORTED_PASS_STAGES,
     SUPPORTED_PIXEL_FORMATS,
+    SUPPORTED_VERTEX_LAYOUTS,
+    UNIVERSAL_FORMAT_VERSION,
 )
 
 
@@ -227,8 +231,46 @@ def _validate_manifest(manifest: Any, pack_dir: Path, errors: list[str], warning
         if not isinstance(manifest.get(req_str), str) or not manifest[req_str].strip():
             errors.append(f"manifest.json: missing or invalid string field '{req_str}'.")
 
-    if manifest.get("format_version") != FORMAT_VERSION or isinstance(manifest.get("format_version"), bool):
-        errors.append(f"manifest.json: 'format_version' must be integer {FORMAT_VERSION}.")
+    fmt_ver = manifest.get("format_version")
+    rt_target = str(manifest.get("runtime_target", ""))
+    if fmt_ver not in SUPPORTED_FORMAT_VERSIONS or isinstance(fmt_ver, bool):
+        errors.append(f"manifest.json: 'format_version' must be one of {SUPPORTED_FORMAT_VERSIONS}.")
+    elif rt_target == "universal" and fmt_ver != UNIVERSAL_FORMAT_VERSION:
+        errors.append(
+            f"manifest.json: runtime_target 'universal' requires format_version {UNIVERSAL_FORMAT_VERSION}."
+        )
+    elif rt_target and rt_target != "universal" and fmt_ver != FORMAT_VERSION:
+        warnings.append(
+            f"manifest.json: format_version {fmt_ver} differs from legacy target '{rt_target}' default ({FORMAT_VERSION})."
+        )
+
+    cf_dict = manifest.get("colortex_formats")
+    if cf_dict is not None:
+        if not isinstance(cf_dict, dict):
+            errors.append("manifest.json: 'colortex_formats' must be an object.")
+        else:
+            for k, v in cf_dict.items():
+                if not isinstance(v, str) or v.lower() not in SUPPORTED_PIXEL_FORMATS:
+                    errors.append(f"manifest.json: colortex_formats['{k}'] invalid format '{v}'.")
+
+    cc_dict = manifest.get("colortex_clear")
+    if cc_dict is not None:
+        if not isinstance(cc_dict, dict) or not all(isinstance(v, bool) for v in cc_dict.values()):
+            errors.append("manifest.json: 'colortex_clear' must be an object mapping buffer names to booleans.")
+
+    cm_dict = manifest.get("colortex_mipmaps")
+    if cm_dict is not None:
+        if not isinstance(cm_dict, dict) or not all(isinstance(v, bool) for v in cm_dict.values()):
+            errors.append("manifest.json: 'colortex_mipmaps' must be an object mapping buffer names to booleans.")
+
+    shadow_dict = manifest.get("shadow")
+    if shadow_dict is not None:
+        if not isinstance(shadow_dict, dict):
+            errors.append("manifest.json: 'shadow' must be an object.")
+        else:
+            for req_sk in ("resolution", "distance", "sun_path_rotation", "hardware_filtering"):
+                if req_sk not in shadow_dict:
+                    errors.append(f"manifest.json: 'shadow' missing required key '{req_sk}'.")
 
     if manifest.get("type") not in SUPPORTED_PACK_TYPES:
         errors.append(f"manifest.json: 'type' must be one of {SUPPORTED_PACK_TYPES}.")
@@ -344,6 +386,18 @@ def _validate_manifest(manifest: Any, pack_dir: Path, errors: list[str], warning
                 errors.append(
                     f"manifest.json: passes[{i}] 'output_targets' exceeds Metal limit ({MAX_METAL_COLOR_ATTACHMENTS})."
                 )
+        stage_val = p.get("stage")
+        if stage_val is not None and stage_val not in SUPPORTED_PASS_STAGES:
+            errors.append(f"manifest.json: passes[{i}] invalid stage '{stage_val}'.")
+        vlayout_val = p.get("vertex_layout")
+        if vlayout_val is not None and vlayout_val not in SUPPORTED_VERTEX_LAYOUTS:
+            errors.append(f"manifest.json: passes[{i}] invalid vertex_layout '{vlayout_val}'.")
+        vfn_val = p.get("vertex_function")
+        if vfn_val is not None and (not isinstance(vfn_val, str) or not vfn_val.strip()):
+            errors.append(f"manifest.json: passes[{i}] invalid vertex_function '{vfn_val}'.")
+        fb_val = p.get("flip_buffers")
+        if fb_val is not None and (not isinstance(fb_val, list) or not all(isinstance(x, str) for x in fb_val)):
+            errors.append(f"manifest.json: passes[{i}] 'flip_buffers' must be an array of strings.")
         sf = p.get("shader_file")
         if isinstance(sf, str) and sf:
             if not (pack_dir / sf).is_file():

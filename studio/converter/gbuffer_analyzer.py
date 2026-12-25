@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from .glsl_patcher import _parse_drawbuffers_all
 from .preprocessor import expand_includes
 
 
@@ -38,19 +39,7 @@ def _find_best_file(files: dict[str, Any], candidates: tuple[str, ...]) -> tuple
 
 
 def _parse_drawbuffers(text: str) -> list[int]:
-    m = re.search(r"/\*\s*RENDERTARGETS\s*:\s*([0-9,\s]+)\*/", text)
-    if m:
-        out: list[int] = []
-        for tok in m.group(1).split(","):
-            tok = tok.strip()
-            if tok.isdigit():
-                out.append(int(tok))
-        if out:
-            return out
-    m2 = re.search(r"/\*\s*DRAWBUFFERS\s*:\s*([0-9A-F]+)\s*\*/", text, re.IGNORECASE)
-    if m2:
-        return [int(ch, 16) for ch in m2.group(1)]
-    return []
+    return _parse_drawbuffers_all(text)
 
 
 def _parse_first_primary_scene_color_slot(expanded_by_pass: dict[str, Any]) -> int:
@@ -99,15 +88,8 @@ def analyze_gbuffer_contract(
     )
     gb_clean = _strip_comments(gb_text) if gb_text else ""
 
-    # Collect DRAWBUFFERS / RENDERTARGETS written by gbuffers_terrain.
+    # Collect DRAWBUFFERS / RENDERTARGETS written by gbuffers_terrain across #if branches.
     gb_targets = _parse_drawbuffers(gb_text) if gb_text else []
-    # Also handle conditional DRAWBUFFERS:064 overriding DRAWBUFFERS:06 (Complementary).
-    all_db_lists = [
-        [int(ch, 16) for ch in m.group(1)]
-        for m in re.finditer(r"/\*\s*DRAWBUFFERS\s*:\s*([0-9A-F]+)\s*\*/", gb_text, re.IGNORECASE)
-    ]
-    if all_db_lists:
-        gb_targets = max(all_db_lists, key=len)
 
     # Check early composite/deferred passes for clues (e.g. GetSkylight, DecodeNormal, encode_unit_vector).
     comp_parts: list[str] = []

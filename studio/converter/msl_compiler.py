@@ -487,7 +487,7 @@ def _normalize_function_signature(
         has_out_member_refs = bool(re.search(rf"\b{re.escape(out_var_name)}\.", body))
         secondary_fields = [fn for sl, _ft, fn in color_fields if sl > 0]
 
-        if runtime_target in ("v0.5", "v0.6", "v0.8") and not is_final and len(color_fields) >= 2 and out_struct_m:
+        if runtime_target in ("v0.5", "v0.6", "v0.8", "universal") and not is_final and len(color_fields) >= 2 and out_struct_m:
             is_mrt = True
             keep_main0_out_struct = True
             frag_ret_type = MRTX_MRT_STRUCT_NAME

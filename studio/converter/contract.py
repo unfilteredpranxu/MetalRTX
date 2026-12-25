@@ -12,6 +12,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 FORMAT_VERSION = 1
+UNIVERSAL_FORMAT_VERSION = 2
+SUPPORTED_FORMAT_VERSIONS = (FORMAT_VERSION, UNIVERSAL_FORMAT_VERSION)
 MAX_UNIFORM_SLOTS = 32
 MAX_CONSTANT_SLOTS = 64
 FRAME_UNIFORMS_SIZE = 368
@@ -21,14 +23,41 @@ SHADOW_UNIFORMS_SIZE = 256
 SUPPORTED_PACK_TYPES = ("java_converted", "native_metal", "builtin")
 SUPPORTED_OPTION_TYPES = ("bool", "float", "int", "enum")
 SUPPORTED_OPTION_BINDINGS = ("uniform", "constant")
-SUPPORTED_PIXEL_FORMATS = ("rgba16f", "bgra8")
+SUPPORTED_PIXEL_FORMATS = (
+    "r8",
+    "rg8",
+    "rgba8",
+    "rgba8_snorm",
+    "bgra8",
+    "r16f",
+    "rg16f",
+    "rgba16f",
+    "r32f",
+    "rg32f",
+    "rgba32f",
+    "rgb10_a2",
+    "r11f_g11f_b10f",
+)
+SUPPORTED_PASS_STAGES = ("shadow", "gbuffers", "deferred", "composite", "final")
+SUPPORTED_VERTEX_LAYOUTS = ("fullscreen", "renderchunk", "actor", "sky")
 CANONICAL_PROFILE_ORDER = ("Potato", "Very Low", "Low", "Medium", "High", "Ultra", "Extreme")
 MAX_METAL_COLOR_ATTACHMENTS = 8
 DEFAULT_DEVICE_TARGET = "ipad_a16"
-RUNTIME_TARGETS = ("v0.8", "v0.6", "v0.5", "v0.4")
+RUNTIME_TARGETS = ("v0.8", "v0.6", "v0.5", "v0.4", "universal")
 DEFAULT_RUNTIME_TARGET = "v0.8"
 MAX_COLOR_TEX_SLOTS = 16
 MRTX_MRT_STRUCT_NAME = "MRTXFragOut"
+
+LEGACY_COLORTEX_ALIAS_TO_NAME: dict[str, str] = {
+    "gcolor": "colortex0",
+    "gdepth": "colortex1",
+    "gnormal": "colortex2",
+    "composite": "colortex3",
+    "gaux1": "colortex4",
+    "gaux2": "colortex5",
+    "gaux3": "colortex6",
+    "gaux4": "colortex7",
+}
 
 # Built-in OptiFine / Iris directive constants (name -> (glsl_type, default_literal)).
 OPTIFINE_DEFAULT_CONSTANTS: dict[str, tuple[str, str]] = {

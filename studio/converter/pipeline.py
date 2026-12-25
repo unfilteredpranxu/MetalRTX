@@ -19,6 +19,7 @@ from .contract import (
     MRTX_FRAME_UNIFORMS_MSL,
     MRTX_FULLSCREEN_VS_MSL,
     RUNTIME_TARGETS,
+    UNIVERSAL_FORMAT_VERSION,
 )
 from .gbuffer_analyzer import analyze_gbuffer_contract
 from .glsl_patcher import patch_fragment_pass
@@ -125,11 +126,72 @@ class ConversionResult:
     validation: ValidationResult
 
 
-def sanitize_pack_id(raw_name: str) -> str:
+def sanitize_pack_id(
+    raw_name: str,
+    *,
+    preserve_version: bool = False,
+    target_suffix: str | None = None,
+) -> str:
     cleaned = re.sub(r"\.zip$", "", raw_name, flags=re.IGNORECASE)
-    cleaned = re.sub(r"_Java$", "", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"[^A-Za-z0-9_\-]+", "_", cleaned).strip("_-")
-    return cleaned or "ConvertedPack"
+    if preserve_version:
+        cleaned = re.sub(r"[^A-Za-z0-9._\-]+", "_", cleaned).strip("._-")
+    else:
+        cleaned = re.sub(r"_Java$", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"[^A-Za-z0-9_\-]+", "_", cleaned).strip("_-")
+    base = cleaned or "ConvertedPack"
+    if target_suffix:
+        sfx = re.sub(r"[^A-Za-z0-9_\-]+", "_", target_suffix.strip()).strip("_-")
+        if sfx and not base.lower().endswith(f"_{sfx.lower()}"):
+            base = f"{base}_{sfx}"
+    return base
+
+
+def _infer_pass_stage(pass_name: str, is_final: bool) -> str:
+    low = pass_name.lower()
+    if is_final or low == "final":
+        return "final"
+    if low.startswith("shadow"):
+        return "shadow"
+    if low.startswith("gbuffers_"):
+        return "gbuffers"
+    if low.startswith("deferred"):
+        return "deferred"
+    return "composite"
+
+
+def _infer_vertex_layout(stage: str, pass_name: str) -> str:
+    if stage in ("deferred", "composite", "final"):
+        return "fullscreen"
+    low = pass_name.lower()
+    if low in ("gbuffers_skybasic", "gbuffers_skytextured", "gbuffers_clouds"):
+        return "sky"
+    if low in (
+        "gbuffers_entities",
+        "gbuffers_entities_translucent",
+        "gbuffers_block",
+        "gbuffers_hand",
+        "gbuffers_hand_water",
+    ):
+        return "actor"
+    return "renderchunk"
+
+
+def _build_pass_pipeline_meta(pass_name: str, is_final: bool, config: Any) -> dict[str, Any]:
+    pkey = pass_name.lower()
+    stage = _infer_pass_stage(pass_name, is_final)
+    vlayout = _infer_vertex_layout(stage, pass_name)
+    default_blend = {"enabled": False}
+    default_alpha = {"enabled": False, "func": "always", "ref": 0.0}
+    return {
+        "stage": stage,
+        "vertex_function": "mrtx_fullscreen_vs",
+        "vertex_layout": vlayout,
+        "blend": dict(config.blend_by_pass.get(pkey, default_blend)),
+        "alpha_test": dict(config.alpha_test_by_pass.get(pkey, default_alpha)),
+        "depth_write": bool(config.depth_write_by_pass.get(pkey, stage in ("shadow", "gbuffers"))),
+        "cull": str(config.culling_by_pass.get(pkey, "none" if vlayout == "fullscreen" else "back")),
+        "flip_buffers": list(config.flip_buffers_by_pass.get(pkey, [])),
+    }
 
 
 def _write_mclpack_zip(pack_dir: Path, zip_path: Path) -> None:
@@ -186,7 +248,13 @@ def convert_pack(
     toolchain = detect_toolchain()
     contents = load_pack_contents(in_path)
 
-    resolved_pack_id = sanitize_pack_id(pack_id or in_path.stem)
+    raw_stem = in_path.name[:-4] if in_path.name.lower().endswith(".zip") else in_path.name
+    if pack_id:
+        resolved_pack_id = sanitize_pack_id(pack_id, preserve_version=(runtime_target == "universal"))
+    elif runtime_target == "universal":
+        resolved_pack_id = sanitize_pack_id(raw_stem, preserve_version=True, target_suffix="universal")
+    else:
+        resolved_pack_id = sanitize_pack_id(raw_stem)
     pack_dir = out_root / f"{resolved_pack_id}.mclpack"
     if pack_dir.exists():
         shutil.rmtree(pack_dir)
@@ -372,6 +440,7 @@ def convert_pack(
             "output_targets": resolved_out_targets,
             "pixel_format": pixel_format,
             "is_final": is_final,
+            **_build_pass_pipeline_meta(dp.name, is_final, config),
         }
         manifest_passes.append(manifest_pass)
 
@@ -443,6 +512,7 @@ def convert_pack(
                 "output_targets": ["final"],
                 "pixel_format": "bgra8",
                 "is_final": True,
+                **_build_pass_pipeline_meta("final", True, config),
             }
         )
         pass_reports.append(
@@ -469,6 +539,7 @@ def convert_pack(
         manifest_passes[-1]["scale"] = 1.0
         manifest_passes[-1]["pixel_format"] = "bgra8"
         manifest_passes[-1]["output_targets"] = ["final"]
+        manifest_passes[-1]["stage"] = "final"
 
     # Bundle real LUT texture assets (.png / .dat) into <output>.mclpack/textures/...
     bundled_luts: list[dict[str, Any]] = []
@@ -497,17 +568,23 @@ def convert_pack(
             entry["bundled"] = False
         bundled_luts.append(entry)
 
-    # Emit manifest.json matching MRTXPackManager verbatim (+ device_target, runtime_target, gbufferContract, bundled luts).
+    # Emit manifest.json matching MRTXPackManager verbatim (+ device_target, runtime_target, gbufferContract, bundled luts, universal pipeline metadata).
+    manifest_format_version = UNIVERSAL_FORMAT_VERSION if runtime_target == "universal" else FORMAT_VERSION
     manifest: dict[str, Any] = {
         "id": resolved_pack_id,
         "name": config.pack_name,
         "author": config.author,
         "version": config.version,
-        "format_version": FORMAT_VERSION,
+        "format_version": manifest_format_version,
         "type": "java_converted",
         "runtime_target": runtime_target,
         "device_target": target_cfg,
         "gbufferContract": gbuffer_contract,
+        "colortex_formats": dict(config.colortex_formats),
+        "colortex_clear": dict(config.colortex_clear),
+        "colortex_clear_colors": dict(config.colortex_clear_colors),
+        "colortex_mipmaps": dict(config.colortex_mipmaps),
+        "shadow": dict(config.shadow_config),
         "luts": bundled_luts,
         "profiles": config.profiles,
         "options": [opt.to_manifest_dict() for opt in config.options],

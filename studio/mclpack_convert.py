@@ -35,8 +35,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--runtime-target",
         default="v0.8",
-        choices=["v0.8", "v0.6", "v0.5", "v0.4"],
-        help="Target MetalRTX runtime contract: v0.8 (live EU+Shadow UBOs + VSH lift), v0.6, v0.5, or v0.4 (compat)",
+        choices=["v0.8", "v0.6", "v0.5", "v0.4", "universal"],
+        help="Target MetalRTX runtime contract: universal (Plan B hardware depth, format_version=2), v0.8, v0.6, v0.5, or v0.4",
     )
     parser.add_argument("--no-sampler3d-fallback", action="store_true", help="Disable 2D fallback shim for sampler3D LUTs")
     parser.add_argument("--no-auto-repair", action="store_true", help="Disable deterministic GLSL auto-repair loop")
