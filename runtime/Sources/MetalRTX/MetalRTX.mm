@@ -4780,6 +4780,23 @@ std::atomic<bool> &planBLastFrameDetectedVVAtomic() { static auto *v = new std::
 std::atomic<uint32_t> &planBPresentFrameCounter() { static auto *v = new std::atomic<uint32_t>(0); return *v; }
 std::atomic<uint32_t> &planBLastSkipLogFrame() { static auto *v = new std::atomic<uint32_t>(0xFFFFFFFFu); return *v; }
 std::atomic<int> &planBLastSkipLogMode() { static auto *v = new std::atomic<int>(-999); return *v; }
+
+enum class PlanBIndexedDrawKind : uint8_t {
+    kPlain,
+    kInst,
+    kInstBase,
+};
+
+thread_local bool g_planBInDrawHook = false;
+
+struct PlanBDrawHookGuard {
+    bool prev;
+    PlanBDrawHookGuard() noexcept : prev(g_planBInDrawHook) { g_planBInDrawHook = true; }
+    ~PlanBDrawHookGuard() noexcept { g_planBInDrawHook = prev; }
+    PlanBDrawHookGuard(const PlanBDrawHookGuard &) = delete;
+    PlanBDrawHookGuard &operator=(const PlanBDrawHookGuard &) = delete;
+};
+
 extern "C" void MetalRTXSetPlanBMode(int mode) {
     if (mode < 0 || mode > 3) mode = 0;
     const int prev = planBModeAtomic().exchange(mode, std::memory_order_relaxed);
@@ -4929,11 +4946,12 @@ void planBRecordPipelineDescriptor(MTLRenderPipelineDescriptor *desc, id<MTLRend
     planBTotalPsoCached().store(static_cast<uint32_t>(planBState().psoCache.size()), std::memory_order_relaxed);
 }
 
-id<MTLRenderPipelineState> planBGetOrBuildPSO(id<MTLRenderPipelineState> origPSO) {
+id<MTLRenderPipelineState> planBGetOrBuildPSO(id<MTLRenderPipelineState> origPSO, id<MTLDevice> fallbackDevice) {
     if (!origPSO) return nil;
     uintptr_t key = reinterpret_cast<uintptr_t>((__bridge const void *)origPSO);
     PlanBRuntimeState &st = planBState();
     std::lock_guard<std::recursive_mutex> lock(st.mutex);
+    if (!st.device && fallbackDevice) st.device = fallbackDevice;
     auto dit = st.descs.find(key);
     if (dit == st.descs.end() || !dit->second.isRenderChunk4Attr) return nil;
     auto pit = st.psoCache.find(key);
@@ -5157,7 +5175,10 @@ void planBMaybeEmitSkipDiagnostics(int mode, uint32_t frameHooked, uint32_t pres
 }
 
 bool planBMaybeHookIndexedDraw(id enc, SEL _cmd, MTLPrimitiveType t, NSUInteger count, MTLIndexType it,
-                               id<MTLBuffer> ib, NSUInteger off, IMP orig) {
+                               id<MTLBuffer> ib, NSUInteger off,
+                               PlanBIndexedDrawKind kind,
+                               NSUInteger instanceCount, NSInteger baseVertex, NSUInteger baseInstance,
+                               IMP orig) {
     int mode = planBModeAtomic().load(std::memory_order_relaxed);
     if (mode < 1 || mode > 3) return false;
     PlanBRuntimeState &st = planBState();
@@ -5212,7 +5233,7 @@ bool planBMaybeHookIndexedDraw(id enc, SEL _cmd, MTLPrimitiveType t, NSUInteger 
     if (match == PLANB_SKIP_TEXTURE_MISMATCH) return skipDraw(st.skip.skipTex);
     if (match == PLANB_SKIP_BUFFER_MISMATCH) return skipDraw(st.skip.skipBuf);
     if (match != PLANB_MATCH_RENDER_CHUNK) return skipDraw(st.skip.skipBuf);
-    id<MTLRenderPipelineState> planBPso = planBGetOrBuildPSO(origPSO);
+    id<MTLRenderPipelineState> planBPso = planBGetOrBuildPSO(origPSO, ((id<MTLRenderCommandEncoder>)enc).device);
     if (!planBPso) return skipDraw(st.skip.psoNil);
 
     metalrtx::PlanBDrawUniforms du{};
@@ -5225,18 +5246,37 @@ bool planBMaybeHookIndexedDraw(id enc, SEL _cmd, MTLPrimitiveType t, NSUInteger 
     du.sunColor[0] = 1.0f; du.sunColor[1] = 0.96f; du.sunColor[2] = 0.88f; du.sunColor[3] = 1.0f;
     du.ambientColor[0] = 0.25f; du.ambientColor[1] = 0.30f; du.ambientColor[2] = 0.38f; du.ambientColor[3] = 1.0f;
 
-    [enc setRenderPipelineState:planBPso];
-    [enc setFragmentBytes:&du length:sizeof(du) atIndex:0];
-    reinterpret_cast<void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id<MTLBuffer>, NSUInteger)>(orig)(enc, _cmd, t, count, it, ib, off);
-    if (origPSO) [enc setRenderPipelineState:origPSO];
-    id<MTLBuffer> restoreBuf = snap.fragBuf0;
-    if (snap.fragBuf0IsBytes) {
-        NSUInteger restoreLen = static_cast<NSUInteger>(std::min<uint64_t>(snap.fragBuf0Length, sizeof(snap.fragBuf0Bytes)));
-        [enc setFragmentBytes:snap.fragBuf0Bytes length:restoreLen atIndex:0];
-    } else if (restoreBuf) {
-        [enc setFragmentBuffer:restoreBuf offset:snap.fragBuf0Offset atIndex:0];
-    } else {
-        [enc setFragmentBuffer:nil offset:0 atIndex:0];
+    {
+        PlanBDrawHookGuard guard;
+        [enc setRenderPipelineState:planBPso];
+        [enc setFragmentBytes:&du length:sizeof(du) atIndex:0];
+    }
+    switch (kind) {
+        case PlanBIndexedDrawKind::kPlain:
+            reinterpret_cast<void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id<MTLBuffer>, NSUInteger)>(orig)(
+                enc, _cmd, t, count, it, ib, off);
+            break;
+        case PlanBIndexedDrawKind::kInst:
+            reinterpret_cast<void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id<MTLBuffer>, NSUInteger, NSUInteger)>(orig)(
+                enc, _cmd, t, count, it, ib, off, instanceCount);
+            break;
+        case PlanBIndexedDrawKind::kInstBase:
+            reinterpret_cast<void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id<MTLBuffer>, NSUInteger, NSUInteger, NSInteger, NSUInteger)>(orig)(
+                enc, _cmd, t, count, it, ib, off, instanceCount, baseVertex, baseInstance);
+            break;
+    }
+    {
+        PlanBDrawHookGuard guard;
+        if (origPSO) [enc setRenderPipelineState:origPSO];
+        id<MTLBuffer> restoreBuf = snap.fragBuf0;
+        if (snap.fragBuf0IsBytes) {
+            NSUInteger restoreLen = static_cast<NSUInteger>(std::min<uint64_t>(snap.fragBuf0Length, sizeof(snap.fragBuf0Bytes)));
+            [enc setFragmentBytes:snap.fragBuf0Bytes length:restoreLen atIndex:0];
+        } else if (restoreBuf) {
+            [enc setFragmentBuffer:restoreBuf offset:snap.fragBuf0Offset atIndex:0];
+        } else {
+            [enc setFragmentBuffer:nil offset:0 atIndex:0];
+        }
     }
     planBHookedDraws().fetch_add(1, std::memory_order_relaxed);
     planBLiveFrameHookedDraws().fetch_add(1, std::memory_order_relaxed);
@@ -5277,6 +5317,11 @@ extern "C" int MetalRTXPlanBGetMode(void) {
 // PLAN_B_PHASE1B_END
 
 void mrx_setRenderPipelineState(id self, SEL _cmd, id<MTLRenderPipelineState> state) {
+    if (g_planBInDrawHook) {
+        IMP orig = getOrigImp(self, _cmd);
+        if (orig) reinterpret_cast<void (*)(id, SEL, id<MTLRenderPipelineState>)>(orig)(self, _cmd, state);
+        return;
+    }
     planBRecordPipeline(self, state);
     if (isCapturingFrame().load(std::memory_order_acquire)) {
         std::string label = state ? fromNSString(state.label) : std::string{};
@@ -6223,6 +6268,11 @@ void mrx_setVertexBytes(id self, SEL _cmd, const void *bytes, NSUInteger length,
 }
 
 void mrx_setFragmentBuffer(id self, SEL _cmd, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger index) {
+    if (g_planBInDrawHook) {
+        IMP orig = getOrigImp(self, _cmd);
+        if (orig) reinterpret_cast<void (*)(id, SEL, id<MTLBuffer>, NSUInteger, NSUInteger)>(orig)(self, _cmd, buffer, offset, index);
+        return;
+    }
     planBRecordFragmentBuffer(self, buffer, offset, index);
     uintptr_t encPtr = reinterpret_cast<uintptr_t>((__bridge void *)self);
     if (index <= 3 && vvP06EncoderPtr().load(std::memory_order_relaxed) == encPtr) {
@@ -6343,6 +6393,11 @@ void mrx_setFragmentBufferOffset(id self, SEL _cmd, NSUInteger offset, NSUIntege
 }
 
 void mrx_setFragmentBytes(id self, SEL _cmd, const void *bytes, NSUInteger length, NSUInteger index) {
+    if (g_planBInDrawHook) {
+        IMP orig = getOrigImp(self, _cmd);
+        if (orig) reinterpret_cast<void (*)(id, SEL, const void *, NSUInteger, NSUInteger)>(orig)(self, _cmd, bytes, length, index);
+        return;
+    }
     planBRecordFragmentBytes(self, bytes, length, index);
     uintptr_t encPtr = reinterpret_cast<uintptr_t>((__bridge void *)self);
     if (bytes && index <= 3 && vvP06EncoderPtr().load(std::memory_order_relaxed) == encPtr) {
@@ -6593,7 +6648,8 @@ void mrx_drawIndexed(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger count, MT
     if (vvShouldSkipDraw(self)) return;
     IMP orig = getOrigImp(self, _cmd);
     if (!orig) return;
-    if (planBMaybeHookIndexedDraw(self, _cmd, t, count, it, ib, off, orig)) return;
+    if (planBMaybeHookIndexedDraw(self, _cmd, t, count, it, ib, off,
+                                  PlanBIndexedDrawKind::kPlain, 1, 0, 0, orig)) return;
     reinterpret_cast<void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id<MTLBuffer>, NSUInteger)>(orig)(self, _cmd, t, count, it, ib, off);
 }
 
@@ -6608,7 +6664,10 @@ void mrx_drawIndexedInst(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger count
     }
     if (vvShouldSkipDraw(self)) return;
     IMP orig = getOrigImp(self, _cmd);
-    if (orig) reinterpret_cast<void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id<MTLBuffer>, NSUInteger, NSUInteger)>(orig)(self, _cmd, t, count, it, ib, off, ic);
+    if (!orig) return;
+    if (planBMaybeHookIndexedDraw(self, _cmd, t, count, it, ib, off,
+                                  PlanBIndexedDrawKind::kInst, ic, 0, 0, orig)) return;
+    reinterpret_cast<void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id<MTLBuffer>, NSUInteger, NSUInteger)>(orig)(self, _cmd, t, count, it, ib, off, ic);
 }
 
 void mrx_drawIndexedInstBase(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger count, MTLIndexType it, id<MTLBuffer> ib, NSUInteger off, NSUInteger ic, NSInteger bv, NSUInteger bi) {
@@ -6622,7 +6681,10 @@ void mrx_drawIndexedInstBase(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger c
     }
     if (vvShouldSkipDraw(self)) return;
     IMP orig = getOrigImp(self, _cmd);
-    if (orig) reinterpret_cast<void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id<MTLBuffer>, NSUInteger, NSUInteger, NSInteger, NSUInteger)>(orig)(self, _cmd, t, count, it, ib, off, ic, bv, bi);
+    if (!orig) return;
+    if (planBMaybeHookIndexedDraw(self, _cmd, t, count, it, ib, off,
+                                  PlanBIndexedDrawKind::kInstBase, ic, bv, bi, orig)) return;
+    reinterpret_cast<void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id<MTLBuffer>, NSUInteger, NSUInteger, NSInteger, NSUInteger)>(orig)(self, _cmd, t, count, it, ib, off, ic, bv, bi);
 }
 
 void mrx_endEncoding(id self, SEL _cmd) {

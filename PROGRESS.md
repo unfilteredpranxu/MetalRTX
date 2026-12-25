@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 1D — Plan B Runtime Reliability & Diagnostics (DONE ✅)
-- **Last updated:** 2026-12-25 (Prompt 040)
+- **Active phase:** Phase 1F — Complete Plan B Draw Wiring & End-to-End Fix (DONE ✅)
+- **Last updated:** 2026-12-25 (Prompt 041)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -514,6 +514,15 @@
 - [x] Added idempotent `mrx_registerPlanBDeviceIfNeeded(id<MTLDevice>)` wired from `mrx_MTLCreateSystemDefaultDevice`, `CAMetalLayer.nextDrawable`, new swizzled `CAMetalLayer.setDevice:`, and `mrx_renderCommandEncoderWithDescriptor:` via `cmdBuf.device`.
 - [x] Mandatory verification PASS: classifier `PLANB_CLASSIFIER_TESTS_PASS`, ABI sizes `PP=48, Frame=368, Ext=592, Synth=64, Shadow=256, PlanB=64`, studio tests `22/22 OK`, reflection grep 0 matches, static audit PASS, `git diff --check` clean.
 - [x] Handoff log `docs/agent_logs/2026-12-25_040_deepseek-v4.1-flash-free_planb_early_exit_diagnostics.md`.
+
+### Prompt 041 — Phase 1F: Complete Plan B Draw Wiring & End-to-End Fix
+
+- [x] `runtime/Sources/MetalRTX/MetalRTX.mm`: added `PlanBIndexedDrawKind` (`kPlain`, `kInst`, `kInstBase`), refactored `planBMaybeHookIndexedDraw` to accept `kind`, `instanceCount`, `baseVertex`, `baseInstance`, and wired it into all 3 indexed draw hooks (`mrx_drawIndexed` 5-arg, `mrx_drawIndexedInst` 6-arg, `mrx_drawIndexedInstBase` 8-arg) using exact matching `IMP` function pointer casts in `switch (kind)`.
+- [x] Added `thread_local bool g_planBInDrawHook = false;` + RAII `PlanBDrawHookGuard` around internal `[enc setRenderPipelineState:...]`, `[enc setFragmentBytes:...]`, and `[enc setFragmentBuffer:...]` swap/restore calls inside `planBMaybeHookIndexedDraw`; bypassed recording (calling `orig` directly) when active at the top of `mrx_setRenderPipelineState`, `mrx_setFragmentBuffer`, and `mrx_setFragmentBytes`.
+- [x] Updated `planBGetOrBuildPSO(id<MTLRenderPipelineState> origPSO, id<MTLDevice> fallbackDevice)` to set `st.device = fallbackDevice` when `!st.device && fallbackDevice`, passing `((id<MTLRenderCommandEncoder>)enc).device` from `planBMaybeHookIndexedDraw`.
+- [x] Kept all Phase 1E skip diagnostics (`[PLAN_B_SKIP]`, HUD `Skip:` line, `mrx_registerPlanBDeviceIfNeeded`) intact; audited `kPlanBRenderChunkMSL` and Plan B paths for Apple Clang Obj-C++ issues.
+- [x] Verification PASS: classifier `PLANB_CLASSIFIER_TESTS_PASS`, `clang++` ABI `PP=48 Frame=368 Ext=592 Synth=64 Shadow=256 PlanB=64`, `studio/tests` `Ran 22 tests in 0.036s — OK (skipped=19)` (no `glslang`/`spirv-cross` on VM), `planBMaybeHookIndexedDraw` in all 3 draw hooks, `id<MTLRenderPipelineReflection>` 0 matches, `git diff --check` clean, delimiter/static audit OK.
+- [x] Handoff log `docs/agent_logs/2026-12-25_041_antigravity_planb_draw_wiring_fix.md`.
 
 ## Exact Next Step
 
