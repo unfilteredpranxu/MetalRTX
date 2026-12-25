@@ -55,6 +55,20 @@ int main() {
     standalone.fb0Offset = 0;
     assert(classifyPlanBDraw(standalone) == PLANB_MATCH_RENDER_CHUNK);
 
+    // Real Standard Bedrock RenderChunk PSOs (cache=1/3/4):
+    //   attr[0]: UChar4Normalized (9) @ 8, attr[1]: Half4 (27) @ 0, stride 20.
+    assert(isStandardRenderChunkVertexLayout(4, 9, 8, 27, 0) == true);
+
+    // Mismatched cache=2 PSO: [0:f9@16, 1:f12@12, 2:f27@0, 3:f19@8] MUST be rejected.
+    assert(isStandardRenderChunkVertexLayout(4, 9, 16, 12, 12) == false);
+
+    // Other invalid attribute counts / formats / offsets must be rejected.
+    assert(isStandardRenderChunkVertexLayout(3, 9, 8, 27, 0) == false);
+    assert(isStandardRenderChunkVertexLayout(7, 9, 8, 27, 0) == false);
+    assert(isStandardRenderChunkVertexLayout(4, 9, 0, 27, 0) == false);
+    assert(isStandardRenderChunkVertexLayout(4, 9, 8, 27, 4) == false);
+    assert(isStandardRenderChunkVertexLayout(4, 27, 8, 9, 0) == false);
+
     std::printf("PLANB_CLASSIFIER_TESTS_PASS\n");
     return 0;
 }

@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 1F — Plan B UV Decode, Strict SunDir Validation & PSO Attr Log (DONE ✅)
-- **Last updated:** 2026-12-25 (Prompt 043)
+- **Active phase:** Phase 1F — Plan B Phase 1 Polish Complete (DONE ✅)
+- **Last updated:** 2026-12-25 (Prompt 044)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -540,6 +540,15 @@
 - [x] Folded original `vertexDescriptor` attributes `0..3` (`format`, `offset`, `bufferIndex`, `stride`) into the single `[PLAN_B_PSO]` log line in `planBGetOrBuildPSO` (4 lines/session).
 - [x] Verification PASS: classifier `PLANB_CLASSIFIER_TESTS_PASS`, `clang++` ABI `PP=48 Frame=368 Ext=592 Synth=64 Shadow=256 PlanB=64`, `studio/tests` `Ran 22 tests in 0.028s — OK (skipped=19)`, numeric dry-run (all 3 live quads + lightmap + `sunDir` rejection) OK, C++/MSL delimiter balance OK, `id<MTLRenderPipelineReflection>` 0 matches, `git diff --check` clean.
 - [x] Handoff log `docs/agent_logs/2026-12-25_043_antigravity_planb_uv_sundir_pso_attrs.md`.
+
+### Prompt 044 — Phase 1F: Plan B Phase 1 Polish (Alpha Discard, `cache=2` Rejection & Noon Wrap Lighting)
+
+- [x] Live A16 test of `826361c` confirmed crisp 60–63 FPS Minecraft terrain in Albedo, Normals, and SunLit, and `[PLAN_B_PSO]` logged exact live RenderChunk vertex attrs (`[0:f9@8, 1:f27@0, 2:f19@12, 3:f19@16]`, stride 20, bufferIndex 1) vs mismatched `cache=2` (`[0:f9@16, 1:f12@12, 2:f27@0, 3:f19@8]`).
+- [x] `runtime/Sources/MetalRTX/MetalRTX.mm` + `MetalRTXShaders.h`: set `du.alphaRef = isBlended ? 0.05f : 0.5f;` from `cachedDesc.blendingEnabled[0]` and switched `planb_renderchunk_fs` discard to `if (u.alphaRef > 0.0 && matSample.a < u.alphaRef) discard_fragment();` before `mode == 1 / 2 / 3` branching (removes black flower squares & solid grass rectangles in `Normals`, preserves semi-transparent water).
+- [x] `runtime/Sources/MetalRTX/MetalRTXPlanBClassifier.h` + `MetalRTX.mm` + `runtime/tests/test_planb_classifier.cpp`: added `isStandardRenderChunkVertexLayout(attrCount, a0Fmt, a0Off, a1Fmt, a1Off)` requiring `attrCount==4 && attr[0]=f9@8 && attr[1]=f27@0`, rejecting `cache=2` while matching `cache=1/3/4`; added unit test coverage.
+- [x] `runtime/Sources/MetalRTX/MetalRTXShaders.h` (`planb_renderchunk_fs` `mode == 3`): replaced flat Lambert diffuse with wrap diffuse + hemisphere ambient (`hemi = 0.38 + 0.14 * (n.y * 0.5 + 0.5)`, `light = hemi + 0.52 * mix(wrapNdl, ndl, 0.65)`), giving natural noon lighting on vertical foliage/sides (`top=1.04, side=0.497, bot=0.38`).
+- [x] Verification PASS: classifier `PLANB_CLASSIFIER_TESTS_PASS`, `clang++` ABI `PP=48 Frame=368 Ext=592 Synth=64 Shadow=256 PlanB=64`, `studio/tests` `Ran 22 tests in 0.038s — OK (skipped=19)`, dry-run + compile-order + shader-order + delimiter balance audits OK, `id<MTLRenderPipelineReflection>` 0 matches, `git diff --check` clean.
+- [x] Handoff log `docs/agent_logs/2026-12-25_044_antigravity_planb_phase1_polish.md`.
 
 ## Exact Next Step
 

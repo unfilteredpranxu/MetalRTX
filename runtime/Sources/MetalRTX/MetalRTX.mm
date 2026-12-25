@@ -4934,7 +4934,14 @@ void planBRecordPipelineDescriptor(MTLRenderPipelineDescriptor *desc, id<MTLRend
         }
     }
     c.vertexAttrCount = attrCount;
-    c.isRenderChunk4Attr = (c.vertexDescriptor != nil && attrCount == 4);
+    MTLVertexAttributeDescriptor *a0 = desc.vertexDescriptor ? desc.vertexDescriptor.attributes[0] : nil;
+    MTLVertexAttributeDescriptor *a1 = desc.vertexDescriptor ? desc.vertexDescriptor.attributes[1] : nil;
+    const uint32_t a0Fmt = a0 ? static_cast<uint32_t>(a0.format) : 0u;
+    const uint64_t a0Off = a0 ? static_cast<uint64_t>(a0.offset) : 0u;
+    const uint32_t a1Fmt = a1 ? static_cast<uint32_t>(a1.format) : 0u;
+    const uint64_t a1Off = a1 ? static_cast<uint64_t>(a1.offset) : 0u;
+    c.isRenderChunk4Attr = (c.vertexDescriptor != nil &&
+                            isStandardRenderChunkVertexLayout(attrCount, a0Fmt, a0Off, a1Fmt, a1Off));
     uint32_t colorCount = 0;
     for (NSUInteger i = 0; i < kPlanBMaxColorAttachments; ++i) {
         if (c.colorFormats[i] != MTLPixelFormatInvalid) ++colorCount;
@@ -5313,9 +5320,9 @@ bool planBMaybeHookIndexedDraw(id enc, SEL _cmd, MTLPrimitiveType t, NSUInteger 
 
     metalrtx::PlanBDrawUniforms du{};
     du.mode = static_cast<uint32_t>(mode);
-    bool alphaTest = (worldFrame().worldPassIndex == 3);
-    du.isAlphaTest = alphaTest ? 1u : 0u;
-    du.alphaRef = alphaTest ? 0.5f : 0.0f;
+    const bool isBlended = (cachedDesc.blendingEnabled[0] != NO);
+    du.isAlphaTest = 1u;
+    du.alphaRef = isBlended ? 0.05f : 0.5f;
     du.pad = 0.0f;
     planBResolveSunDir(snap, du.sunDirWorld);
     du.sunColor[0] = 1.0f; du.sunColor[1] = 0.96f; du.sunColor[2] = 0.88f; du.sunColor[3] = 1.0f;

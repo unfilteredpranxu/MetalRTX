@@ -42,4 +42,21 @@ static inline PlanBMatchResult classifyPlanBDraw(const PlanBDrawSignature& s) {
     return PLANB_MATCH_RENDER_CHUNK;
 }
 
+static inline bool isStandardRenderChunkVertexLayout(uint32_t attrCount,
+                                                     uint32_t attr0Format,
+                                                     uint64_t attr0Offset,
+                                                     uint32_t attr1Format,
+                                                     uint64_t attr1Offset) {
+    // Live A16 [PLAN_B_PSO] proved all 3 real Standard Bedrock RenderChunk PSOs
+    // (Opaque, AlphaTest, Transparent) share:
+    //   attr[0]: UChar4Normalized (9) @ offset 8
+    //   attr[1]: Half4 (27) @ offset 0
+    //   attr[2]: UShort2Normalized (19) @ offset 12
+    //   attr[3]: UShort2Normalized (19) @ offset 16 (stride 20, bufferIndex 1)
+    // Rejects mismatched cache=2 [0:f9@16, 1:f12@12, 2:f27@0, 3:f19@8].
+    return (attrCount == 4 &&
+            attr0Format == 9 && attr0Offset == 8 &&
+            attr1Format == 27 && attr1Offset == 0);
+}
+
 #endif /* METALRTX_PLANB_CLASSIFIER_H */

@@ -1279,7 +1279,7 @@ fragment float4 planb_renderchunk_fs(
     constexpr sampler atlasSamp(mag_filter::nearest, min_filter::nearest, mip_filter::linear, address::clamp_to_edge);
     float2 matUV = in.v_texcoord0;
     float4 matSample = s_MatTexture.sample(atlasSamp, matUV);
-    if (u.isAlphaTest != 0u && matSample.a < u.alphaRef) {
+    if (u.alphaRef > 0.0 && matSample.a < u.alphaRef) {
         discard_fragment();
     }
 
@@ -1306,14 +1306,17 @@ fragment float4 planb_renderchunk_fs(
         return float4(clamp(n * 0.5 + 0.5, 0.0, 1.0), 1.0);
     }
     if (u.mode == 3u) {
-        // SunLit: albedo modulated by ambient + directional sun diffuse.
+        // SunLit: wrap diffuse + hemisphere ambient so vertical foliage/sides stay readable at noon.
         float3 sunDir = u.sunDirWorld.xyz;
         float sunLenSq = dot(sunDir, sunDir);
         float3 safeSunDir = (isfinite(sunLenSq) && sunLenSq > 1e-12)
             ? (sunDir * rsqrt(sunLenSq))
             : float3(0.0, 1.0, 0.0);
         float ndl = max(dot(n, safeSunDir), 0.0);
-        float3 lit = albedo.rgb * (u.ambientColor.rgb + u.sunColor.rgb * ndl);
+        float wrapNdl = max((dot(n, safeSunDir) + 0.35) / 1.35, 0.0);
+        float hemi = 0.38 + 0.14 * (n.y * 0.5 + 0.5);
+        float light = hemi + 0.52 * mix(wrapNdl, ndl, 0.65);
+        float3 lit = albedo.rgb * light;
         return float4(clamp(lit, 0.0, 1.0), albedo.a);
     }
     return float4(clamp(albedo.rgb, 0.0, 1.0), albedo.a);
