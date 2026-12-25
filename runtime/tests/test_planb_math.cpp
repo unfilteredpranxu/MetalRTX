@@ -241,6 +241,86 @@ int main() {
     writeBuf(buf, uView, uMVP, uMV);
     assert(!planBExtractLiveCamera(buf, kPlanBVertMinFloats, out));
 
+    // 8. Phase 2B: pass-kind classification (blended->2, passIndex==3->1, else->0).
+    assert(planBClassifyPassKind(true, 0u) == 2u);
+    assert(planBClassifyPassKind(true, 2u) == 2u);
+    assert(planBClassifyPassKind(true, 3u) == 2u);
+    assert(planBClassifyPassKind(true, 9u) == 2u);
+    assert(planBClassifyPassKind(false, 3u) == 1u);
+    assert(planBClassifyPassKind(false, 2u) == 0u);
+    assert(planBClassifyPassKind(false, 0u) == 0u);
+    assert(planBClassifyPassKind(false, 9u) == 0u);
+
+    // 9. Phase 2B: lightmap UV decoding (live ushort2Normalized 0..15/65535, int 0..15, norm [0,1]).
+    float bl = 0.0f, sl = 0.0f;
+    planBDecodeLightmapUV(0.0f, 15.0f / 65535.0f, bl, sl);
+    assert(std::fabs(bl - 0.0f) < 1e-5f && std::fabs(sl - 1.0f) < 1e-4f);
+    planBDecodeLightmapUV(0.0f, 13.0f / 65535.0f, bl, sl);
+    assert(std::fabs(bl - 0.0f) < 1e-5f && std::fabs(sl - (13.0f / 15.0f)) < 1e-4f);
+    planBDecodeLightmapUV(0.0f, 12.0f / 65535.0f, bl, sl);
+    assert(std::fabs(bl - 0.0f) < 1e-5f && std::fabs(sl - (12.0f / 15.0f)) < 1e-4f);
+    planBDecodeLightmapUV(15.0f / 65535.0f, 15.0f / 65535.0f, bl, sl);
+    assert(std::fabs(bl - 1.0f) < 1e-4f && std::fabs(sl - 1.0f) < 1e-4f);
+    planBDecodeLightmapUV(0.0f, 0.0f, bl, sl);
+    assert(bl == 0.0f && sl == 0.0f);
+    planBDecodeLightmapUV(7.0f, 15.0f, bl, sl);
+    assert(std::fabs(bl - (7.0f / 15.0f)) < 1e-5f && std::fabs(sl - 1.0f) < 1e-5f);
+    planBDecodeLightmapUV(0.25f, 0.8f, bl, sl);
+    assert(std::fabs(bl - 0.25f) < 1e-5f && std::fabs(sl - 0.8f) < 1e-5f);
+    planBDecodeLightmapUV(std::numeric_limits<float>::quiet_NaN(), -0.5f, bl, sl);
+    assert(bl == 0.0f && sl == 0.0f);
+    planBDecodeLightmapUV(20.0f, std::numeric_limits<float>::infinity(), bl, sl);
+    assert(bl == 1.0f && sl == 0.0f);
+
+    // 10. Phase 2B: outward eye-facing view-space normal orientation & degenerate fallback.
+    const float vp[3] = {1.0f, -2.0f, -5.0f}; // -viewPos = (-1, 2, 5)
+    float outN[3] = {};
+    const float inwardN[3] = {0.0f, 0.0f, -2.0f};
+    planBOrientViewNormal(inwardN, vp, outN);
+    assert(std::fabs(outN[0]) < 1e-6f && std::fabs(outN[1]) < 1e-6f && std::fabs(outN[2] - 1.0f) < 1e-6f);
+    const float outwardN[3] = {0.0f, 3.0f, 4.0f};
+    planBOrientViewNormal(outwardN, vp, outN);
+    assert(std::fabs(outN[1] - 0.6f) < 1e-5f && std::fabs(outN[2] - 0.8f) < 1e-5f);
+    const float zeroN[3] = {0.0f, 0.0f, 0.0f};
+    planBOrientViewNormal(zeroN, vp, outN);
+    assert(outN[0] == 0.0f && outN[1] == 0.0f && outN[2] == 1.0f);
+
+    // 11. Phase 2B: SEUS spheremap encode/decode round-trip (front hemisphere z >= 0).
+    const float testNormals[][3] = {
+        { 0.0f,  0.0f, 1.0f},
+        { 1.0f,  0.0f, 0.0f},
+        {-1.0f,  0.0f, 0.0f},
+        { 0.0f,  1.0f, 0.0f},
+        { 0.0f, -1.0f, 0.0f},
+        {-0.6f,  0.5f, std::sqrt(1.0f - 0.36f - 0.25f)},
+        { 0.3f, -0.7f, std::sqrt(1.0f - 0.09f - 0.49f)},
+        { 0.4f,  0.4f, std::sqrt(1.0f - 0.16f - 0.16f)},
+    };
+    for (const auto &tn : testNormals) {
+        float sx = 0.0f, sy = 0.0f, dx = 0.0f, dy = 0.0f, dz = 0.0f;
+        planBEncodeSEUSSpheremap(tn[0], tn[1], tn[2], sx, sy);
+        assert(sx >= 0.0f && sx <= 1.0f && sy >= 0.0f && sy <= 1.0f);
+        planBDecodeSEUSSpheremap(sx, sy, dx, dy, dz);
+        assert(std::fabs(dx - tn[0]) < 1e-4f);
+        assert(std::fabs(dy - tn[1]) < 1e-4f);
+        assert(std::fabs(dz - tn[2]) < 1e-4f);
+    }
+    float sx0 = 0.0f, sy0 = 0.0f;
+    planBEncodeSEUSSpheremap(0.0f, 0.0f, 0.0f, sx0, sy0);
+    assert(std::fabs(sx0 - 0.5f) < 1e-5f && std::fabs(sy0 - 0.5f) < 1e-5f);
+
+    // 12. Phase 2B: octahedral encoding bounds and pole sanity.
+    float ox = 0.0f, oy = 0.0f;
+    planBEncodeOctahedral(0.0f, 0.0f, 1.0f, ox, oy);
+    assert(std::fabs(ox - 0.5f) < 1e-5f && std::fabs(oy - 0.5f) < 1e-5f);
+    planBEncodeOctahedral(0.0f, 0.0f, -1.0f, ox, oy);
+    assert(ox >= 0.0f && ox <= 1.0f && oy >= 0.0f && oy <= 1.0f);
+    assert(std::fabs(ox - 1.0f) < 1e-5f && std::fabs(oy - 1.0f) < 1e-5f);
+    planBEncodeOctahedral(0.0f, 0.0f, 0.0f, ox, oy);
+    assert(std::fabs(ox - 0.5f) < 1e-5f && std::fabs(oy - 0.5f) < 1e-5f);
+    planBEncodeOctahedral(-0.6f, 0.5f, -0.6245f, ox, oy);
+    assert(ox >= 0.0f && ox <= 1.0f && oy >= 0.0f && oy <= 1.0f);
+
     std::printf("PLANB_MATH_TESTS_PASS\n");
     return 0;
 }

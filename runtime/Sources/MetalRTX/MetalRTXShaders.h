@@ -989,6 +989,25 @@ fragment float4 mrtx_depth_copy_fs(
     return float4(d, d, d, 1.0);
 }
 
+// Phase 2B Plan B hardware depth merge: Depth32Float out = min(planBDepth, worldDepth)
+// so sky stays at 1.0 and entities/mobs keep their depth from worldDepth.
+struct PlanBDepthMergeOut {
+    float depth [[depth(any)]];
+};
+
+fragment PlanBDepthMergeOut mrtx_planb_depth_hw_merge_fs(
+    FullscreenOut in [[stage_in]],
+    depth2d<float> planBDepthTex [[texture(0)]],
+    depth2d<float> worldDepthTex [[texture(1)]],
+    sampler depthSamp [[sampler(1)]]
+) {
+    float dPlanB = planBDepthTex.sample(depthSamp, in.uv);
+    float dWorld = worldDepthTex.sample(depthSamp, in.uv);
+    PlanBDepthMergeOut out;
+    out.depth = min(dPlanB, dWorld);
+    return out;
+}
+
 // colortex1 generator: .xyz = view-space normal reconstructed from worldDepth,
 // .w = water/transparent mask (1.0 where depthtex0 differs from pre-water depthtex1).
 fragment float4 mrtx_gbuf_normal_water_fs(
@@ -1320,6 +1339,224 @@ fragment float4 planb_renderchunk_fs(
         return float4(clamp(lit, 0.0, 1.0), albedo.a);
     }
     return float4(clamp(albedo.rgb, 0.0, 1.0), albedo.a);
+}
+)MSL";
+
+// Phase 2B internal Plan B 4-MRT G-buffer replay uniforms (32 bytes, 16-byte aligned).
+// Does NOT modify any of the 6 locked public uniform structs (PP=48, Frame=368, Ext=592, Synth=64, Shadow=256, PlanB=64).
+struct alignas(16) PlanBGBufferUniforms {
+    float alphaRef;
+    uint32_t passKind;             // 0=Opaque, 1=AlphaTest/Foliage, 2=Water/Translucent
+    int32_t lightmapChannelsMode;  // 0=rg, 1=gb, 2=ba, 3=a
+    int32_t normalEncodingMode;    // 0=view_01, 1=world_01, 2=octahedral, 3=seus_spheremap
+    float nearPlane;
+    float farPlane;
+    float isDepthReversed;
+    float pad;
+};
+static_assert(sizeof(PlanBGBufferUniforms) == 32, "PlanBGBufferUniforms must stay 32 bytes");
+static_assert(alignof(PlanBGBufferUniforms) == 16, "PlanBGBufferUniforms must be 16-byte aligned");
+
+// Phase 2B dedicated 4-MRT Plan B G-buffer replay shader (runs after MRTX_SynthGBufferPrePass).
+// Replays recorded Standard Bedrock 26.70 RenderChunk draws directly into the active pack's
+// colortex0..3 (RGBA16Float) + dedicated Depth32Float buffer without mutating Bedrock's passes.
+static const char *const kPlanBGBufferMSL = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+
+struct PlanBGBufIn {
+    float4 a_color0    [[attribute(0)]]; // UChar4Normalized @ offset 8
+    float3 a_position  [[attribute(1)]]; // Half4 @ offset 0
+    float2 a_texcoord0 [[attribute(2)]]; // UShort2Normalized @ offset 12
+    float2 a_texcoord1 [[attribute(3)]]; // UShort2Normalized @ offset 16
+};
+
+struct PlanBGBufOut {
+    float4 position    [[position]];
+    float3 v_viewPos;
+    float2 v_texcoord0;
+    float2 v_lightmap;
+    float4 v_color0;
+    float3 v_invViewC0 [[flat]];
+    float3 v_invViewC1 [[flat]];
+    float3 v_invViewC2 [[flat]];
+};
+
+struct PlanBGBufFragOut {
+    float4 outScene    [[color(0)]];
+    float4 outLightmap [[color(1)]];
+    float4 outNormal   [[color(2)]];
+    float4 outMaterial [[color(3)]];
+};
+
+// Verified live iPad A16 pass=3 draw=0 vertex _Global (992 B / 0x3E0, column-major).
+struct PlanBGBufVGlobal {
+    float4 ViewPositionAndTime;   // 0x000
+    float4 RenderChunkFogAlpha;   // 0x010
+    float4 MeshContext;           // 0x020
+    float4x4 u_view;              // 0x030
+    float4 SubPixelOffset;        // 0x070
+    float4 FogColor;              // 0x080
+    float4 FogAndDistanceControl; // 0x090
+    float4 u_prevWorldPosOffset;  // 0x0A0
+    float4x4 u_modelViewProj;     // 0x0B0
+    float4x4 u_modelView;         // 0x0F0
+};
+
+struct PlanBGBufferUniforms {
+    float alphaRef;
+    uint passKind;
+    int lightmapChannelsMode;
+    int normalEncodingMode;
+    float nearPlane;
+    float farPlane;
+    float isDepthReversed;
+    float pad;
+};
+
+static inline float planbLinearDepth(float rawD, float nearZ, float farZ) {
+    float safeNear = max(nearZ, 0.005);
+    float safeFar = max(farZ, safeNear + 1.0);
+    return clamp((safeNear * safeFar) / max(safeFar - rawD * (safeFar - safeNear), 1e-5), safeNear, safeFar);
+}
+
+static inline float2 planbEncodeOctahedral(float3 n) {
+    float sum = abs(n.x) + abs(n.y) + abs(n.z);
+    float3 p = (sum > 1e-6) ? (n / sum) : float3(0.0, 0.0, 1.0);
+    float2 enc = (p.z >= 0.0) ? p.xy : ((1.0 - abs(p.yx)) * select(float2(-1.0), float2(1.0), p.xy >= 0.0));
+    return clamp(enc * 0.5 + 0.5, 0.0, 1.0);
+}
+
+static inline float2 planbEncodeSEUSSpheremap(float3 n) {
+    float p = sqrt(max(n.z * 8.0 + 8.0, 1e-4));
+    return clamp(n.xy / p + 0.5, 0.0, 1.0);
+}
+
+vertex PlanBGBufOut planb_gbuffer_vs(
+    PlanBGBufIn in [[stage_in]],
+    constant PlanBGBufVGlobal &u [[buffer(0)]]
+) {
+    PlanBGBufOut out;
+    float4 localPos = float4(in.a_position, 1.0);
+    out.position = u.u_modelViewProj * localPos;
+    out.v_viewPos = (u.u_modelView * localPos).xyz;
+
+    // Decode bit-15 flagged ushort2Normalized a_texcoord0 with 0xffff wrap guard.
+    out.v_texcoord0 = (in.a_texcoord0 - step(0.5, in.a_texcoord0) * 0.5) * 2.0;
+
+    // Decode a_texcoord1 (blockLight, skyLight) to [0, 1] across ushort2Normalized / int / norm.
+    float2 lm = in.a_texcoord1;
+    float lmMax = max(lm.x, lm.y);
+    if (lmMax > 0.0 && lmMax < 0.002) {
+        lm *= 65535.0;
+    }
+    if (max(lm.x, lm.y) > 1.001) {
+        lm /= 15.0;
+    }
+    out.v_lightmap = clamp(lm, float2(0.0), float2(1.0));
+    out.v_color0 = in.a_color0;
+
+    // Columns of transpose(R) = rows of column-major orthonormal u_view.
+    out.v_invViewC0 = float3(u.u_view[0].x, u.u_view[1].x, u.u_view[2].x);
+    out.v_invViewC1 = float3(u.u_view[0].y, u.u_view[1].y, u.u_view[2].y);
+    out.v_invViewC2 = float3(u.u_view[0].z, u.u_view[1].z, u.u_view[2].z);
+    return out;
+}
+
+fragment PlanBGBufFragOut planb_gbuffer_fs(
+    PlanBGBufOut in [[stage_in]],
+    texture2d<float> s_LightMapTexture [[texture(0)]],
+    texture2d<float> s_MatTexture [[texture(1)]],
+    depth2d<float> worldDepthTex [[texture(2)]],
+    constant PlanBGBufferUniforms &u [[buffer(0)]]
+) {
+    constexpr sampler atlasSamp(mag_filter::nearest, min_filter::nearest, mip_filter::linear, address::clamp_to_edge);
+    float4 matSample = s_MatTexture.sample(atlasSamp, in.v_texcoord0);
+    if (u.alphaRef > 0.0 && matSample.a < u.alphaRef) {
+        discard_fragment();
+    }
+
+    // Preserve entities/mobs/hand rendered in front of terrain by MRTX_SynthGBufferPrePass.
+    if (u.isDepthReversed < 0.5) {
+        uint w = max(worldDepthTex.get_width(), 1u);
+        uint h = max(worldDepthTex.get_height(), 1u);
+        uint2 coord = uint2(min(uint(max(in.position.x, 0.0)), w - 1u),
+                            min(uint(max(in.position.y, 0.0)), h - 1u));
+        float worldD = worldDepthTex.read(coord);
+        if (worldD < 0.99999) {
+            float worldZ = planbLinearDepth(worldD, u.nearPlane, u.farPlane);
+            float fragZ = planbLinearDepth(in.position.z, u.nearPlane, u.farPlane);
+            if (worldZ + 0.20 < fragZ) {
+                discard_fragment();
+            }
+        }
+    }
+
+    // Out0 (colortex0): matches MRTX_SynthGBufferPrePass gamma/sRGB-encoded color space.
+    float3 albedoRGB = clamp(matSample.rgb * in.v_color0.rgb, float3(0.0), float3(4.0));
+    float albedoA = clamp(matSample.a, 0.0, 1.0);
+
+    // Out1 (colortex1): true vertex (blockLight, skyLight) encoded per gbufferContract.lm.
+    float bl = clamp(in.v_lightmap.x, 0.0, 1.0);
+    float sl = clamp(in.v_lightmap.y, 0.0, 1.0);
+    bool isWater = (u.passKind == 2u);
+    float emissive = (!isWater && bl > 0.85) ? clamp((bl - 0.85) / 0.15, 0.0, 1.0) : 0.0;
+
+    float4 lmOut;
+    if (u.lightmapChannelsMode == 1) {
+        lmOut = float4(0.0, bl, sl, 1.0);
+    } else if (u.lightmapChannelsMode == 2) {
+        lmOut = float4(isWater ? 0.8 : 0.0, 0.0, sl, 1.0);
+    } else if (u.lightmapChannelsMode == 3) {
+        lmOut = float4(emissive, bl, isWater ? 1.0 : 0.0, sl);
+    } else {
+        lmOut = float4(bl, sl, emissive, 1.0);
+    }
+
+    // Out2 (colortex2): outward eye-facing view-space normal in Metal top-left window coords.
+    float3 rawViewN = cross(dfdy(in.v_viewPos), dfdx(in.v_viewPos));
+    float vLenSq = dot(rawViewN, rawViewN);
+    float3 safeViewN = (isfinite(vLenSq) && vLenSq > 1e-12)
+        ? (rawViewN * rsqrt(vLenSq))
+        : float3(0.0, 0.0, 1.0);
+    if (dot(safeViewN, -in.v_viewPos) < 0.0) {
+        safeViewN = -safeViewN;
+    }
+
+    float3 rawWorldN = in.v_invViewC0 * safeViewN.x +
+                       in.v_invViewC1 * safeViewN.y +
+                       in.v_invViewC2 * safeViewN.z;
+    float wLenSq = dot(rawWorldN, rawWorldN);
+    float3 safeWorldN = (isfinite(wLenSq) && wLenSq > 1e-12)
+        ? (rawWorldN * rsqrt(wLenSq))
+        : float3(0.0, 1.0, 0.0);
+
+    float4 normOut;
+    if (u.normalEncodingMode == 3) {
+        float2 sp = planbEncodeSEUSSpheremap(safeViewN);
+        normOut = float4(sp.x, sp.y, bl, 1.0);
+    } else if (u.normalEncodingMode == 2) {
+        float2 oct = planbEncodeOctahedral(safeWorldN);
+        normOut = float4(oct.x, oct.y, bl, 1.0);
+    } else if (u.normalEncodingMode == 1) {
+        normOut = float4(safeWorldN * 0.5 + 0.5, 1.0);
+    } else {
+        normOut = float4(safeViewN * 0.5 + 0.5, 1.0);
+    }
+
+    // Out3 (colortex3): 1=terrain, 2=foliage/alpha-test, 6=water (matching mrtx_vv_gbuffer_bridge_frag).
+    float matId = isWater ? 6.0 : ((u.passKind == 1u) ? 2.0 : 1.0);
+    float smoothness = isWater ? 0.8 : ((emissive > 0.1) ? 0.25 : 0.0);
+    float matGreen = isWater ? sl : 0.0;
+    float matIdNorm = (matId + 0.1) / 255.0;
+    float4 matOut = float4(smoothness, matGreen, matIdNorm, 1.0);
+
+    PlanBGBufFragOut out;
+    out.outScene = float4(albedoRGB, albedoA);
+    out.outLightmap = lmOut;
+    out.outNormal = normOut;
+    out.outMaterial = matOut;
+    return out;
 }
 )MSL";
 

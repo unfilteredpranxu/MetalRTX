@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 2A — Live Plan B Camera Matrices & View-Space Sun into FrameUniforms (DONE ✅)
-- **Last updated:** 2026-12-25 (Prompt 045)
+- **Active phase:** Phase 2B — Dedicated 4-MRT Plan B G-Buffer Replay Pass (`MRTX_PlanBGBufferPass`) (DONE — local commit, awaiting audit)
+- **Last updated:** 2026-12-25 (Prompt 046)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -562,6 +562,17 @@
 - [x] Added `runtime/tests/test_planb_math.cpp` (double/float inverse, large chunk translation recovery, Metal→GL NDC Z & `near`/`far`, reverse-Z, live A16 values & infinite-far fallback, identity view, NaN/Inf/singular/non-orthonormal/bad-proj rejections).
 - [x] Verification PASS: `test_planb_classifier` (`PLANB_CLASSIFIER_TESTS_PASS`), `test_planb_math` (`PLANB_MATH_TESTS_PASS`, both `g++` & `clang++ -std=c++17 -Wall -Wextra -Werror`), ABI `PP=48 Frame=368 Ext=592 Synth=64 Shadow=256 PlanB=64`, `studio/tests` `Ran 22 tests in 0.038s — OK (skipped=19)`, compile-order + delimiter balance + `id<MTLRenderPipelineReflection>` 0 matches + `git diff --check` clean.
 - [x] Handoff log `docs/agent_logs/2026-12-25_045_antigravity_planb_phase2a_live_matrices.md`.
+
+### Prompt 046 — Plan B Phase 2B: Dedicated 4-MRT G-Buffer Replay Pass (`MRTX_PlanBGBufferPass`)
+
+- [x] Audited `MRTX_SynthGBufferPrePass`, `MRTXPackManager.mm` (`colortex0..3` `RGBA16Float` at `renderW x renderH`), `gbufferContract` encodings, gamma/sRGB `colortex0` color space, depth wiring (`depthtex0` `Depth32Float_Stencil8`/`Depth32Float`, `depthtex1` `R32Float`), and pass order; confirmed live RenderChunk attribute layout (`attr[0]=a_color0 f9@8`, `attr[1]=a_position f27@0`, `attr[2]=a_texcoord0 f19@12`, `attr[3]=a_texcoord1 f19@16`, stride 20, bufferIndex 1).
+- [x] Fixed pre-existing bug where `normalEncodingModeFromString` omitted `"seus_spheremap"` -> `3` and `SEUS-Renewed` `normMode=3` override only fired under `useVVBridge`.
+- [x] `runtime/Sources/MetalRTX/MetalRTXPlanBMath.h`: added pure C++17 helpers (`planBClassifyPassKind`, `planBDecodeLightmapUV`, `planBOrientViewNormal`, `planBEncodeOctahedral`, `planBEncodeSEUSSpheremap`, `planBDecodeSEUSSpheremap`).
+- [x] `runtime/Sources/MetalRTX/MetalRTXShaders.h`: added `PlanBDepthMergeOut` + `mrtx_planb_depth_hw_merge_fs` (`[[depth(any)]]`), internal 32 B `PlanBGBufferUniforms` (`static_assert` size=32, align=16; 6 locked public ABIs untouched), and standalone `kPlanBGBufferMSL` (`planb_gbuffer_vs` / `planb_gbuffer_fs` with entity/mob/hand protection via `worldDepthTex.read`).
+- [x] `runtime/Sources/MetalRTX/MetalRTX.mm`: added `MRTX_PlanBGBufferPass` resources (`planBDepthMergePSO`, `planBDepthWriteState`, `planBDepthMergeState`, `planBDepthTex`, `planBSyncedDepthTex`), passive `PlanBRecordedDraw` recording (cap `4096`, `fragTex1 != nil`, `skippedNoTex`), `planBEnsureGBufferPSO`, `encodePlanBGBufferReplay` (4-MRT `Load` + `D32F` `Clear(1.0)`, Opaque/AlphaTest `alphaRef=0.5`, `depthtex1` copy via `depthCopyPSO`, Water `alphaRef=0.05` overwrite, `min(planBDepth, worldDepth)` merge into `planBSyncedDepthTex` bound as `depthtex0`), `setCullMode:`/`setFrontFacingWinding:` swizzles, full `g_planBInDrawHook` guards, cleanup on `isWorldStart`/mode switch/non-pack exits, and throttled `PLANB_GBUF` telemetry.
+- [x] `runtime/tests/test_planb_math.cpp`: added unit tests for pass-kind classification, lightmap UV decode, view-normal orientation, SEUS spheremap round-trip, and octahedral bounds.
+- [x] Verification PASS: `test_planb_classifier` (`PLANB_CLASSIFIER_TESTS_PASS`), `test_planb_math` (`PLANB_MATH_TESTS_PASS`, `g++` & `clang++ -std=c++17 -Wall -Wextra -Werror`), ABI `PP=48 Frame=368 Ext=592 Synth=64 Shadow=256 PlanB=64 PlanBGBuf=32`, `studio/tests` `Ran 22 tests in 0.038s — OK (skipped=19)`, delimiter balance + compile-order (18/18) + ARC prop + shader symbol checks OK, `id<MTLRenderPipelineReflection>` 0 matches, `git diff --check` clean.
+- [x] Handoff log `docs/agent_logs/2026-12-25_046_antigravity_planb_phase2b_mrt_gbuffer.md` (committed locally on `plan-b-gbuffers`, not pushed).
 
 ## Exact Next Step
 

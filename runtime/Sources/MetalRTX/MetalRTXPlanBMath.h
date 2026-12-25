@@ -282,4 +282,87 @@ static inline bool planBExtractLiveCamera(const float *vertBuf0Floats,
     return true;
 }
 
+// Deterministic Plan B RenderChunk pass-kind classifier:
+//   0 = Opaque, 1 = AlphaTest / Foliage (worldPassIndex == 3), 2 = Water / Translucent (blendingEnabled).
+static inline uint8_t planBClassifyPassKind(bool blendingEnabled, uint32_t worldPassIndex) {
+    if (blendingEnabled) return 2;
+    if (worldPassIndex == 3u) return 1;
+    return 0;
+}
+
+// Decode Bedrock Standard RenderChunk a_texcoord1 (blockLight, skyLight) to [0, 1].
+// Supports ushort2Normalized (0..15 / 65535.0), integer (0..15), and normalized [0, 1].
+static inline void planBDecodeLightmapUV(float rawU, float rawV, float &outBL, float &outSL) {
+    float u = std::isfinite(rawU) ? rawU : 0.0f;
+    float v = std::isfinite(rawV) ? rawV : 0.0f;
+    const float lmMax = std::max(u, v);
+    if (lmMax > 0.0f && lmMax < 0.002f) {
+        u *= 65535.0f;
+        v *= 65535.0f;
+    }
+    if (std::max(u, v) > 1.001f) {
+        u /= 15.0f;
+        v /= 15.0f;
+    }
+    outBL = std::clamp(u, 0.0f, 1.0f);
+    outSL = std::clamp(v, 0.0f, 1.0f);
+}
+
+// Guard and orient a view-space geometric normal toward the camera (-viewPos).
+static inline void planBOrientViewNormal(const float rawN[3], const float viewPos[3], float outN[3]) {
+    const float lenSq = rawN[0] * rawN[0] + rawN[1] * rawN[1] + rawN[2] * rawN[2];
+    if (!std::isfinite(lenSq) || lenSq <= 1e-12f) {
+        outN[0] = 0.0f;
+        outN[1] = 0.0f;
+        outN[2] = 1.0f;
+        return;
+    }
+    const float inv = 1.0f / std::sqrt(lenSq);
+    float nx = rawN[0] * inv;
+    float ny = rawN[1] * inv;
+    float nz = rawN[2] * inv;
+    const float eyeDot = nx * (-viewPos[0]) + ny * (-viewPos[1]) + nz * (-viewPos[2]);
+    if (eyeDot < 0.0f) {
+        nx = -nx;
+        ny = -ny;
+        nz = -nz;
+    }
+    outN[0] = nx;
+    outN[1] = ny;
+    outN[2] = nz;
+}
+
+// Mirrors mrtxEncodeOctahedral in MetalRTXShaders.h.
+static inline void planBEncodeOctahedral(float nx, float ny, float nz, float &ox, float &oy) {
+    const float sum = std::fabs(nx) + std::fabs(ny) + std::fabs(nz);
+    const float px = (sum > 1e-6f) ? (nx / sum) : 0.0f;
+    const float py = (sum > 1e-6f) ? (ny / sum) : 0.0f;
+    const float pz = (sum > 1e-6f) ? (nz / sum) : 1.0f;
+    float ex = px;
+    float ey = py;
+    if (pz < 0.0f) {
+        ex = (1.0f - std::fabs(py)) * ((px >= 0.0f) ? 1.0f : -1.0f);
+        ey = (1.0f - std::fabs(px)) * ((py >= 0.0f) ? 1.0f : -1.0f);
+    }
+    ox = std::clamp(ex * 0.5f + 0.5f, 0.0f, 1.0f);
+    oy = std::clamp(ey * 0.5f + 0.5f, 0.0f, 1.0f);
+}
+
+// Mirrors mrtxEncodeSEUSSpheremap in MetalRTXShaders.h (matches SEUS-Renewed Common.inc DecodeNormal).
+static inline void planBEncodeSEUSSpheremap(float nx, float ny, float nz, float &sx, float &sy) {
+    const float p = std::sqrt(std::max(nz * 8.0f + 8.0f, 1e-4f));
+    sx = std::clamp(nx / p + 0.5f, 0.0f, 1.0f);
+    sy = std::clamp(ny / p + 0.5f, 0.0f, 1.0f);
+}
+
+static inline void planBDecodeSEUSSpheremap(float sx, float sy, float &nx, float &ny, float &nz) {
+    const float fx = sx * 4.0f - 2.0f;
+    const float fy = sy * 4.0f - 2.0f;
+    const float f = fx * fx + fy * fy;
+    const float g = std::sqrt(std::max(1.0f - f * 0.25f, 0.0f));
+    nx = fx * g;
+    ny = fy * g;
+    nz = 1.0f - f * 0.5f;
+}
+
 #endif /* METALRTX_PLANB_MATH_H */
