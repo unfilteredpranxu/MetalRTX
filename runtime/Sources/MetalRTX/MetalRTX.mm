@@ -184,6 +184,9 @@ struct PlanBRecordedDraw {
 std::atomic<bool> &planBHasActivePack();
 std::atomic<bool> &planBInWorld();
 std::atomic<uint32_t> &planBWorldPassIndex();
+std::atomic<uint64_t> &planBHookedDraws();
+std::atomic<uint64_t> &planBSkippedDraws();
+std::atomic<uint32_t> &planBLastFrameHookedDraws();
 void planBClearRecordedDraws();
 std::vector<PlanBRecordedDraw> planBTakeRecordedDraws(uint32_t *outSkippedNoTex);
 void planBMaybeEmitGBufTelemetry(bool enabled,
@@ -440,7 +443,7 @@ struct ActiveWorldFrame {
     float liveLightColor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     MTLPixelFormat colorFormat = MTLPixelFormatBGRA8Unorm;
     MTLPixelFormat depthFormat = MTLPixelFormatDepth32Float_Stencil8;
-    MetalRTXSettingsSnapshot settings = {YES, 0.35f, 0.35f, 1.05f, 0.20f, 1.0f, YES, NO, 0, 0, 1.00f, YES, NO, 0, NO, 0, NO};
+    MetalRTXSettingsSnapshot settings = {YES, 0.35f, 0.35f, 1.05f, 0.20f, 1.0f, YES, NO, 0, 0, 1.00f, YES, NO, 0, NO, 0, NO, 0};
 };
 
 struct LiveEnvTracker {

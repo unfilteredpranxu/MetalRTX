@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Gate 1B — `depth2d::sample()` Fix + CI MSL Check + Unified `metalrtx_full_report.txt` Logger (DONE — pushed on `universal-gbuffers`)
-- **Last updated:** 2026-12-25 (Prompt 056)
+- **Active phase:** Gate 1B — `depth2d::sample()` Fix + CI MSL Check + Unified `metalrtx_full_report.txt` Logger + CI Forward-Decl Fix (DONE — pushed on `universal-gbuffers`)
+- **Last updated:** 2026-12-25 (Prompt 057)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -694,6 +694,13 @@
 - [x] Logged `[STARTUP] kPostProcessMSL compile: OK` + core PSO health table, expanded `[PACK]` breakdown with `Geometry/Shadow Passes` (`vs`, `fs`, `mrt`, `formats`, `fc63`, `outputs`, `status`), added `MetalRTXNotifySettingsChanged(const char *reason)` on toggle/pack/profile changes (`MetalRTXMenu.h/.mm`), added `[SNAPSHOT reason=...]` block, and factored `attachProbeReadbackHandler(...)` so `gbufDebugView != 0` early-return frames also probe `gbuf_debug`.
 - [x] Verification PASS: `kPostProcessMSL` extracted (46626 bytes) + zero `depth2d::sample()` swizzles, `ABI OK: PP=48 Frame=368 Ext=592 Synth=64 Shadow=256`, `PLANB_CLASSIFIER_TESTS_PASS` (×2), `PLANB_MATH_TESTS_PASS` (×2), 8/8 `runtime/Sources/MetalRTX/` files balanced + zero `id<MTLRenderPipelineReflection>` + zero unqualified `id<...> *`, CI YAML valid, `python3 -m unittest discover -s studio/tests -v` (`Ran 32 tests in 98.733s — OK`), `git diff --check` clean.
 - [x] Handoff log `docs/agent_logs/2026-12-25_056_gemini-helium-high_gate1b_depth_msl_ci_and_unified_logger.md`.
+
+### Prompt 057 — CI Compile Fix (`MetalRTX.mm` Forward Decls + `gbufDebugView` Init)
+
+- [x] Added forward declarations for `planBHookedDraws()`, `planBSkippedDraws()`, and `planBLastFrameHookedDraws()` matching their exact definitions (`lines 5155, 5156, 5159`) in `runtime/Sources/MetalRTX/MetalRTX.mm`.
+- [x] Added explicit `0` initializer for `gbufDebugView` in `ActiveWorldFrame::settings` (`MetalRTX.mm:443`) to clear `-Wmissing-field-initializers`.
+- [x] Verified `git diff --check` and ObjC++ brace/paren/bracket balance on `MetalRTX.mm`.
+- [x] Handoff log `docs/agent_logs/2026-12-25_057_gemini-helium-medium_fix_metalrtx_ci_decls.md`.
 
 ## Exact Next Step
 
