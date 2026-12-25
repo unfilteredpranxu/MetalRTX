@@ -473,6 +473,13 @@
 - [x] Verification PASS: C++17 ABI check (`ABI_CHECK_PASS`), `22/22` unit tests OK, static Obj-C++ UI audit PASS (balanced delimiters, `@implementation`/`@end`, all `@selector` targets defined, `safeAreaInsets` + `guiScale` relayout paths, zero placeholder/TODO controls).
 - [x] Handoff log `docs/agent_logs/2026-12-25_035_sodium_iris_hud_redesign.md`.
 
+### Prompt 036 — HUD Touch Passthrough Fix
+
+- [x] Root cause: full-screen `MRTXOverlayRootView` was added on top of Minecraft's key window with `userInteractionEnabled = YES` and no `hitTest:withEvent:` override, so it swallowed every touch even while the menu panel was hidden.
+- [x] Added strict `hitTest:withEvent:` passthrough on `MRTXOverlayRootView`: closed menu returns `nil` everywhere except inside the floating `MRTX` pill button; open menu hits panel, pill, and full-screen backdrop only.
+- [x] Added dimming backdrop view with tap-to-close; `backdrop.hidden = YES` and `backdrop.userInteractionEnabled = NO` whenever closed, and kept overlay out of `makeKeyAndVisible`/key-window stealing.
+- [x] Verification PASS: static Obj-C++ UI audit PASS (`hitTest_passthrough=true`, `backdrop_closed_gating=true`, `makeKeyAndVisible=0`, all selectors defined, balanced delimiters), `python3 -m unittest discover -s studio/tests -v` **22/22 OK**.
+
 ## Exact Next Step
 
 **Build `MetalRTX v0.8.0` (after merging branch `metalrtx_v08_upgrade` into `main` & pushing when ready) and test Hero Pack `SEUS-Renewed-v1.0.1` on iPad A16:**

@@ -241,9 +241,57 @@ static void mutateSettings(dispatch_block_t block) {
 @property (nonatomic, copy) dispatch_block_t layoutCallback;
 @property (nonatomic, assign) CGSize lastNotifiedSize;
 @property (nonatomic, assign) UIEdgeInsets lastNotifiedInsets;
+@property (nonatomic, weak) UIView *pillButton;
+@property (nonatomic, weak) UIView *panelView;
+@property (nonatomic, weak) UIView *backdropView;
 @end
 
 @implementation MRTXOverlayRootView
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.hidden || self.alpha <= 0.01 || !self.userInteractionEnabled) return nil;
+    UIView *panel = self.panelView;
+    UIView *pill = self.pillButton;
+    UIView *backdrop = self.backdropView;
+    BOOL menuOpen = (panel != nil && !panel.hidden);
+
+    if (!menuOpen) {
+        if (backdrop) {
+            backdrop.hidden = YES;
+            backdrop.userInteractionEnabled = NO;
+        }
+        if (!pill || pill.hidden) return nil;
+        CGPoint inPill = [pill convertPoint:point fromView:self];
+        if ([pill pointInside:inPill withEvent:event]) {
+            UIView *hit = [pill hitTest:inPill withEvent:event];
+            return hit ?: pill;
+        }
+        return nil;
+    }
+
+    if (panel) {
+        CGPoint inPanel = [panel convertPoint:point fromView:self];
+        if ([panel pointInside:inPanel withEvent:event]) {
+            UIView *hit = [panel hitTest:inPanel withEvent:event];
+            if (hit) return hit;
+        }
+    }
+    if (pill && !pill.hidden) {
+        CGPoint inPill = [pill convertPoint:point fromView:self];
+        if ([pill pointInside:inPill withEvent:event]) {
+            UIView *hit = [pill hitTest:inPill withEvent:event];
+            return hit ?: pill;
+        }
+    }
+    if (backdrop && !backdrop.hidden && backdrop.userInteractionEnabled) {
+        CGPoint inBackdrop = [backdrop convertPoint:point fromView:self];
+        if ([backdrop pointInside:inBackdrop withEvent:event]) {
+            UIView *hit = [backdrop hitTest:inBackdrop withEvent:event];
+            return hit ?: backdrop;
+        }
+    }
+    return nil;
+}
+
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGSize sz = self.bounds.size;
@@ -301,6 +349,7 @@ typedef NS_ENUM(NSInteger, MRTXControlKind) {
 @property (nonatomic, assign) CGFloat dragStartTrailing;
 
 @property (nonatomic, weak) UIView *panelView;
+@property (nonatomic, weak) UIView *backdropView;
 @property (nonatomic, weak) NSLayoutConstraint *panelWidthConstraint;
 @property (nonatomic, weak) NSLayoutConstraint *panelHeightConstraint;
 @property (nonatomic, weak) UITextField *searchField;
@@ -1715,12 +1764,31 @@ typedef NS_ENUM(NSInteger, MRTXControlKind) {
     if (!panel) return;
     BOOL willShow = panel.hidden;
     panel.hidden = !panel.hidden;
+    UIView *backdrop = self.backdropView;
+    if (backdrop) {
+        backdrop.hidden = !willShow;
+        backdrop.userInteractionEnabled = willShow;
+    }
     if (willShow) {
         [self updateMetricsForSafeSize:[self currentSafeSize]];
         [self applyMetricConstraints];
         [self clampPillPosition];
         [self rebuildPanelContent];
+    } else if (self.searchField) {
+        [self.searchField resignFirstResponder];
     }
+}
+
+- (void)onBackdropTapped:(UITapGestureRecognizer *)sender {
+    UIView *panel = self.panelView;
+    if (!panel || panel.hidden) return;
+    panel.hidden = YES;
+    UIView *backdrop = self.backdropView;
+    if (backdrop) {
+        backdrop.hidden = YES;
+        backdrop.userInteractionEnabled = NO;
+    }
+    if (self.searchField) [self.searchField resignFirstResponder];
 }
 
 - (void)syncPackRecommendedExposure:(float)expVal softTonemap:(BOOL)tm {
@@ -1791,6 +1859,25 @@ typedef NS_ENUM(NSInteger, MRTXControlKind) {
     [window layoutIfNeeded];
     [self updateMetricsForSafeSize:[self currentSafeSize]];
 
+    UIView *backdrop = [[UIView alloc] init];
+    backdrop.translatesAutoresizingMaskIntoConstraints = NO;
+    backdrop.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.22];
+    backdrop.hidden = YES;
+    backdrop.userInteractionEnabled = NO;
+    backdrop.accessibilityLabel = @"MetalRTX backdrop";
+    UITapGestureRecognizer *backdropTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onBackdropTapped:)];
+    backdropTap.numberOfTapsRequired = 1;
+    [backdrop addGestureRecognizer:backdropTap];
+    [root addSubview:backdrop];
+    self.backdropView = backdrop;
+    root.backdropView = backdrop;
+    [NSLayoutConstraint activateConstraints:@[
+        [backdrop.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
+        [backdrop.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
+        [backdrop.topAnchor constraintEqualToAnchor:root.topAnchor],
+        [backdrop.bottomAnchor constraintEqualToAnchor:root.bottomAnchor]
+    ]];
+
     CGFloat s = self.uiScale;
     CGFloat pillFont = MAX(10.0, 11.5 * s);
     UIButton *pill = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -1822,6 +1909,7 @@ typedef NS_ENUM(NSInteger, MRTXControlKind) {
     [pill addSubview:dot];
     [pill addSubview:pillLbl];
     [root addSubview:pill];
+    root.pillButton = pill;
     self.pillButton = pill;
     self.pillDotView = dot;
     self.pillFpsLabel = pillLbl;
@@ -1851,6 +1939,7 @@ typedef NS_ENUM(NSInteger, MRTXControlKind) {
     panel.layer.shadowOffset = CGSizeMake(0.0, 4.0);
     panel.layer.zPosition = 10000.0;
     [root addSubview:panel];
+    root.panelView = panel;
     self.panelView = panel;
 
     UILayoutGuide *safe = window.safeAreaLayoutGuide;
