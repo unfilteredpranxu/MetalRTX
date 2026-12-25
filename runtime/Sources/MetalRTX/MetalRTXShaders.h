@@ -1252,9 +1252,9 @@ vertex PlanBRenderChunkOut planb_renderchunk_vs(
     out.v_worldPos = invViewRot * viewPos;
 
     // Bedrock 26.70 packs a per-vertex flag in bit 15 (0x8000 / +0.5) of
-    // ushort2Normalized a_texcoord0. Decode BEFORE rasterizer interpolation so
-    // quads spanning flagged/unflagged vertices sample the exact 1/64 atlas tile.
-    out.v_texcoord0 = fract(in.a_texcoord0 * 2.0);
+    // ushort2Normalized a_texcoord0. Decode BEFORE rasterizer interpolation using
+    // step() instead of fract() so 0xffff (1.0) stays at 1.0 without wrapping to 0.0.
+    out.v_texcoord0 = (in.a_texcoord0 - step(0.5, in.a_texcoord0) * 0.5) * 2.0;
 
     // Lightmap UV (a_texcoord1): live pass=3 vertices carry raw uint16 0..15.
     // Handle ushort2Normalized (0..15/65535), unnormalized (0..15), and 0..1.
