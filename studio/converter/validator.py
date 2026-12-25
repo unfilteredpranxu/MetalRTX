@@ -31,6 +31,8 @@ from .contract import (
     SUPPORTED_PIXEL_FORMATS,
     SUPPORTED_VERTEX_LAYOUTS,
     UNIVERSAL_FORMAT_VERSION,
+    VERT_BEDROCK_GLOBAL_BUFFER_SLOT,
+    VERT_STREAM_BUFFER_SLOT,
 )
 
 
@@ -436,6 +438,9 @@ def validate_mclpack(pack_dir: str | Path) -> ValidationResult:
     for p in passes:
         sf = p.get("shader_file")
         frag_fn = p.get("fragment_function")
+        vert_fn = p.get("vertex_function") or "mrtx_fullscreen_vs"
+        pass_stage = str(p.get("stage") or "")
+        is_geom_pass = (pass_stage in ("shadow", "gbuffers")) or (vert_fn != "mrtx_fullscreen_vs")
         pass_name = p.get("name", "?")
         inputs = p.get("inputs", [])
         if not isinstance(sf, str) or not (root / sf).is_file():
@@ -459,7 +464,10 @@ def validate_mclpack(pack_dir: str | Path) -> ValidationResult:
             _check_balanced_directives(clean_msl, sf, errors)
             _validate_uniforms_struct(clean_msl, sf, errors)
 
-            if not re.search(r"\bvertex\s+FullscreenOut\s+mrtx_fullscreen_vs\s*\(", clean_msl):
+            if is_geom_pass:
+                if not re.search(rf"\bvertex\s+[A-Za-z_][A-Za-z0-9_]*\s+{re.escape(vert_fn)}\s*\(", clean_msl):
+                    errors.append(f"{sf}: missing geometry vertex entry point '{vert_fn}'.")
+            elif not re.search(r"\bvertex\s+FullscreenOut\s+mrtx_fullscreen_vs\s*\(", clean_msl):
                 errors.append(f"{sf}: missing vertex entry point 'mrtx_fullscreen_vs'.")
 
             for pat, msg in FORBIDDEN_MSL_PATTERNS:
@@ -474,37 +482,97 @@ def validate_mclpack(pack_dir: str | Path) -> ValidationResult:
         if not isinstance(frag_fn, str) or not frag_fn:
             continue
 
-        fm = re.search(
-            rf"\bfragment\s+(float4|{re.escape(MRTX_MRT_STRUCT_NAME)})\s+{re.escape(frag_fn)}\s*\((.*?)\)\s*\{{",
-            clean_msl,
-            re.DOTALL,
-        )
-        if not fm:
-            errors.append(
-                f"{sf}: pass '{pass_name}' missing fragment entry point "
-                f"'fragment (float4|{MRTX_MRT_STRUCT_NAME}) {frag_fn}(...)'."
+        if is_geom_pass:
+            vm = re.search(
+                rf"\bvertex\s+([A-Za-z_][A-Za-z0-9_]*)\s+{re.escape(vert_fn)}\s*\((.*?)\)\s*\{{",
+                clean_msl,
+                re.DOTALL,
             )
-            continue
-
-        ret_kind = fm.group(1)
-        sig = fm.group(2)
-        if ret_kind == MRTX_MRT_STRUCT_NAME:
-            if p.get("is_final") is True:
-                errors.append(
-                    f"{sf}: final pass '{pass_name}' must return float4, not '{MRTX_MRT_STRUCT_NAME}'."
-                )
-            mrt_m = re.search(rf"\bstruct\s+{re.escape(MRTX_MRT_STRUCT_NAME)}\s*\{{(.*?)\}}\s*;", clean_msl, re.DOTALL)
-            if not mrt_m:
-                errors.append(f"{sf}: pass '{pass_name}' returns '{MRTX_MRT_STRUCT_NAME}' without defining the struct.")
+            vout_struct_name = ""
+            if not vm:
+                errors.append(f"{sf}: pass '{pass_name}' missing vertex entry point '{vert_fn}'.")
             else:
-                color_slots = [int(s) for s in re.findall(r"\[\[color\((\d+)\)\]\]", mrt_m.group(1))]
-                if not color_slots:
-                    errors.append(f"{sf}: struct {MRTX_MRT_STRUCT_NAME} has no [[color(N)]] outputs.")
-                elif any(sl >= MAX_METAL_COLOR_ATTACHMENTS for sl in color_slots):
+                vout_struct_name = vm.group(1)
+                vsig = vm.group(2)
+                if f"MRTXRenderChunkVGlobal" not in vsig or f"[[buffer({VERT_BEDROCK_GLOBAL_BUFFER_SLOT})]]" not in vsig:
                     errors.append(
-                        f"{sf}: struct {MRTX_MRT_STRUCT_NAME} contains color slot >= {MAX_METAL_COLOR_ATTACHMENTS}."
+                        f"{sf}: pass '{pass_name}' vertex entry missing MRTXRenderChunkVGlobal [[buffer({VERT_BEDROCK_GLOBAL_BUFFER_SLOT})]]."
                     )
-        _check_fragment_safety(clean_msl, sig, fm.end() - 1, sf, pass_name, errors)
+                for bslot_s in re.findall(r"\[\[buffer\((\d+)\)\]\]", vsig):
+                    if int(bslot_s) == VERT_STREAM_BUFFER_SLOT:
+                        errors.append(
+                            f"{sf}: pass '{pass_name}' vertex buffer binding collides with Bedrock vertex stream [[buffer({VERT_STREAM_BUFFER_SLOT})]]."
+                        )
+
+            fm = re.search(
+                rf"\bfragment\s+([A-Za-z_][A-Za-z0-9_]*)\s+{re.escape(frag_fn)}\s*\((.*?)\)\s*\{{",
+                clean_msl,
+                re.DOTALL,
+            )
+            if not fm:
+                errors.append(
+                    f"{sf}: pass '{pass_name}' missing geometry fragment entry point '{frag_fn}'."
+                )
+                continue
+            sig = fm.group(2)
+            # Verify every fragment [[user(locnN)]] input exists in vertex output with matching type.
+            fin_m = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s+[A-Za-z_][A-Za-z0-9_]*\s*\[\[stage_in\]\]", sig)
+            if fin_m and vout_struct_name:
+                fin_struct_m = re.search(rf"\bstruct\s+{re.escape(fin_m.group(1))}\s*\{{(.*?)\}}\s*;", clean_msl, re.DOTALL)
+                vout_struct_m = re.search(rf"\bstruct\s+{re.escape(vout_struct_name)}\s*\{{(.*?)\}}\s*;", clean_msl, re.DOTALL)
+                if fin_struct_m and vout_struct_m:
+                    v_locs = {
+                        int(loc): typ
+                        for typ, loc in re.findall(
+                            r"\b(float[234]?|int[234]?|uint[234]?|half[234]?)\s+[A-Za-z_][A-Za-z0-9_]*\s*\[\[user\(locn(\d+)\)",
+                            vout_struct_m.group(1),
+                        )
+                    }
+                    for typ, loc_s in re.findall(
+                        r"\b(float[234]?|int[234]?|uint[234]?|half[234]?)\s+[A-Za-z_][A-Za-z0-9_]*\s*\[\[user\(locn(\d+)\)",
+                        fin_struct_m.group(1),
+                    ):
+                        loc = int(loc_s)
+                        if loc not in v_locs:
+                            errors.append(
+                                f"{sf}: pass '{pass_name}' fragment locn{loc} missing from vertex output '{vout_struct_name}'."
+                            )
+                        elif v_locs[loc] != typ:
+                            errors.append(
+                                f"{sf}: pass '{pass_name}' locn{loc} type mismatch (vert '{v_locs[loc]}' vs frag '{typ}')."
+                            )
+        else:
+            fm = re.search(
+                rf"\bfragment\s+(float4|{re.escape(MRTX_MRT_STRUCT_NAME)})\s+{re.escape(frag_fn)}\s*\((.*?)\)\s*\{{",
+                clean_msl,
+                re.DOTALL,
+            )
+            if not fm:
+                errors.append(
+                    f"{sf}: pass '{pass_name}' missing fragment entry point "
+                    f"'fragment (float4|{MRTX_MRT_STRUCT_NAME}) {frag_fn}(...)'."
+                )
+                continue
+
+            ret_kind = fm.group(1)
+            sig = fm.group(2)
+            if ret_kind == MRTX_MRT_STRUCT_NAME:
+                if p.get("is_final") is True:
+                    errors.append(
+                        f"{sf}: final pass '{pass_name}' must return float4, not '{MRTX_MRT_STRUCT_NAME}'."
+                    )
+                mrt_m = re.search(rf"\bstruct\s+{re.escape(MRTX_MRT_STRUCT_NAME)}\s*\{{(.*?)\}}\s*;", clean_msl, re.DOTALL)
+                if not mrt_m:
+                    errors.append(f"{sf}: pass '{pass_name}' returns '{MRTX_MRT_STRUCT_NAME}' without defining the struct.")
+                else:
+                    color_slots = [int(s) for s in re.findall(r"\[\[color\((\d+)\)\]\]", mrt_m.group(1))]
+                    if not color_slots:
+                        errors.append(f"{sf}: struct {MRTX_MRT_STRUCT_NAME} has no [[color(N)]] outputs.")
+                    elif any(sl >= MAX_METAL_COLOR_ATTACHMENTS for sl in color_slots):
+                        errors.append(
+                            f"{sf}: struct {MRTX_MRT_STRUCT_NAME} contains color slot >= {MAX_METAL_COLOR_ATTACHMENTS}."
+                        )
+            _check_fragment_safety(clean_msl, sig, fm.end() - 1, sf, pass_name, errors)
         if f"[[buffer({FRAME_UNIFORMS_BUFFER_SLOT})]]" not in sig:
             errors.append(f"{sf}: pass '{pass_name}' missing MRTXFrameUniforms [[buffer({FRAME_UNIFORMS_BUFFER_SLOT})]].")
 

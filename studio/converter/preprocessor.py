@@ -17,7 +17,13 @@ import posixpath
 import re
 import zipfile
 
-from .contract import DEFERRED_PASS_PREFIXES, PASS_EXECUTION_ORDER
+from .contract import (
+    DEFERRED_PASS_PREFIXES,
+    IRIS_PROGRAM_FALLBACKS,
+    PASS_EXECUTION_ORDER,
+    UNIVERSAL_FALLBACK_TARGETS,
+    UNIVERSAL_GEOMETRY_PASSES,
+)
 
 MAX_ZIP_ENTRIES = 10000
 MAX_ZIP_UNCOMPRESSED_BYTES = 256 * 1024 * 1024  # 256 MiB safety cap
@@ -43,6 +49,7 @@ class DiscoveredPass:
     source_scope: str = "root"  # "world0" | "root"
     vsh_rel_path: str | None = None
     vsh_source: str | None = None
+    source_program: str | None = None  # resolved program stem when inherited via Iris fallback chain
 
 
 @dataclass
@@ -222,7 +229,28 @@ def _collect_dir_stage_files(files: dict[str, str], subdir: str | None) -> tuple
     return fsh, vsh, other_stages
 
 
-def load_pack_contents(input_path: str | Path) -> PackContents:
+def _resolve_program_with_fallback(
+    target_name: str,
+    merged_fsh: dict[str, tuple[str, str]],
+    merged_vsh: dict[str, str],
+) -> tuple[str, str, str, str | None] | None:
+    """Resolve (source_program, fsh_rel, scope, vsh_rel) using Iris program fallback order."""
+    key = target_name.lower()
+    chain = (key, *IRIS_PROGRAM_FALLBACKS.get(key, ()))
+    for cand in chain:
+        if cand in merged_fsh:
+            rel_fsh, scope = merged_fsh[cand]
+            rel_vsh = merged_vsh.get(cand)
+            if rel_vsh is None:
+                for vcand in IRIS_PROGRAM_FALLBACKS.get(cand, ()):
+                    if vcand in merged_vsh:
+                        rel_vsh = merged_vsh[vcand]
+                        break
+            return cand, rel_fsh, scope, rel_vsh
+    return None
+
+
+def load_pack_contents(input_path: str | Path, *, include_geometry: bool = False) -> PackContents:
     """Inspect a Java shader pack (.zip or folder) and discover Overworld passes."""
     path = Path(input_path)
     files, shaders_prefix, warnings = _load_raw_files(path)
@@ -262,6 +290,44 @@ def load_pack_contents(input_path: str | Path) -> PackContents:
     deferred_passes: list[DeferredPass] = []
     seen_supported: set[str] = set()
 
+    if include_geometry:
+        # Discover Iris geometry + shadow stages in execution order with standard fallback inheritance.
+        for gname in UNIVERSAL_GEOMETRY_PASSES:
+            gkey = gname.lower()
+            is_direct = gkey in merged_fsh
+            if not is_direct and gkey not in UNIVERSAL_FALLBACK_TARGETS:
+                continue
+            resolved = _resolve_program_with_fallback(gkey, merged_fsh, merged_vsh)
+            if resolved is None:
+                continue
+            src_prog, rel_fsh, scope, rel_vsh = resolved
+            if rel_vsh is None:
+                deferred_passes.append(
+                    DeferredPass(
+                        name=gname,
+                        rel_path=rel_fsh,
+                        reason=f"Geometry pass '{gname}' has no paired .vsh (source: {src_prog})",
+                    )
+                )
+                seen_supported.add(gkey)
+                continue
+            supported_passes.append(
+                DiscoveredPass(
+                    name=gname,
+                    rel_path=rel_fsh,
+                    raw_source=files[rel_fsh],
+                    source_scope=scope,
+                    vsh_rel_path=rel_vsh,
+                    vsh_source=files[rel_vsh],
+                    source_program=src_prog,
+                )
+            )
+            seen_supported.add(gkey)
+            if src_prog == gkey:
+                seen_supported.add(src_prog)
+            else:
+                seen_supported.add(src_prog)
+
     for pass_name in PASS_EXECUTION_ORDER:
         key = pass_name.lower()
         if key in merged_fsh:
@@ -275,6 +341,7 @@ def load_pack_contents(input_path: str | Path) -> PackContents:
                     source_scope=scope,
                     vsh_rel_path=rel_vsh,
                     vsh_source=files[rel_vsh] if rel_vsh else None,
+                    source_program=key,
                 )
             )
             seen_supported.add(key)

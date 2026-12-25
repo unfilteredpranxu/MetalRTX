@@ -20,11 +20,16 @@ from .contract import (
     MRTX_FRAME_UNIFORMS_MSL,
     MRTX_FULLSCREEN_VS_MSL,
     MRTX_MRT_STRUCT_NAME,
+    MRTX_RENDERCHUNK_VGLOBAL_MSL,
     MRTX_SHADOW_UNIFORMS_MSL,
     NEAREST_SAMPLER_SLOT,
     SHADOW_UNIFORMS_BUFFER_SLOT,
+    VERT_BEDROCK_GLOBAL_BUFFER_SLOT,
+    VERT_EXTENDED_UNIFORMS_BUFFER_SLOT,
+    VERT_FRAME_UNIFORMS_BUFFER_SLOT,
+    VERT_SHADOW_UNIFORMS_BUFFER_SLOT,
 )
-from .glsl_patcher import PatchResult
+from .glsl_patcher import PatchResult, VertexPatchResult
 
 _DEPTH_HELPERS_MSL = """
 static inline float4 mrtx_sample_depth(depth2d<float> d, sampler s, float2 uv) {
@@ -156,6 +161,7 @@ class CompiledPassResult:
     spv_raw_bytes: int
     spv_opt_bytes: int
     spirv_opt_used: bool
+    vertex_function: str = "mrtx_fullscreen_vs"
     is_mrt: bool = False
     mrt_color_slots: list[int] = field(default_factory=lambda: [0])
     repairs_applied: list[str] = field(default_factory=list)
@@ -773,6 +779,392 @@ def compile_pass_to_msl(
         spv_raw_bytes=spv_raw_bytes,
         spv_opt_bytes=spv_opt_bytes,
         spirv_opt_used=spirv_opt_used,
+        is_mrt=is_mrt,
+        mrt_color_slots=mrt_color_slots,
+        repairs_applied=repairs_applied,
+        repair_notes=repair_notes,
+        warnings=warnings,
+    )
+
+
+def _strip_msl_boilerplate(msl: str) -> str:
+    msl = _strip_struct_block(msl, "MRTXFrameUniforms")
+    msl = _strip_struct_block(msl, "MRTXExtendedUniforms")
+    msl = _strip_struct_block(msl, "MRTXShadowUniforms")
+    msl = _strip_struct_block(msl, "MRTXRenderChunkVGlobal")
+    msl = re.sub(r"^[ \t]*#include\s+<metal_stdlib>\s*\n?", "", msl, flags=re.MULTILINE)
+    msl = re.sub(r"^[ \t]*#include\s+<simd/simd\.h>\s*\n?", "", msl, flags=re.MULTILINE)
+    msl = re.sub(r"^[ \t]*using\s+namespace\s+metal;\s*\n?", "", msl, flags=re.MULTILINE)
+    return _rewrite_custom_params_vec(msl)
+
+
+def _run_glsl_to_msl_raw(
+    stage_flag: str,
+    label: str,
+    glsl_source: str,
+    toolchain: ToolchainInfo,
+    *,
+    enable_spirv_opt: bool,
+    enable_auto_repair: bool,
+    is_geometry: bool,
+    pack_constants: dict[str, tuple[str, str]] | None,
+    prior_buffer_outputs: dict[str, str] | None,
+    patch_for_samplers: PatchResult | None,
+    warnings: list[str],
+    repairs_applied: list[str],
+    repair_notes: list[str],
+) -> tuple[str, int, int, bool]:
+    active_glsl = glsl_source
+    next_binding = len(patch_for_samplers.input_logical_names) if patch_for_samplers else 0
+    with tempfile.TemporaryDirectory(prefix="mrtx_geom_") as tmpdir:
+        tmp = Path(tmpdir)
+        src_path = tmp / f"{label}.{stage_flag}"
+        spv_raw_path = tmp / f"{label}.raw.spv"
+        spv_opt_path = tmp / f"{label}.opt.spv"
+        raw_msl_path = tmp / f"{label}.raw.metal"
+        cmd = [
+            toolchain.glslang_path,
+            "-V",
+            "--target-env",
+            "vulkan1.1",
+            "-S",
+            stage_flag,
+            "-o",
+            str(spv_raw_path),
+            str(src_path),
+        ]
+        attempt = 0
+        while True:
+            src_path.write_text(active_glsl, encoding="utf-8")
+            if spv_raw_path.exists():
+                spv_raw_path.unlink()
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            if proc.returncode == 0 and spv_raw_path.exists():
+                break
+            detail = (proc.stdout + "\n" + proc.stderr).strip()
+            is_profile_error = bool(re.search(r"['\"]#error['\"]\s*:|\B#error\b", detail))
+            if not enable_auto_repair or is_profile_error or attempt >= MAX_REPAIR_ITERATIONS:
+                raise CompileError(f"glslang ({stage_flag}) failed for '{label}':\n{detail}")
+            outcome = repair_glsl_errors(
+                active_glsl,
+                detail,
+                pack_constants=pack_constants,
+                next_binding=next_binding,
+                prior_buffer_outputs=prior_buffer_outputs,
+                is_geometry=is_geometry,
+            )
+            if not outcome.changed:
+                raise CompileError(f"glslang ({stage_flag}) failed for '{label}':\n{detail}")
+            active_glsl = outcome.glsl_source
+            next_binding = outcome.next_binding
+            for tag in outcome.tags:
+                if tag not in repairs_applied:
+                    repairs_applied.append(tag)
+            repair_notes.extend(outcome.notes)
+            if patch_for_samplers is not None:
+                for s_name, s_manifest, s_depth_any in outcome.new_samplers:
+                    patch_for_samplers.input_logical_names.append(f"auto_{s_name}")
+                    patch_for_samplers.input_manifest_names.append(s_manifest)
+                    patch_for_samplers.input_is_depth0.append(False)
+                    patch_for_samplers.input_is_depth_any.append(s_depth_any)
+            attempt += 1
+
+        spv_raw_bytes = spv_raw_path.stat().st_size
+        active_spv = spv_raw_path
+        spv_opt_bytes = spv_raw_bytes
+        spirv_opt_used = False
+        if enable_spirv_opt and toolchain.spirv_opt_path:
+            opt_proc = subprocess.run(
+                [toolchain.spirv_opt_path, "-O", str(spv_raw_path), "-o", str(spv_opt_path)],
+                capture_output=True,
+                text=True,
+            )
+            if opt_proc.returncode == 0 and spv_opt_path.exists():
+                active_spv = spv_opt_path
+                spv_opt_bytes = spv_opt_path.stat().st_size
+                spirv_opt_used = True
+            else:
+                warnings.append(f"spirv-opt skipped for '{label}' ({stage_flag}).")
+
+        cross_proc = subprocess.run(
+            [
+                toolchain.spirv_cross_path,
+                "--msl",
+                "--msl-version",
+                "20400",
+                "--msl-ios",
+                "--msl-decoration-binding",
+                str(active_spv),
+                "--output",
+                str(raw_msl_path),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if cross_proc.returncode != 0 or not raw_msl_path.exists():
+            detail = (cross_proc.stdout + "\n" + cross_proc.stderr).strip()
+            raise CompileError(f"spirv-cross ({stage_flag}) failed for '{label}':\n{detail}")
+        return raw_msl_path.read_text(encoding="utf-8"), spv_raw_bytes, spv_opt_bytes, spirv_opt_used
+
+
+def _normalize_geometry_vertex_msl(raw_msl: str, safe_name: str, vert_name: str) -> str:
+    """Rename main0 -> vert_name and isolate main0_in/main0_out structs while preserving attributes & buffer slots."""
+    vin_struct = f"{safe_name}_vert_in"
+    vout_struct = f"{safe_name}_vert_out"
+    code = _strip_msl_boilerplate(raw_msl)
+    code = re.sub(r"\bmain0_in\b", vin_struct, code)
+    code = re.sub(r"\bmain0_out\b", vout_struct, code)
+    # Enforce exact Bedrock/MRTX vertex buffer slot annotations.
+    code = re.sub(
+        r"constant\s+MRTXRenderChunkVGlobal&\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\[buffer\(\d+\)\]\]",
+        rf"constant MRTXRenderChunkVGlobal& \1 [[buffer({VERT_BEDROCK_GLOBAL_BUFFER_SLOT})]]",
+        code,
+    )
+    code = re.sub(
+        r"constant\s+MRTXFrameUniforms&\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\[buffer\(\d+\)\]\]",
+        rf"constant MRTXFrameUniforms& \1 [[buffer({VERT_FRAME_UNIFORMS_BUFFER_SLOT})]]",
+        code,
+    )
+    code = re.sub(
+        r"constant\s+MRTXExtendedUniforms&\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\[buffer\(\d+\)\]\]",
+        rf"constant MRTXExtendedUniforms& \1 [[buffer({VERT_EXTENDED_UNIFORMS_BUFFER_SLOT})]]",
+        code,
+    )
+    code = re.sub(
+        r"constant\s+MRTXShadowUniforms&\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\[buffer\(\d+\)\]\]",
+        rf"constant MRTXShadowUniforms& \1 [[buffer({VERT_SHADOW_UNIFORMS_BUFFER_SLOT})]]",
+        code,
+    )
+    code = re.sub(rf"\bvertex\s+{re.escape(vout_struct)}\s+main0\s*\(", f"vertex {vout_struct} {vert_name}(", code)
+    code = _rewrite_safe_math(code)
+    return code.strip()
+
+
+def _normalize_geometry_fragment_msl(
+    raw_msl: str,
+    safe_name: str,
+    frag_name: str,
+    patch: PatchResult,
+    warnings: list[str],
+) -> tuple[str, bool, list[int], list[str]]:
+    """Normalize a geometry fragment shader preserving its real [[stage_in]] varyings and MRT outputs."""
+    fin_struct = f"{safe_name}_frag_in"
+    fout_struct = f"{safe_name}_frag_out"
+    code = _strip_msl_boilerplate(raw_msl)
+    code = re.sub(r"\bmain0_in\b", fin_struct, code)
+    code = re.sub(r"\bmain0_out\b", fout_struct, code)
+
+    frag_re = re.compile(rf"\bfragment\s+({re.escape(fout_struct)}|float4)\s+main0\s*\((.*?)\)\s*\{{", re.DOTALL)
+    m = frag_re.search(code)
+    if not m:
+        raise CompileError(f"Geometry pass '{patch.pass_name}': could not locate fragment entry point 'main0'.")
+    ret_type = m.group(1)
+    raw_params = m.group(2)
+    body_open = m.end() - 1
+    body_close = _find_matching_brace(code, body_open)
+    if body_close == -1:
+        raise CompileError(f"Geometry pass '{patch.pass_name}': unbalanced braces in fragment MSL.")
+    body = code[body_open + 1 : body_close]
+
+    tex_slot_lookup = {
+        f"_mrtx_tex_{canon}": (idx, patch.input_is_depth0[idx], patch.input_is_depth_any[idx])
+        for idx, canon in enumerate(patch.input_logical_names)
+    }
+    params = [p.strip() for p in raw_params.split(",") if p.strip()]
+    new_params: list[str] = []
+    sampler_rewrites: dict[str, str] = {}
+    depth0_var_names: list[str] = []
+    need_lin_samp = False
+    need_near_samp = False
+    has_fu = False
+    has_eu = False
+    has_shu = False
+    has_stage_in = False
+
+    for p in params:
+        if "[[stage_in]]" in p:
+            has_stage_in = True
+            new_params.append(p)
+            continue
+        if "MRTXExtendedUniforms" in p:
+            has_eu = True
+            pm = re.search(r"MRTXExtendedUniforms&\s+([A-Za-z_][A-Za-z0-9_]*)", p)
+            new_params.append(f"constant MRTXExtendedUniforms& {pm.group(1) if pm else 'mrtx_eu'} [[buffer({EXTENDED_UNIFORMS_BUFFER_SLOT})]]")
+            continue
+        if "MRTXShadowUniforms" in p:
+            has_shu = True
+            pm = re.search(r"MRTXShadowUniforms&\s+([A-Za-z_][A-Za-z0-9_]*)", p)
+            new_params.append(f"constant MRTXShadowUniforms& {pm.group(1) if pm else 'mrtx_shu'} [[buffer({SHADOW_UNIFORMS_BUFFER_SLOT})]]")
+            continue
+        if "MRTXFrameUniforms" in p:
+            has_fu = True
+            pm = re.search(r"MRTXFrameUniforms&\s+([A-Za-z_][A-Za-z0-9_]*)", p)
+            new_params.append(f"constant MRTXFrameUniforms& {pm.group(1) if pm else 'mrtx_u'} [[buffer({FRAME_UNIFORMS_BUFFER_SLOT})]]")
+            continue
+        if "texture2d<" in p:
+            tm = re.search(r"texture2d<float>\s+([A-Za-z_][A-Za-z0-9_]*)", p)
+            tvar = tm.group(1) if tm else None
+            if tvar and tvar in tex_slot_lookup:
+                slot, is_depth0, _is_depth_any = tex_slot_lookup[tvar]
+                if is_depth0:
+                    new_params.append(f"depth2d<float> {tvar} [[texture({slot})]]")
+                    depth0_var_names.append(tvar)
+                else:
+                    new_params.append(f"texture2d<float> {tvar} [[texture({slot})]]")
+                continue
+        if "sampler " in p:
+            sm = re.search(r"sampler\s+([A-Za-z_][A-Za-z0-9_]*)", p)
+            svar = sm.group(1) if sm else None
+            if svar and svar.endswith("Smplr"):
+                base_tex = svar[: -len("Smplr")]
+                meta = tex_slot_lookup.get(base_tex)
+                if meta and meta[2]:
+                    sampler_rewrites[svar] = "_mrtx_near_samp"
+                    need_near_samp = True
+                else:
+                    sampler_rewrites[svar] = "_mrtx_lin_samp"
+                    need_lin_samp = True
+                continue
+        new_params.append(p)
+
+    if not has_stage_in and f"struct {fin_struct}" in code:
+        new_params.insert(0, f"{fin_struct} in [[stage_in]]")
+    if need_lin_samp:
+        new_params.append(f"sampler _mrtx_lin_samp [[sampler({LINEAR_SAMPLER_SLOT})]]")
+    if need_near_samp:
+        new_params.append(f"sampler _mrtx_near_samp [[sampler({NEAREST_SAMPLER_SLOT})]]")
+    if not has_fu:
+        new_params.append(f"constant MRTXFrameUniforms& mrtx_u [[buffer({FRAME_UNIFORMS_BUFFER_SLOT})]]")
+    if patch.uses_extended_uniforms and not has_eu:
+        new_params.append(f"constant MRTXExtendedUniforms& mrtx_eu [[buffer({EXTENDED_UNIFORMS_BUFFER_SLOT})]]")
+    if patch.uses_shadow_uniforms and not has_shu:
+        new_params.append(f"constant MRTXShadowUniforms& mrtx_shu [[buffer({SHADOW_UNIFORMS_BUFFER_SLOT})]]")
+
+    existing_tex_slots = {int(s) for p in new_params for s in re.findall(r"\[\[texture\((\d+)\)\]\]", p)}
+    for idx, canon in enumerate(patch.input_logical_names):
+        if idx not in existing_tex_slots:
+            t_type = "depth2d<float>" if patch.input_is_depth0[idx] else "texture2d<float>"
+            new_params.append(f"{t_type} _mrtx_unused_tex_{canon} [[texture({idx})]]")
+
+    is_mrt = False
+    mrt_color_slots: list[int] = [0]
+    frag_ret_type = ret_type
+    mrt_struct_decl = ""
+    strip_fout_color_attrs = False
+    if ret_type == fout_struct:
+        out_m = re.search(rf"struct\s+{re.escape(fout_struct)}\s*\{{(.*?)\}};", code, re.DOTALL)
+        color_fields = re.findall(
+            r"(float[234]?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\[color\((\d+)\)\]\]",
+            out_m.group(1) if out_m else "",
+        )
+        color_slots = sorted((int(sl), ft, fn) for ft, fn, sl in color_fields if int(sl) < MAX_METAL_COLOR_ATTACHMENTS)
+        if len(color_slots) >= 2:
+            is_mrt = True
+            mrt_color_slots = [sl for sl, _ft, _fn in color_slots]
+            frag_ret_type = f"{safe_name}_MRTOut"
+            strip_fout_color_attrs = True
+            members = [f"    float4 color{sl} [[color({sl})]];" for sl, _ft, _fn in color_slots]
+            mrt_struct_decl = f"struct {frag_ret_type} {{\n" + "\n".join(members) + "\n};"
+            out_var_m = re.search(rf"\b{re.escape(fout_struct)}\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:=\s*\{{\s*\}})?\s*;", body)
+            out_var = out_var_m.group(1) if out_var_m else "out"
+            assigns = [f"{frag_ret_type} _mrtx_mrt_out;"]
+            for sl, ft, fn in color_slots:
+                assigns.append(f"_mrtx_mrt_out.color{sl} = _mrtx_finite4({_promote_to_float4(f'{out_var}.{fn}', ft)});")
+            assigns.append("return _mrtx_mrt_out;")
+            body = re.sub(rf"\breturn\s+{re.escape(out_var)}\s*;", "{\n        " + "\n        ".join(assigns) + "\n    }", body)
+        elif len(color_slots) == 1:
+            sl, ft, fn = color_slots[0]
+            mrt_color_slots = [sl]
+
+    for old_s, new_s in sampler_rewrites.items():
+        body = re.sub(rf"\b{re.escape(old_s)}\b", new_s, body)
+    if depth0_var_names:
+        body = _rewrite_depth0_samples(body, depth0_var_names)
+    body = _rewrite_safe_math(body)
+
+    sig_params = ",\n    ".join(new_params)
+    new_frag = f"fragment {frag_ret_type} {frag_name}(\n    {sig_params}\n) {{{body}}}"
+    head = _rewrite_safe_math(code[: m.start()])
+    if strip_fout_color_attrs:
+        head = _strip_color_attrs_from_struct(head, fout_struct)
+    tail = _rewrite_safe_math(code[body_close + 1 :])
+    combined = ((mrt_struct_decl + "\n\n") if mrt_struct_decl else "") + head + "\n" + new_frag + "\n" + tail
+    return combined.strip(), is_mrt, mrt_color_slots, depth0_var_names
+
+
+def compile_geometry_pair_to_msl(
+    vert_patch: VertexPatchResult,
+    frag_patch: PatchResult,
+    toolchain: ToolchainInfo,
+    enable_spirv_opt: bool = True,
+    *,
+    enable_auto_repair: bool = True,
+    pack_constants: dict[str, tuple[str, str]] | None = None,
+    prior_buffer_outputs: dict[str, str] | None = None,
+) -> CompiledPassResult:
+    """Compile a paired geometry vertex+fragment shader into one combined iOS Metal 2.4 .metal file."""
+    if not toolchain.glslang_path:
+        raise CompileError("Neither 'glslangValidator' nor 'glslang' was found on PATH.")
+    if not toolchain.spirv_cross_path:
+        raise CompileError("'spirv-cross' was not found on PATH.")
+
+    safe_name = re.sub(r"[^a-zA-Z0-9_]+", "_", frag_patch.pass_name).strip("_") or "geom"
+    vert_name = f"mrtx_{safe_name}_vs"
+    frag_name = f"mrtx_{safe_name}_fs"
+    shader_rel_path = f"shaders/{safe_name}.metal"
+    warnings = list(dict.fromkeys(vert_patch.warnings + frag_patch.warnings))
+    repairs_applied: list[str] = []
+    repair_notes: list[str] = []
+
+    raw_vs_msl, v_raw_b, v_opt_b, v_opt_used = _run_glsl_to_msl_raw(
+        "vert", safe_name, vert_patch.glsl_source, toolchain,
+        enable_spirv_opt=enable_spirv_opt, enable_auto_repair=enable_auto_repair,
+        is_geometry=True, pack_constants=pack_constants, prior_buffer_outputs=prior_buffer_outputs,
+        patch_for_samplers=None, warnings=warnings, repairs_applied=repairs_applied, repair_notes=repair_notes,
+    )
+    raw_fs_msl, f_raw_b, f_opt_b, f_opt_used = _run_glsl_to_msl_raw(
+        "frag", safe_name, frag_patch.glsl_source, toolchain,
+        enable_spirv_opt=enable_spirv_opt, enable_auto_repair=enable_auto_repair,
+        is_geometry=True, pack_constants=pack_constants, prior_buffer_outputs=prior_buffer_outputs,
+        patch_for_samplers=frag_patch, warnings=warnings, repairs_applied=repairs_applied, repair_notes=repair_notes,
+    )
+
+    vs_msl = _normalize_geometry_vertex_msl(raw_vs_msl, safe_name, vert_name)
+    fs_msl, is_mrt, mrt_color_slots, depth0_vars = _normalize_geometry_fragment_msl(
+        raw_fs_msl, safe_name, frag_name, frag_patch, warnings
+    )
+
+    preamble_parts = [
+        f"// Generated by MetalRTX Studio — Geometry Pass: {frag_patch.pass_name} (target: universal)",
+        "// Target: Apple Silicon iOS/iPadOS Metal 2.4",
+        "#include <metal_stdlib>",
+        "#include <simd/simd.h>",
+        "using namespace metal;",
+        "",
+        MRTX_RENDERCHUNK_VGLOBAL_MSL,
+        "",
+        MRTX_FRAME_UNIFORMS_MSL,
+    ]
+    if vert_patch.uses_extended_uniforms or frag_patch.uses_extended_uniforms:
+        preamble_parts.extend(["", MRTX_EXTENDED_UNIFORMS_MSL])
+    if vert_patch.uses_shadow_uniforms or frag_patch.uses_shadow_uniforms:
+        preamble_parts.extend(["", MRTX_SHADOW_UNIFORMS_MSL])
+    preamble_parts.extend(["", _SAFE_MATH_HELPERS_MSL])
+    if depth0_vars:
+        preamble_parts.extend(["", _DEPTH_HELPERS_MSL])
+
+    combined_msl = "\n".join(preamble_parts) + "\n\n// --- Vertex Stage ---\n" + vs_msl + "\n\n// --- Fragment Stage ---\n" + fs_msl + "\n"
+    combined_msl = re.sub(r"\n{3,}", "\n\n", combined_msl)
+
+    return CompiledPassResult(
+        pass_name=frag_patch.pass_name,
+        vertex_function=vert_name,
+        fragment_function=frag_name,
+        shader_rel_path=shader_rel_path,
+        msl_source=combined_msl,
+        spv_raw_bytes=v_raw_b + f_raw_b,
+        spv_opt_bytes=v_opt_b + f_opt_b,
+        spirv_opt_used=(v_opt_used or f_opt_used),
         is_mrt=is_mrt,
         mrt_color_slots=mrt_color_slots,
         repairs_applied=repairs_applied,

@@ -22,8 +22,8 @@ from .contract import (
     UNIVERSAL_FORMAT_VERSION,
 )
 from .gbuffer_analyzer import analyze_gbuffer_contract
-from .glsl_patcher import patch_fragment_pass
-from .msl_compiler import CompileError, compile_pass_to_msl, detect_toolchain
+from .glsl_patcher import link_varying_interface, patch_fragment_pass, patch_vertex_pass
+from .msl_compiler import CompileError, compile_geometry_pair_to_msl, compile_pass_to_msl, detect_toolchain
 from .preprocessor import PreprocessorError, expand_includes, extract_asset_bytes, load_pack_contents
 from .properties_parser import build_pack_config
 from .validator import ValidationResult, validate_mclpack
@@ -246,7 +246,7 @@ def convert_pack(
     target_buf_scale = float(target_cfg["buffer_scale"])
 
     toolchain = detect_toolchain()
-    contents = load_pack_contents(in_path)
+    contents = load_pack_contents(in_path, include_geometry=(runtime_target == "universal"))
 
     raw_stem = in_path.name[:-4] if in_path.name.lower().endswith(".zip") else in_path.name
     if pack_id:
@@ -293,6 +293,165 @@ def convert_pack(
     supported_total = len(contents.supported_passes)
     for idx, dp in enumerate(contents.supported_passes):
         exp = expanded_by_pass[dp.name]
+        stage_guess = _infer_pass_stage(dp.name, False)
+        is_geom_stage = (runtime_target == "universal") and (stage_guess in ("shadow", "gbuffers")) and bool(dp.vsh_source and dp.vsh_rel_path)
+
+        is_final = (dp.name.lower() == "final") or (
+            idx == supported_total - 1
+            and not is_geom_stage
+            and not any(p.name.lower() == "final" for p in contents.supported_passes)
+        )
+        pass_scale = 1.0 if (is_final or is_geom_stage) else target_buf_scale
+
+        if is_geom_stage:
+            vsh_exp = expand_includes(dp.vsh_rel_path, dp.vsh_source, contents.files)
+            vlink = link_varying_interface(vsh_exp.source, exp.source)
+            vlayout = _infer_vertex_layout(stage_guess, dp.name)
+            vpatch = patch_vertex_pass(
+                pass_name=dp.name,
+                expanded_source=vsh_exp.source,
+                option_by_glsl=config.option_by_glsl,
+                varying_link=vlink,
+                pass_stage=stage_guess,
+                vertex_layout=vlayout,
+                pack_constants=config.optifine_constants,
+            )
+            patch = patch_fragment_pass(
+                pass_name=dp.name,
+                expanded_source=exp.source,
+                option_by_glsl=config.option_by_glsl,
+                prior_buffer_outputs={},
+                fallback_sampler3d=fallback_sampler3d,
+                pack_constants=config.optifine_constants,
+                runtime_target=runtime_target,
+                pass_stage=stage_guess,
+                varying_link=vlink,
+            )
+            pass_tags = list(dict.fromkeys(list(patch.compatibility_tags) + ["geometry_vs_fs"]))
+            if getattr(exp, "directives_sanitized", 0) > 0 or getattr(vsh_exp, "directives_sanitized", 0) > 0:
+                pass_tags.append("directive_sanitized")
+            pass_warnings = list(vsh_exp.warnings) + list(exp.warnings) + list(vpatch.warnings) + list(patch.warnings)
+            geom_errors = list(vpatch.errors) + list(patch.errors)
+            primary_logical = patch.output_targets[0] if patch.output_targets else "colortex0"
+            if stage_guess == "shadow":
+                out_name = "shadowtex0"
+                pixel_format = "rgba16f"
+                resolved_geom_targets = ["shadowtex0"]
+            else:
+                out_name = f"{primary_logical}_{dp.name}"
+                pixel_format = config.colortex_formats.get(primary_logical, "rgba16f")
+                resolved_geom_targets = list(patch.output_targets)
+
+            if geom_errors:
+                any_failed = True
+                pass_reports.append(
+                    PassReport(
+                        name=dp.name,
+                        status="failed",
+                        source_file=dp.rel_path,
+                        source_glsl_version=patch.source_version,
+                        includes=list(dict.fromkeys(vsh_exp.included_files + exp.included_files)),
+                        drawbuffers=patch.drawbuffers,
+                        inputs=patch.input_manifest_names,
+                        output=out_name,
+                        output_targets=resolved_geom_targets,
+                        pixel_format=pixel_format,
+                        scale=1.0,
+                        is_final=False,
+                        fallback_uniforms=patch.used_fallback_uniforms,
+                        unsupported_extensions=patch.unsupported_extensions,
+                        compatibility_tags=pass_tags,
+                        warnings=pass_warnings,
+                        error="; ".join(geom_errors),
+                    )
+                )
+                continue
+
+            try:
+                compiled = compile_geometry_pair_to_msl(
+                    vert_patch=vpatch,
+                    frag_patch=patch,
+                    toolchain=toolchain,
+                    enable_spirv_opt=enable_spirv_opt,
+                    enable_auto_repair=enable_auto_repair,
+                    pack_constants=config.optifine_constants,
+                    prior_buffer_outputs={},
+                )
+            except CompileError as exc:
+                err_text = str(exc)
+                any_failed = True
+                pass_reports.append(
+                    PassReport(
+                        name=dp.name,
+                        status="failed",
+                        source_file=dp.rel_path,
+                        source_glsl_version=patch.source_version,
+                        includes=list(dict.fromkeys(vsh_exp.included_files + exp.included_files)),
+                        drawbuffers=patch.drawbuffers,
+                        inputs=patch.input_manifest_names,
+                        output=out_name,
+                        output_targets=resolved_geom_targets,
+                        pixel_format=pixel_format,
+                        scale=1.0,
+                        is_final=False,
+                        compatibility_tags=pass_tags,
+                        warnings=pass_warnings,
+                        error=err_text,
+                    )
+                )
+                continue
+
+            msl_path = pack_dir / compiled.shader_rel_path
+            msl_path.write_text(compiled.msl_source, encoding="utf-8")
+            p_meta = _build_pass_pipeline_meta(dp.name, False, config)
+            p_meta["vertex_function"] = compiled.vertex_function
+            p_meta["source_program"] = dp.source_program or dp.name
+            manifest_passes.append(
+                {
+                    "name": dp.name,
+                    "shader_file": compiled.shader_rel_path,
+                    "fragment_function": compiled.fragment_function,
+                    "scale": 1.0,
+                    "inputs": patch.input_manifest_names,
+                    "output": out_name,
+                    "output_targets": resolved_geom_targets,
+                    "pixel_format": pixel_format,
+                    "is_final": False,
+                    **p_meta,
+                }
+            )
+            pass_reports.append(
+                PassReport(
+                    name=dp.name,
+                    status="converted",
+                    source_file=dp.rel_path,
+                    shader_file=compiled.shader_rel_path,
+                    fragment_function=compiled.fragment_function,
+                    source_glsl_version=patch.source_version,
+                    includes=list(dict.fromkeys(vsh_exp.included_files + exp.included_files)),
+                    drawbuffers=patch.drawbuffers,
+                    inputs=patch.input_manifest_names,
+                    output=out_name,
+                    output_targets=resolved_geom_targets,
+                    is_mrt=compiled.is_mrt,
+                    pixel_format=pixel_format,
+                    scale=1.0,
+                    is_final=False,
+                    spv_raw_bytes=compiled.spv_raw_bytes,
+                    spv_opt_bytes=compiled.spv_opt_bytes,
+                    spirv_opt_used=compiled.spirv_opt_used,
+                    fallback_uniforms=patch.used_fallback_uniforms,
+                    unsupported_extensions=patch.unsupported_extensions,
+                    compatibility_tags=list(dict.fromkeys(pass_tags + compiled.repairs_applied)),
+                    uses_extended_uniforms=(vpatch.uses_extended_uniforms or patch.uses_extended_uniforms),
+                    uses_shadow_uniforms=(vpatch.uses_shadow_uniforms or patch.uses_shadow_uniforms),
+                    repairs_applied=compiled.repairs_applied,
+                    repair_notes=compiled.repair_notes,
+                    warnings=list(dict.fromkeys(pass_warnings + compiled.warnings)),
+                )
+            )
+            continue
+
         patch = patch_fragment_pass(
             pass_name=dp.name,
             expanded_source=exp.source,
@@ -315,11 +474,6 @@ def convert_pack(
                 f"Custom vertex shader '{dp.vsh_rel_path}' ignored; fullscreen pass uses mrtx_fullscreen_vs."
             )
 
-        is_final = (dp.name.lower() == "final") or (
-            idx == supported_total - 1
-            and not any(p.name.lower() == "final" for p in contents.supported_passes)
-        )
-        pass_scale = 1.0 if is_final else target_buf_scale
         primary_logical = patch.output_targets[0] if patch.output_targets else "colortex0"
         if is_final:
             out_name = "final"
@@ -430,6 +584,9 @@ def convert_pack(
         else:
             resolved_out_targets = [primary_logical]
 
+        p_meta = _build_pass_pipeline_meta(dp.name, is_final, config)
+        if runtime_target == "universal":
+            p_meta["source_program"] = dp.source_program or dp.name
         manifest_pass: dict[str, Any] = {
             "name": dp.name,
             "shader_file": compiled.shader_rel_path,
@@ -440,7 +597,7 @@ def convert_pack(
             "output_targets": resolved_out_targets,
             "pixel_format": pixel_format,
             "is_final": is_final,
-            **_build_pass_pipeline_meta(dp.name, is_final, config),
+            **p_meta,
         }
         manifest_passes.append(manifest_pass)
 

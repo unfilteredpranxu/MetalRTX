@@ -1301,6 +1301,319 @@ class EndToEndConversionTests(unittest.TestCase):
         bad_val = validate_mclpack(res.output_dir)
         self.assertFalse(bad_val.passed)
 
+    def test_m2_modern_iris_geometry_pack_universal(self) -> None:
+        pack_root = self.tmpdir / "ModernIris_v1.0.0"
+        (pack_root / "shaders").mkdir(parents=True)
+        (pack_root / "shaders" / "shadow.vsh").write_text(
+            "#version 330 core\n"
+            "in vec3 vaPosition;\n"
+            "in vec2 vaUV0;\n"
+            "in vec4 vaColor;\n"
+            "uniform mat4 modelViewMatrix;\n"
+            "uniform mat4 projectionMatrix;\n"
+            "out vec2 texcoord;\n"
+            "out vec4 vcolor;\n"
+            "void main() {\n"
+            "    texcoord = vaUV0;\n"
+            "    vcolor = vaColor;\n"
+            "    gl_Position = projectionMatrix * modelViewMatrix * vec4(vaPosition, 1.0);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "shadow.fsh").write_text(
+            "#version 330 core\n"
+            "uniform sampler2D gtexture;\n"
+            "in vec2 texcoord;\n"
+            "in vec4 vcolor;\n"
+            "void main() {\n"
+            "    vec4 albedo = texture(gtexture, texcoord) * vcolor;\n"
+            "    if (albedo.a < 0.1) discard;\n"
+            "    gl_FragData[0] = albedo;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "gbuffers_terrain.vsh").write_text(
+            "#version 330 core\n"
+            "in vec3 vaPosition;\n"
+            "in vec4 vaColor;\n"
+            "in vec2 vaUV0;\n"
+            "in ivec2 vaUV2;\n"
+            "in vec3 vaNormal;\n"
+            "in vec2 mc_Entity;\n"
+            "in vec4 at_tangent;\n"
+            "uniform mat4 modelViewMatrix;\n"
+            "uniform mat4 modelViewMatrixInverse;\n"
+            "uniform mat4 projectionMatrix;\n"
+            "uniform mat3 normalMatrix;\n"
+            "uniform vec3 chunkOffset;\n"
+            "out vec2 texcoord;\n"
+            "out vec2 lmcoord;\n"
+            "out vec4 vcolor;\n"
+            "flat out float matId;\n"
+            "out vec3 viewNormal;\n"
+            "void main() {\n"
+            "    texcoord = vaUV0;\n"
+            "    lmcoord = vec2(vaUV2) * (1.0 / 240.0);\n"
+            "    vcolor = vaColor;\n"
+            "    matId = mc_Entity.x;\n"
+            "    vec4 mvPos = modelViewMatrix * vec4(vaPosition + chunkOffset, 1.0);\n"
+            "    vec4 worldCheck = modelViewMatrixInverse * mvPos;\n"
+            "    viewNormal = normalize(normalMatrix * vaNormal) + vec3(worldCheck.x * 0.0);\n"
+            "    gl_Position = projectionMatrix * mvPos;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "gbuffers_terrain.fsh").write_text(
+            "#version 330 core\n"
+            "/* RENDERTARGETS: 0,1,2 */\n"
+            "uniform sampler2D gtexture;\n"
+            "uniform sampler2D lightmap;\n"
+            "uniform sampler2D normals;\n"
+            "uniform sampler2D specular;\n"
+            "in vec2 texcoord;\n"
+            "in vec2 lmcoord;\n"
+            "in vec4 vcolor;\n"
+            "flat in float matId;\n"
+            "in vec3 viewNormal;\n"
+            "in float unwrittenExtra;\n"
+            "void main() {\n"
+            "    vec4 albedo = texture(gtexture, texcoord) * vcolor;\n"
+            "    if (albedo.a < 0.1) discard;\n"
+            "    vec4 lm = texture(lightmap, lmcoord);\n"
+            "    vec3 nTex = texture(normals, texcoord).rgb;\n"
+            "    vec3 spTex = texture(specular, texcoord).rgb;\n"
+            "    vec4 tanV = at_tangent;\n"
+            "    vec3 geoN = gl_Normal;\n"
+            "    gl_FragData[0] = vec4(albedo.rgb + spTex * 0.01, albedo.a);\n"
+            "    gl_FragData[1] = vec4(lm.rg, unwrittenExtra, 1.0);\n"
+            "    gl_FragData[2] = vec4(normalize(geoN + nTex * 0.01 + tanV.xyz * 0.01 + viewNormal * 0.01) * 0.5 + 0.5, matId);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "deferred.fsh").write_text(
+            "#version 330 core\n"
+            "/* RENDERTARGETS: 0 */\n"
+            "uniform sampler2D colortex0;\n"
+            "uniform sampler2D colortex1;\n"
+            "uniform sampler2D colortex2;\n"
+            "uniform sampler2D depthtex0;\n"
+            "in vec2 texcoord;\n"
+            "void main() {\n"
+            "    vec3 c = texture(colortex0, texcoord).rgb * (0.2 + 0.8 * texture(colortex1, texcoord).r);\n"
+            "    float d = texture(depthtex0, texcoord).r;\n"
+            "    gl_FragData[0] = vec4(c * (0.8 + 0.2 * d) + texture(colortex2, texcoord).rgb * 0.01, 1.0);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "composite.fsh").write_text(
+            "#version 330 core\n"
+            "/* RENDERTARGETS: 0 */\n"
+            "uniform sampler2D colortex0;\n"
+            "in vec2 texcoord;\n"
+            "void main() { gl_FragData[0] = texture(colortex0, texcoord); }\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "final.fsh").write_text(
+            "#version 330 core\n"
+            "uniform sampler2D colortex0;\n"
+            "in vec2 texcoord;\n"
+            "void main() { gl_FragColor = texture(colortex0, texcoord); }\n",
+            encoding="utf-8",
+        )
+
+        res = convert_pack(pack_root, self.tmpdir / "out_iris", runtime_target="universal")
+        self.assertTrue(res.success, f"Modern Iris universal failed: {res.validation.errors} / {res.report['passes']}")
+        by_name = {p["name"]: p for p in res.manifest["passes"]}
+        for req in ("shadow", "gbuffers_terrain", "gbuffers_water", "deferred", "composite", "final"):
+            self.assertIn(req, by_name, f"missing pass {req}")
+        # gbuffers_water inherited via Iris fallback chain from gbuffers_terrain.
+        self.assertEqual(by_name["gbuffers_water"]["source_program"], "gbuffers_terrain")
+        self.assertEqual(by_name["gbuffers_terrain"]["source_program"], "gbuffers_terrain")
+        self.assertEqual(by_name["gbuffers_terrain"]["inputs"][:4], ["lightmap", "gtexture", "normals", "specular"])
+        self.assertEqual(by_name["gbuffers_terrain"]["vertex_function"], "mrtx_gbuffers_terrain_vs")
+        self.assertEqual(by_name["gbuffers_terrain"]["vertex_layout"], "renderchunk")
+        self.assertEqual(by_name["gbuffers_terrain"]["output_targets"], ["colortex0", "colortex1", "colortex2"])
+        self.assertEqual(by_name["shadow"]["stage"], "shadow")
+        self.assertEqual(by_name["shadow"]["vertex_function"], "mrtx_shadow_vs")
+
+        terr_msl = (Path(res.output_dir) / "shaders" / "gbuffers_terrain.metal").read_text(encoding="utf-8")
+        self.assertIn("MRTXRenderChunkVGlobal", terr_msl)
+        self.assertIn("[[buffer(0)]]", terr_msl)
+        self.assertIn("[[buffer(3)]]", terr_msl)
+        self.assertIn("discard_fragment()", terr_msl)
+        self.assertIn("dfdy(", terr_msl)
+        self.assertIn("0.5 * (", terr_msl)
+        self.assertIn("[[texture(0)]]", terr_msl)
+        self.assertIn("[[texture(1)]]", terr_msl)
+        self.assertIn("[[texture(2)]]", terr_msl)
+        self.assertIn("[[texture(3)]]", terr_msl)
+        self.assertNotIn("main0(", terr_msl)
+        self.assertNotIn("fragment gbuffers_terrain_frag_out main", terr_msl)
+
+        # Ensure vertex signature has no [[buffer(1)]] collision.
+        vm = re.search(r"\bvertex\s+\w+\s+mrtx_gbuffers_terrain_vs\s*\((.*?)\)\s*\{", terr_msl, re.DOTALL)
+        self.assertIsNotNone(vm)
+        self.assertNotIn("[[buffer(1)]]", vm.group(1))
+
+    def test_m2_legacy_optifine_geometry_pack_universal(self) -> None:
+        pack_root = self.tmpdir / "LegacyOptiFine_v2.0"
+        (pack_root / "shaders").mkdir(parents=True)
+        (pack_root / "shaders" / "gbuffers_basic.vsh").write_text(
+            "#version 120\n"
+            "void main() {\n"
+            "    gl_Position = ftransform();\n"
+            "    gl_FrontColor = gl_Color;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "gbuffers_basic.fsh").write_text(
+            "#version 120\n"
+            "/* DRAWBUFFERS:0 */\n"
+            "void main() {\n"
+            "    gl_FragData[0] = gl_Color;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "shadow.vsh").write_text(
+            "#version 120\n"
+            "void main() {\n"
+            "    gl_Position = ftransform();\n"
+            "    gl_TexCoord[0] = gl_TextureMatrix[0] * gl_MultiTexCoord0;\n"
+            "    gl_FrontColor = gl_Color;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "shadow.fsh").write_text(
+            "#version 120\n"
+            "uniform sampler2D texture;\n"
+            "void main() {\n"
+            "    vec4 c = texture2D(texture, gl_TexCoord[0].st) * gl_Color;\n"
+            "    if (c.a < 0.1) discard;\n"
+            "    gl_FragData[0] = c;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "gbuffers_terrain.vsh").write_text(
+            "#version 120\n"
+            "varying float fogD;\n"
+            "void main() {\n"
+            "    gl_Position = ftransform();\n"
+            "    gl_ClipVertex = gl_Vertex;\n"
+            "    gl_TexCoord[0] = gl_TextureMatrix[0] * gl_MultiTexCoord0;\n"
+            "    gl_TexCoord[1] = gl_TextureMatrix[1] * gl_MultiTexCoord1;\n"
+            "    gl_FrontColor = gl_Color;\n"
+            "    gl_FogFragCoord = length(gl_Vertex.xyz);\n"
+            "    fogD = gl_FogFragCoord;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "gbuffers_terrain.fsh").write_text(
+            "#version 120\n"
+            "/* DRAWBUFFERS:01 */\n"
+            "uniform sampler2D texture;\n"
+            "uniform sampler2D lightmap;\n"
+            "varying float fogD;\n"
+            "void main() {\n"
+            "    vec4 albedo = texture2D(texture, gl_TexCoord[0].st) * gl_Color;\n"
+            "    vec4 lm = texture2D(lightmap, gl_TexCoord[1].st);\n"
+            "    if (albedo.a < 0.1) discard;\n"
+            "    gl_FragData[0] = vec4(albedo.rgb * lm.rgb, albedo.a);\n"
+            "    gl_FragData[1] = vec4(lm.rg, fogD * 0.01, gl_FogFragCoord * 0.01);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "gbuffers_water.vsh").write_text(
+            "#version 120\n"
+            "void main() {\n"
+            "    gl_Position = ftransform();\n"
+            "    gl_TexCoord[0] = gl_TextureMatrix[0] * gl_MultiTexCoord0;\n"
+            "    gl_FrontColor = gl_Color;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "gbuffers_water.fsh").write_text(
+            "#version 120\n"
+            "/* DRAWBUFFERS:0 */\n"
+            "uniform sampler2D texture;\n"
+            "void main() {\n"
+            "    vec4 c = texture2D(texture, gl_TexCoord[0].st) * gl_Color;\n"
+            "    gl_FragData[0] = vec4(c.rgb, 0.7);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "deferred.fsh").write_text(
+            "#version 120\n"
+            "/* DRAWBUFFERS:0 */\n"
+            "uniform sampler2D colortex0;\n"
+            "varying vec2 texcoord;\n"
+            "void main() { gl_FragData[0] = texture2D(colortex0, texcoord); }\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "composite.fsh").write_text(
+            "#version 120\n"
+            "/* DRAWBUFFERS:0 */\n"
+            "uniform sampler2D colortex0;\n"
+            "varying vec2 texcoord;\n"
+            "void main() { gl_FragData[0] = texture2D(colortex0, texcoord); }\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "final.fsh").write_text(
+            "#version 120\n"
+            "uniform sampler2D colortex0;\n"
+            "varying vec2 texcoord;\n"
+            "void main() { gl_FragColor = texture2D(colortex0, texcoord); }\n",
+            encoding="utf-8",
+        )
+
+        res = convert_pack(pack_root, self.tmpdir / "out_legacy", runtime_target="universal")
+        self.assertTrue(res.success, f"Legacy OptiFine universal failed: {res.validation.errors} / {res.report['passes']}")
+        by_name = {p["name"]: p for p in res.manifest["passes"]}
+        for req in ("shadow", "gbuffers_skybasic", "gbuffers_terrain", "gbuffers_water", "deferred", "composite", "final"):
+            self.assertIn(req, by_name, f"missing pass {req}")
+        self.assertEqual(by_name["gbuffers_skybasic"]["source_program"], "gbuffers_basic")
+        self.assertEqual(by_name["gbuffers_water"]["source_program"], "gbuffers_water")
+
+        # Pure ftransform() camera pass must NOT double-convert Metal clip Z.
+        terr_msl = (Path(res.output_dir) / "shaders" / "gbuffers_terrain.metal").read_text(encoding="utf-8")
+        self.assertIn("u_modelViewProj", terr_msl)
+        self.assertNotIn("0.5 * (gl_Position.z", terr_msl)
+        self.assertIn("discard_fragment()", terr_msl)
+        # Shadow pass MUST remap GL ortho Z [-1,1] -> Metal [0,1].
+        sh_msl = (Path(res.output_dir) / "shaders" / "shadow.metal").read_text(encoding="utf-8")
+        self.assertIn("shadowProjection", sh_msl)
+        self.assertIn("0.5 * (", sh_msl)
+
+    def test_m2_auto_repair_refuses_protected_geometry_builtins_and_z_math(self) -> None:
+        from studio.converter.auto_repair import repair_glsl_errors
+
+        bad_glsl = "#version 450\nvoid main() { vec3 p = vaPosition + mc_Entity.xyz + at_tangent.xyz + gl_Normal; }\n"
+        err_log = (
+            "ERROR: 0:2: 'vaPosition' : undeclared identifier\n"
+            "ERROR: 0:2: 'mc_Entity' : undeclared identifier\n"
+            "ERROR: 0:2: 'at_tangent' : undeclared identifier\n"
+            "ERROR: 0:2: 'gl_Normal' : undeclared identifier\n"
+            "ERROR: 0:2: 'modelViewMatrix' : undeclared identifier\n"
+            "ERROR: 0:2: 'projectionMatrix' : undeclared identifier\n"
+        )
+        outcome = repair_glsl_errors(bad_glsl, err_log, is_geometry=True)
+        self.assertFalse(outcome.changed)
+        self.assertEqual(outcome.glsl_source, bad_glsl)
+
+        # Numeric dry-run: OpenGL [-1, 1] NDC Z -> Metal [0, 1] NDC Z and inverse round-trip.
+        near, far = 0.05, 512.0
+        for z_view in (-near, -1.0, -10.0, -100.0, -far):
+            w = -z_view
+            # Standard RH OpenGL perspective Z row: z_gl = -(f+n)/(f-n)*z - 2fn/(f-n)
+            z_gl = (-(far + near) / (far - near)) * z_view + (-2.0 * far * near / (far - near))
+            z_metal = 0.5 * (z_gl + w)
+            ndc_metal = z_metal / w
+            self.assertGreaterEqual(ndc_metal, -1e-6)
+            self.assertLessEqual(ndc_metal, 1.0 + 1e-6)
+            z_gl_back = 2.0 * z_metal - w
+            self.assertAlmostEqual(z_gl_back, z_gl, places=6)
+        self.assertAlmostEqual(0.5 * ((-near + near) / near), 0.0, places=6)
+        self.assertAlmostEqual(0.5 * ((far + far) / far), 1.0, places=6)
+
 
 class WebServerTests(unittest.TestCase):
     def setUp(self) -> None:

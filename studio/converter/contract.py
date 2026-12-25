@@ -296,6 +296,159 @@ PASS_EXECUTION_ORDER: tuple[str, ...] = (
     "final",
 )
 
+# Geometry programs discovered in universal mode (Iris execution order).
+UNIVERSAL_GEOMETRY_PASSES: tuple[str, ...] = (
+    "shadow",
+    "shadow_solid",
+    "shadow_cutout",
+    "shadow_water",
+    "gbuffers_skybasic",
+    "gbuffers_skytextured",
+    "gbuffers_clouds",
+    "gbuffers_terrain",
+    "gbuffers_terrain_solid",
+    "gbuffers_terrain_cutout",
+    "gbuffers_water",
+    "gbuffers_entities",
+    "gbuffers_block",
+    "gbuffers_textured",
+    "gbuffers_textured_lit",
+    "gbuffers_basic",
+    "gbuffers_hand",
+    "gbuffers_hand_water",
+)
+
+# Canonical geometry programs materialized via fallback inheritance even if not explicitly authored.
+UNIVERSAL_FALLBACK_TARGETS: tuple[str, ...] = (
+    "shadow",
+    "gbuffers_skybasic",
+    "gbuffers_skytextured",
+    "gbuffers_clouds",
+    "gbuffers_terrain",
+    "gbuffers_water",
+    "gbuffers_entities",
+    "gbuffers_block",
+    "gbuffers_textured",
+    "gbuffers_hand",
+)
+
+# Standard Iris program fallback inheritance chain.
+IRIS_PROGRAM_FALLBACKS: dict[str, tuple[str, ...]] = {
+    "shadow_solid": ("shadow",),
+    "shadow_cutout": ("shadow",),
+    "shadow_water": ("shadow",),
+    "gbuffers_terrain_solid": ("gbuffers_terrain", "gbuffers_textured_lit", "gbuffers_textured", "gbuffers_basic"),
+    "gbuffers_terrain_cutout": ("gbuffers_terrain", "gbuffers_textured_lit", "gbuffers_textured", "gbuffers_basic"),
+    "gbuffers_water": ("gbuffers_terrain", "gbuffers_textured_lit", "gbuffers_textured", "gbuffers_basic"),
+    "gbuffers_entities": ("gbuffers_textured_lit", "gbuffers_textured", "gbuffers_basic"),
+    "gbuffers_block": ("gbuffers_terrain", "gbuffers_textured_lit", "gbuffers_textured", "gbuffers_basic"),
+    "gbuffers_hand": ("gbuffers_textured_lit", "gbuffers_textured", "gbuffers_basic"),
+    "gbuffers_hand_water": ("gbuffers_water", "gbuffers_terrain", "gbuffers_textured_lit", "gbuffers_textured", "gbuffers_basic"),
+    "gbuffers_clouds": ("gbuffers_textured", "gbuffers_basic"),
+    "gbuffers_skytextured": ("gbuffers_textured", "gbuffers_basic"),
+    "gbuffers_skybasic": ("gbuffers_basic",),
+    "gbuffers_textured_lit": ("gbuffers_textured", "gbuffers_basic"),
+    "gbuffers_textured": ("gbuffers_basic",),
+    "gbuffers_terrain": ("gbuffers_textured_lit", "gbuffers_textured", "gbuffers_basic"),
+}
+
+# Non-colliding geometry vertex-stage buffer slots (Bedrock owns 0=_Global and 1=vertex stream).
+VERT_BEDROCK_GLOBAL_BUFFER_SLOT = 0
+VERT_STREAM_BUFFER_SLOT = 1
+VERT_FRAME_UNIFORMS_BUFFER_SLOT = 2
+VERT_EXTENDED_UNIFORMS_BUFFER_SLOT = 3
+VERT_SHADOW_UNIFORMS_BUFFER_SLOT = 4
+
+# Fixed geometry fragment texture slots matching Bedrock RenderChunk s_LightMapTexture(0) / s_MatTexture(1).
+GEOM_LIGHTMAP_TEXTURE_SLOT = 0
+GEOM_ATLAS_TEXTURE_SLOT = 1
+GEOM_NORMALS_TEXTURE_SLOT = 2
+GEOM_SPECULAR_TEXTURE_SLOT = 3
+
+# Iris/OptiFine geometry built-ins/attributes that auto_repair must NEVER silently zero-inject.
+PROTECTED_GEOMETRY_BUILTINS: frozenset[str] = frozenset({
+    "vaPosition",
+    "vaNormal",
+    "vaColor",
+    "vaUV0",
+    "vaUV1",
+    "vaUV2",
+    "modelViewMatrix",
+    "modelViewMatrixInverse",
+    "projectionMatrix",
+    "projectionMatrixInverse",
+    "normalMatrix",
+    "textureMatrix",
+    "chunkOffset",
+    "gl_Vertex",
+    "gl_Normal",
+    "gl_Color",
+    "gl_FrontColor",
+    "gl_MultiTexCoord0",
+    "gl_MultiTexCoord1",
+    "gl_MultiTexCoord2",
+    "gl_TexCoord",
+    "gl_ModelViewMatrix",
+    "gl_ProjectionMatrix",
+    "gl_ModelViewProjectionMatrix",
+    "gl_NormalMatrix",
+    "gl_TextureMatrix",
+    "gl_FogFragCoord",
+    "gl_ClipVertex",
+    "mc_Entity",
+    "mc_midTexCoord",
+    "at_tangent",
+    "at_midBlock",
+    "ftransform",
+})
+
+# Exact Standard Bedrock 26.70 RenderChunk vertex _Global (992 B / 0x3E0) bound at vertex buffer(0).
+MRTX_RENDERCHUNK_VGLOBAL_MSL = """struct MRTXRenderChunkVGlobal {
+    float4 ViewPositionAndTime;
+    float4 RenderChunkFogAlpha;
+    float4 MeshContext;
+    float4x4 u_view;
+    float4 SubPixelOffset;
+    float4 FogColor;
+    float4 FogAndDistanceControl;
+    float4 u_prevWorldPosOffset;
+    float4x4 u_modelViewProj;
+    float4x4 u_modelView;
+    float4 u_viewRect;
+    float4x4 u_model[4];
+    float4 u_alphaRef4;
+    float4x4 u_viewProj;
+    float4x4 u_prevViewProj;
+    float4x4 u_invProj;
+    float4x4 u_proj;
+    float4x4 u_invViewProj;
+    float4x4 u_invView;
+    float4 u_viewTexel;
+};"""
+
+MRTX_RENDERCHUNK_VGLOBAL_GLSL = """layout(std140, set = 0, binding = 0) uniform MRTXRenderChunkVGlobal {
+    vec4 ViewPositionAndTime;
+    vec4 RenderChunkFogAlpha;
+    vec4 MeshContext;
+    mat4 u_view;
+    vec4 SubPixelOffset;
+    vec4 FogColor;
+    vec4 FogAndDistanceControl;
+    vec4 u_prevWorldPosOffset;
+    mat4 u_modelViewProj;
+    mat4 u_modelView;
+    vec4 u_viewRect;
+    mat4 u_model[4];
+    vec4 u_alphaRef4;
+    mat4 u_viewProj;
+    mat4 u_prevViewProj;
+    mat4 u_invProj;
+    mat4 u_proj;
+    mat4 u_invViewProj;
+    mat4 u_invView;
+    vec4 u_viewTexel;
+} _mrtx_rc;"""
+
 # Pass prefixes recognized as world/geometry/shadow passes deferred to MetalRTX v0.5.
 DEFERRED_PASS_PREFIXES: tuple[str, ...] = (
     "gbuffers_",

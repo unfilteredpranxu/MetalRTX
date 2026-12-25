@@ -18,6 +18,7 @@ from .contract import (
     BUFFER_ALIASES,
     IRIS_UNIFORM_MAP,
     OPTIFINE_DEFAULT_CONSTANTS,
+    PROTECTED_GEOMETRY_BUILTINS,
 )
 
 MAX_REPAIR_ITERATIONS = 4
@@ -201,6 +202,7 @@ def repair_glsl_errors(
     pack_constants: dict[str, tuple[str, str]] | None = None,
     next_binding: int = 0,
     prior_buffer_outputs: dict[str, str] | None = None,
+    is_geometry: bool = False,
 ) -> RepairOutcome:
     """Analyze glslangValidator stderr/stdout and apply one deterministic repair pass."""
     lines = glsl_source.split("\n")
@@ -240,6 +242,11 @@ def repair_glsl_errors(
             if re.search(rf"^[ \t]*#[ \t]*define[ \t]+{re.escape(ident)}\b", glsl_source, re.MULTILINE):
                 continue
             seen_undeclared.add(ident)
+            # In geometry stages, never silently zero-inject known Iris/OptiFine built-ins/attributes
+            # so any vertex/fragment patcher gap fails loudly during offline testing.
+            if is_geometry and ident in PROTECTED_GEOMETRY_BUILTINS:
+                notes.append(f"Refused auto-repair zero-injection for protected geometry symbol '{ident}' (line {line_no})")
+                continue
             # Identifiers starting with "gl_" are reserved in GLSL 450; never declare them as globals.
             if ident.startswith("gl_"):
                 if ident == "gl_Fog":

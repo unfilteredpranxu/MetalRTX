@@ -9,16 +9,22 @@ from .contract import (
     ALL_KNOWN_SAMPLERS,
     BUFFER_ALIASES,
     DEFAULT_RUNTIME_TARGET,
+    GEOM_ATLAS_TEXTURE_SLOT,
+    GEOM_LIGHTMAP_TEXTURE_SLOT,
     IRIS_UNIFORM_MAP,
     IRIS_UNIFORM_MAP_V08,
     MAX_METAL_COLOR_ATTACHMENTS,
     MRTX_EXTENDED_UNIFORMS_GLSL,
     MRTX_FRAME_UNIFORMS_GLSL,
+    MRTX_RENDERCHUNK_VGLOBAL_GLSL,
     MRTX_SHADOW_UNIFORMS_GLSL,
     OPTIFINE_DEFAULT_CONSTANTS,
     RUNTIME_TEXTURES,
     SHADOW_TRIGGER_SAMPLERS,
     SHADOW_TRIGGER_UNIFORMS,
+    VERT_EXTENDED_UNIFORMS_BUFFER_SLOT,
+    VERT_FRAME_UNIFORMS_BUFFER_SLOT,
+    VERT_SHADOW_UNIFORMS_BUFFER_SLOT,
 )
 from .properties_parser import ManifestOption
 from .vsh_lifter import lift_vsh_varyings
@@ -126,6 +132,634 @@ _CONST_SPECIAL_IRIS_RE = re.compile(
 
 _DEPTH_SAMPLERS = {"depthtex0", "depthtex1", "depthtex2"}
 _XYZW = ("x", "y", "z", "w")
+
+_GEOM_SAMPLER_ALIASES: dict[str, str] = {
+    "gtexture": "gtexture",
+    "texture": "gtexture",
+    "tex": "gtexture",
+    "lightmap": "lightmap",
+    "normals": "normals",
+    "specular": "specular",
+}
+
+_MRTX_GEOM_HELPERS_GLSL = """vec3 _mrtx_geom_normal() {
+    vec3 _rn = cross(dFdy(_mrtx_v_viewPos), dFdx(_mrtx_v_viewPos));
+    float _l2 = dot(_rn, _rn);
+    vec3 _n = (_l2 > 1e-12) ? (_rn * inversesqrt(_l2)) : vec3(0.0, 0.0, 1.0);
+    if (dot(_n, -_mrtx_v_viewPos) < 0.0) _n = -_n;
+    return _n;
+}
+
+vec4 _mrtx_geom_tangent() {
+    vec3 _n = _mrtx_geom_normal();
+    vec3 _dp1 = dFdx(_mrtx_v_viewPos);
+    vec3 _dp2 = dFdy(_mrtx_v_viewPos);
+    vec2 _duv1 = dFdx(_mrtx_v_uv0);
+    vec2 _duv2 = dFdy(_mrtx_v_uv0);
+    vec3 _t = _dp1 * _duv2.y - _dp2 * _duv1.y;
+    _t = _t - _n * dot(_n, _t);
+    float _l2 = dot(_t, _t);
+    _t = (_l2 > 1e-12) ? (_t * inversesqrt(_l2)) : vec3(1.0, 0.0, 0.0);
+    return vec4(_t, 1.0);
+}"""
+
+_MRTX_RIGID_INV_HELPER_GLSL = """mat4 _mrtx_rigid_inv(mat4 _m) {
+    mat3 _rt = transpose(mat3(_m));
+    vec3 _t = -(_rt * _m[3].xyz);
+    return mat4(vec4(_rt[0], 0.0), vec4(_rt[1], 0.0), vec4(_rt[2], 0.0), vec4(_t, 1.0));
+}"""
+
+_MRTX_LIGHTMAP_TEX_MAT_GLSL = (
+    "const mat4 _MRTX_LIGHTMAP_TEX_MAT = mat4("
+    "vec4(1.0 / 256.0, 0.0, 0.0, 0.0), "
+    "vec4(0.0, 1.0 / 256.0, 0.0, 0.0), "
+    "vec4(0.0, 0.0, 1.0, 0.0), "
+    "vec4(1.0 / 32.0, 1.0 / 32.0, 0.0, 1.0));"
+)
+
+_IRIS_VERT_INPUT_NAMES: frozenset[str] = frozenset({
+    "vaPosition",
+    "vaColor",
+    "vaUV0",
+    "vaUV1",
+    "vaUV2",
+    "vaNormal",
+    "mc_Entity",
+    "mc_midTexCoord",
+    "at_tangent",
+    "at_midBlock",
+})
+
+_IRIS_VERT_MAT_NAMES: frozenset[str] = frozenset({
+    "modelViewMatrix",
+    "modelViewMatrixInverse",
+    "projectionMatrix",
+    "projectionMatrixInverse",
+    "normalMatrix",
+    "textureMatrix",
+    "chunkOffset",
+})
+
+_VERT_IN_DECL_RE = re.compile(
+    r"^[ \t]*(?:layout[ \t]*\([^)]*\)[ \t]*)?(?:attribute|in)[ \t]+(?:lowp|mediump|highp)?[ \t]*"
+    r"([A-Za-z_][A-Za-z0-9_]*)[ \t]+([^;]+);[ \t]*(?://.*|/\*.*\*/[ \t]*)?$"
+)
+_VERT_OUT_DECL_RE = re.compile(
+    r"^[ \t]*(?:(flat|smooth|noperspective|centroid)[ \t]+)?(?:varying|out)[ \t]+"
+    r"(?:lowp|mediump|highp)?[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]+"
+    r"([A-Za-z_][A-Za-z0-9_]*(?:[ \t]*,[ \t]*[A-Za-z_][A-Za-z0-9_]*)*)[ \t]*;[ \t]*(?://.*)?$"
+)
+
+
+@dataclass
+class LinkedVarying:
+    location: int
+    qualifier: str  # "" | "flat" | "smooth" | "noperspective" | "centroid"
+    glsl_type: str
+    name: str
+
+
+@dataclass
+class VaryingLinkResult:
+    internal_varyings: list[LinkedVarying]  # loc 0, 1, 2 (_mrtx_v_viewPos, _mrtx_v_uv0, _mrtx_v_lmUV)
+    linked: list[LinkedVarying]             # loc >= 3 declared in VSH (matched to FSH where used)
+    fsh_only: list[tuple[str, str]]         # (glsl_type, name) read by FSH but not written by VSH
+    uses_gl_color: bool = False
+    texcoord_indices: list[int] = field(default_factory=list)
+    uses_fog_frag_coord: bool = False
+
+
+@dataclass
+class VertexPatchResult:
+    pass_name: str
+    glsl_source: str
+    source_version: str
+    vertex_layout: str
+    uses_frame_uniforms: bool = True
+    uses_extended_uniforms: bool = False
+    uses_shadow_uniforms: bool = False
+    uses_gl_projection: bool = False
+    warnings: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+
+def _merge_qualifiers(q1: str, q2: str) -> str:
+    if "flat" in (q1, q2):
+        return "flat"
+    if "noperspective" in (q1, q2):
+        return "noperspective"
+    return q1 or q2
+
+
+def _scan_stage_varyings(src: str, pattern: re.Pattern[str]) -> dict[str, tuple[str, str]]:
+    """Scan top-level varying/in/out declarations (ignoring comments and brace-depth > 0)."""
+    out: dict[str, tuple[str, str]] = {}
+    clean = _strip_comments_keep_newlines(src)
+    brace_d = 0
+    for line in clean.split("\n"):
+        if brace_d == 0 and not line.lstrip().startswith("#"):
+            m = pattern.match(line)
+            if m:
+                qual = m.group(1) or ""
+                vtype = m.group(2)
+                for rn in m.group(3).split(","):
+                    vn = rn.strip()
+                    if vn and not vn.startswith("gl_"):
+                        out[vn] = (qual, vtype)
+        brace_d = max(0, brace_d + line.count("{") - line.count("}"))
+    return out
+
+
+def link_varying_interface(vsh_expanded: str, fsh_expanded: str) -> VaryingLinkResult:
+    """Link VSH out/varying declarations to FSH in/varying declarations with deterministic locations."""
+    vsh_vars = _scan_stage_varyings(vsh_expanded, _VERT_OUT_DECL_RE)
+    fsh_vars = _scan_stage_varyings(fsh_expanded, _VARYING_DECL_RE)
+    vsh_clean = _strip_comments_keep_newlines(vsh_expanded)
+    fsh_clean = _strip_comments_keep_newlines(fsh_expanded)
+
+    internal = [
+        LinkedVarying(0, "", "vec3", "_mrtx_v_viewPos"),
+        LinkedVarying(1, "", "vec2", "_mrtx_v_uv0"),
+        LinkedVarying(2, "", "vec2", "_mrtx_v_lmUV"),
+    ]
+    next_loc = 3
+    linked: list[LinkedVarying] = []
+    fsh_only: list[tuple[str, str]] = []
+
+    uses_gl_color = bool(re.search(r"\bgl_FrontColor\b", vsh_clean) or re.search(r"\bgl_Color\b", fsh_clean))
+    if uses_gl_color:
+        linked.append(LinkedVarying(next_loc, "", "vec4", "_mrtx_gl_Color"))
+        next_loc += 1
+
+    tc_indices = sorted(
+        {
+            int(m.group(1))
+            for m in re.finditer(r"\bgl_TexCoord\s*\[\s*(\d+)\s*\]", vsh_clean + "\n" + fsh_clean)
+            if 0 <= int(m.group(1)) <= 7
+        }
+    )
+    for ti in tc_indices:
+        linked.append(LinkedVarying(next_loc, "", "vec4", f"_mrtx_gl_TexCoord_{ti}"))
+        next_loc += 1
+
+    uses_fog_frag_coord = bool(
+        re.search(r"\bgl_FogFragCoord\b", vsh_clean) or re.search(r"\bgl_FogFragCoord\b", fsh_clean)
+    )
+    if uses_fog_frag_coord:
+        linked.append(LinkedVarying(next_loc, "", "float", "_mrtx_gl_FogFragCoord"))
+        next_loc += 1
+
+    for vname in sorted(vsh_vars.keys()):
+        vq, vt = vsh_vars[vname]
+        if vname in fsh_vars:
+            fq, _ft = fsh_vars[vname]
+            qual = _merge_qualifiers(vq, fq)
+        else:
+            qual = vq
+        linked.append(LinkedVarying(next_loc, qual, vt, vname))
+        next_loc += 1
+
+    for fname in sorted(fsh_vars.keys()):
+        if fname not in vsh_vars:
+            _fq, ft = fsh_vars[fname]
+            fsh_only.append((ft, fname))
+
+    return VaryingLinkResult(
+        internal_varyings=internal,
+        linked=linked,
+        fsh_only=fsh_only,
+        uses_gl_color=uses_gl_color,
+        texcoord_indices=tc_indices,
+        uses_fog_frag_coord=uses_fog_frag_coord,
+    )
+
+
+def _zero_for_attr_type(atype: str, name: str) -> str:
+    if name == "mc_Entity":
+        if atype == "vec2":
+            return "vec2(-1.0, 0.0)"
+        if atype == "vec3":
+            return "vec3(-1.0, 0.0, 0.0)"
+        if atype == "ivec2":
+            return "ivec2(-1, 0)"
+        if atype == "ivec4":
+            return "ivec4(-1, 0, 0, 0)"
+        if atype == "float":
+            return "-1.0"
+        return "vec4(-1.0, 0.0, 0.0, 0.0)"
+    if name == "at_tangent":
+        return "vec4(1.0, 0.0, 0.0, 1.0)"
+    if atype.startswith("ivec"):
+        return f"{atype}(0)"
+    if atype in ("int", "uint"):
+        return "0" if atype == "int" else "0u"
+    return f"{atype}(0.0)"
+
+
+def patch_vertex_pass(
+    pass_name: str,
+    expanded_source: str,
+    option_by_glsl: dict[str, ManifestOption],
+    varying_link: VaryingLinkResult,
+    *,
+    pass_stage: str = "gbuffers",
+    vertex_layout: str = "renderchunk",
+    pack_constants: dict[str, tuple[str, str]] | None = None,
+) -> VertexPatchResult:
+    """Patch an Iris/OptiFine vertex shader (.vsh) onto the Bedrock 26.70 RenderChunk bridge."""
+    warnings: list[str] = []
+    errors: list[str] = []
+    raw_src = expanded_source.replace("\r\n", "\n").replace("\r", "\n")
+    vm = _VERSION_LINE_RE.search(raw_src)
+    source_version = f"{vm.group(1)} {vm.group(2) or ''}".strip() if vm else "unspecified"
+    is_shadow = pass_stage == "shadow"
+
+    custom_attr_types: dict[str, str] = {}
+    declared_uniform_names: set[str] = set()
+    custom_uniform_fallbacks: list[tuple[str, str, str]] = []
+    seen_option_defs: set[str] = set()
+    pass_optifine_consts: dict[str, tuple[str, str]] = {}
+    top_level_option_macros: set[str] = set()
+
+    body_lines = raw_src.split("\n")
+    brace_d = 0
+    for ln in body_lines:
+        st = ln.strip()
+        if st.startswith("#") and re.match(r"^#[ \t]*(?:if|ifdef|ifndef|elif)\b", st) and brace_d == 0:
+            for opt_name in option_by_glsl:
+                if re.search(rf"\b{re.escape(opt_name)}\b", st):
+                    top_level_option_macros.add(opt_name)
+        else:
+            co = _strip_comments_keep_newlines(ln)
+            brace_d = max(0, brace_d + co.count("{") - co.count("}"))
+
+    cleaned_lines: list[str] = []
+    brace_d = 0
+    for line in body_lines:
+        if re.match(r"^[ \t]*#[ \t]*version\b", line):
+            continue
+        em = _EXT_LINE_RE.match(line)
+        if em:
+            ext_name = em.group(1)
+            if ext_name in _CORE_IN_450_EXTENSIONS:
+                continue
+            if ext_name.startswith(("GL_ARB_", "GL_EXT_", "GL_OES_")):
+                cleaned_lines.append(f"// [MRTX stripped extension] {line.strip()}")
+                continue
+        sm_const = _CONST_SPECIAL_IRIS_RE.match(line)
+        if sm_const:
+            ctype, cname, cval = sm_const.group(1), sm_const.group(2), sm_const.group(3).strip()
+            if ctype == "float":
+                cval = cval.rstrip("fF")
+            if cname not in option_by_glsl:
+                pass_optifine_consts[cname] = (ctype, cval)
+            cleaned_lines.append(f"// [MRTX meta] {line.strip()}")
+            continue
+        if _CONST_FORMAT_DECL_RE.match(line):
+            cleaned_lines.append(f"// [MRTX meta] {line.strip()}")
+            continue
+        dm = _DEFINE_LINE_RE.match(line)
+        if dm:
+            sym = dm.group(1)
+            if sym in option_by_glsl and sym not in top_level_option_macros:
+                seen_option_defs.add(sym)
+                continue
+            cleaned_lines.append(line)
+            continue
+        cm = _CONST_LINE_RE.match(line)
+        if cm and cm.group(2) in option_by_glsl:
+            seen_option_defs.add(cm.group(2))
+            continue
+
+        if brace_d == 0 and not line.lstrip().startswith("#"):
+            # Strip Iris/OptiFine vertex attribute / in declarations (we bind Bedrock a_color0/a_position/a_texcoord0/a_texcoord1).
+            im = _VERT_IN_DECL_RE.match(line)
+            if im:
+                atype = im.group(1)
+                names = [n.strip().split("=")[0].strip() for n in im.group(2).split(",")]
+                handled = []
+                for nm in names:
+                    if nm in _IRIS_VERT_INPUT_NAMES:
+                        custom_attr_types[nm] = atype
+                        handled.append(nm)
+                if handled and len(handled) == len(names):
+                    cleaned_lines.append(f"// [MRTX vertex input bridged] {line.strip()}")
+                    continue
+
+            # Strip out / varying declarations (re-emitted cleanly via varying_link with matched locations).
+            om = _VERT_OUT_DECL_RE.match(line)
+            if om:
+                names = [n.strip() for n in om.group(3).split(",") if n.strip()]
+                if names and all(not n.startswith("gl_") for n in names):
+                    cleaned_lines.append(f"// [MRTX linked out] {line.strip()}")
+                    continue
+
+            # Strip uniform declarations for Iris matrices/built-ins & map custom uniforms.
+            um = _UNIFORM_DECL_RE.match(line)
+            if um:
+                utype = um.group(1)
+                names_clean = re.sub(r"/\*.*?\*/", "", um.group(2))
+                names = [
+                    re.sub(r"\[[^\]]*\]", "", n.strip().split("=")[0].strip())
+                    for n in names_clean.split(",")
+                ]
+                names = [n for n in names if n]
+                if _SAMPLER_TYPE_RE.match(utype):
+                    cleaned_lines.append(f"// [MRTX vertex sampler unused] {line.strip()}")
+                    continue
+                unmapped: list[str] = []
+                for uname in names:
+                    if uname in _IRIS_VERT_MAT_NAMES or uname in IRIS_UNIFORM_MAP_V08:
+                        declared_uniform_names.add(uname)
+                    else:
+                        unmapped.append(uname)
+                if not unmapped:
+                    cleaned_lines.append(f"// [MRTX bridged uniform] {line.strip()}")
+                    continue
+                for uname in unmapped:
+                    custom_uniform_fallbacks.append((utype, uname, _default_for_uniform_type(utype, uname)))
+                continue
+
+        co = _strip_comments_keep_newlines(line)
+        brace_d = max(0, brace_d + co.count("{") - co.count("}"))
+        cleaned_lines.append(line)
+
+    const_bool_options = {
+        k: v for k, v in option_by_glsl.items() if v.binding == "constant" and v.opt_type == "bool" and k not in top_level_option_macros
+    }
+    cleaned_lines, converted_bool_opts = _convert_statement_level_ifdefs(cleaned_lines, const_bool_options, warnings)
+    body = "\n".join(cleaned_lines)
+
+    # Detect whether pack uses GL-convention projection matrices for gl_Position.
+    scan0 = _strip_comments_keep_newlines(body)
+    uses_gl_proj_expr = bool(
+        is_shadow
+        or re.search(
+            r"\b(?:projectionMatrix|gl_ProjectionMatrix|gl_ModelViewProjectionMatrix|gbufferProjection|shadowProjection)\b",
+            scan0,
+        )
+    )
+    uses_ftransform = bool(re.search(r"\bftransform\s*\(\s*\)", scan0))
+
+    # Rewrite options.
+    option_expr_map: dict[str, str] = {}
+    spec_const_decls: list[str] = []
+    enum_tag_defines: list[str] = []
+    code_scan = _strip_comments_keep_newlines(body)
+    for glsl_name, mo in option_by_glsl.items():
+        if glsl_name in top_level_option_macros:
+            continue
+        is_ref = bool(re.search(rf"(?<![.\w]){re.escape(glsl_name)}\b", code_scan))
+        is_conv = glsl_name in converted_bool_opts
+        if not is_ref and not is_conv and glsl_name not in seen_option_defs:
+            continue
+        if mo.binding == "uniform":
+            option_expr_map[glsl_name] = f"mrtx_u.customParamsVec[{mo.slot // 4}].{_XYZW[mo.slot % 4]}"
+            if mo.opt_type == "int":
+                option_expr_map[glsl_name] = f"int({option_expr_map[glsl_name]})"
+        else:
+            spec_name = f"MRTX_OPT_{mo.option_id.upper()}"
+            if mo.opt_type == "bool":
+                spec_const_decls.append(f"layout(constant_id = {mo.slot}) const bool {spec_name} = {'true' if mo.default_val else 'false'};")
+            elif mo.opt_type == "int":
+                spec_const_decls.append(f"layout(constant_id = {mo.slot}) const int {spec_name} = {int(mo.default_val)};")
+            elif mo.opt_type == "float":
+                spec_const_decls.append(f"layout(constant_id = {mo.slot}) const float {spec_name} = {repr(float(mo.default_val))};")
+            else:
+                spec_const_decls.append(f"layout(constant_id = {mo.slot}) const int {spec_name} = {int(mo.default_val)};")
+                for eidx, eval_str in enumerate(mo.enum_values):
+                    if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", eval_str):
+                        enum_tag_defines.append(f"#define {eval_str} {eidx}")
+            option_expr_map[glsl_name] = spec_name
+    body, _ = _replace_identifier_map(body, option_expr_map)
+
+    # Rewrite gl_TexCoord[i] -> linked _mrtx_gl_TexCoord_i.
+    for ti in varying_link.texcoord_indices:
+        body = _sub_outside_comments_and_strings(
+            body,
+            re.compile(rf"\bgl_TexCoord\s*\[\s*{ti}\s*\]"),
+            lambda _m, idx=ti: f"_mrtx_gl_TexCoord_{idx}",
+            skip_preprocessor=True,
+        )
+
+    # Rewrite gl_TextureMatrix[0..1] BEFORE generic identifier pass.
+    body = _sub_outside_comments_and_strings(
+        body, re.compile(r"\bgl_TextureMatrix\s*\[\s*0\s*\]"), lambda _m: "mat4(1.0)", skip_preprocessor=True
+    )
+    need_lm_mat = bool(re.search(r"\bgl_TextureMatrix\s*\[\s*1\s*\]", _strip_comments_keep_newlines(body)))
+    if need_lm_mat:
+        body = _sub_outside_comments_and_strings(
+            body, re.compile(r"\bgl_TextureMatrix\s*\[\s*1\s*\]"), lambda _m: "_MRTX_LIGHTMAP_TEX_MAT", skip_preprocessor=True
+        )
+
+    # Shadow stage uses shadowModelView/shadowProjection for camera/modelview/projection aliases.
+    mv_expr = "mrtx_shu.shadowModelView" if is_shadow else "_mrtx_rc.u_modelView"
+    mv_inv_expr = "mrtx_shu.shadowModelViewInverse" if is_shadow else "_mrtx_rigid_inv(_mrtx_rc.u_modelView)"
+    proj_expr = "mrtx_shu.shadowProjection" if is_shadow else "mrtx_eu.gbufferProjection"
+    proj_inv_expr = "mrtx_shu.shadowProjectionInverse" if is_shadow else "mrtx_eu.gbufferProjectionInverse"
+    mvp_expr = f"({proj_expr} * {mv_expr})"
+
+    if uses_ftransform:
+        if is_shadow:
+            ft_expr = "(mrtx_shu.shadowProjection * mrtx_shu.shadowModelView * vec4(a_position, 1.0))"
+        elif uses_gl_proj_expr:
+            # Mixed case: keep clip Z in GL [-1, 1] until wrapper remaps once to Metal [0, 1].
+            ft_expr = "_mrtx_metal_to_gl_clip(_mrtx_rc.u_modelViewProj * vec4(a_position, 1.0))"
+        else:
+            ft_expr = "(_mrtx_rc.u_modelViewProj * vec4(a_position, 1.0))"
+        body = _sub_outside_comments_and_strings(
+            body, re.compile(r"\bftransform\s*\(\s*\)"), lambda _m, e=ft_expr: e, skip_preprocessor=True
+        )
+
+    # Rewrite Iris + OptiFine vertex built-ins & matrices.
+    need_rigid_inv = False
+    vert_map: dict[str, str] = {
+        "vaPosition": "a_position",
+        "vaColor": "a_color0",
+        "vaUV0": "_mrtx_dec_uv0",
+        "vaUV1": "ivec2(0)",
+        "vaUV2": "ivec2(_mrtx_dec_lm * 240.0)",
+        "vaNormal": "vec3(0.0, 1.0, 0.0)",
+        "chunkOffset": "vec3(0.0)",
+        "modelViewMatrix": mv_expr,
+        "modelViewMatrixInverse": mv_inv_expr,
+        "projectionMatrix": proj_expr,
+        "projectionMatrixInverse": proj_inv_expr,
+        "normalMatrix": f"mat3({mv_expr})",
+        "textureMatrix": "mat4(1.0)",
+        "gl_Vertex": "vec4(a_position, 1.0)",
+        "gl_Color": "a_color0",
+        "gl_Normal": "vec3(0.0, 1.0, 0.0)",
+        "gl_MultiTexCoord0": "vec4(_mrtx_dec_uv0, 0.0, 1.0)",
+        "gl_MultiTexCoord1": "vec4(_mrtx_dec_lm * 240.0, 0.0, 1.0)",
+        "gl_MultiTexCoord2": "vec4(_mrtx_dec_lm * 240.0, 0.0, 1.0)",
+        "gl_ModelViewMatrix": mv_expr,
+        "gl_ModelViewMatrixInverse": mv_inv_expr,
+        "gl_ProjectionMatrix": proj_expr,
+        "gl_ProjectionMatrixInverse": proj_inv_expr,
+        "gl_ModelViewProjectionMatrix": mvp_expr,
+        "gl_NormalMatrix": f"mat3({mv_expr})",
+        "gl_FrontColor": "_mrtx_gl_Color",
+        "gl_FogFragCoord": "_mrtx_gl_FogFragCoord",
+        "gl_ClipVertex": "_mrtx_gl_ClipVertex",
+    }
+    body, used_vert_syms = _replace_uniform_identifiers_safe(body, vert_map)
+    if (not is_shadow) and ("modelViewMatrixInverse" in used_vert_syms or "gl_ModelViewMatrixInverse" in used_vert_syms):
+        need_rigid_inv = True
+    uses_clip_vertex = "gl_ClipVertex" in used_vert_syms
+
+    # Rewrite declared Iris/OptiFine built-in uniforms (mrtx_eu / mrtx_shu / mrtx_u).
+    uniform_expr_map = {k: IRIS_UNIFORM_MAP_V08[k].expr for k in declared_uniform_names if k in IRIS_UNIFORM_MAP_V08}
+    body, _ = _replace_uniform_identifiers_safe(body, uniform_expr_map)
+
+    # Emit typed defaults for pack-declared custom vertex attributes (mc_Entity, mc_midTexCoord, at_tangent, at_midBlock).
+    attr_fallback_decls: list[str] = []
+    for aname in ("mc_Entity", "mc_midTexCoord", "at_tangent", "at_midBlock"):
+        if aname in custom_attr_types or re.search(rf"\b{re.escape(aname)}\b", _strip_comments_keep_newlines(body)):
+            atype = custom_attr_types.get(aname, "vec4" if aname in ("mc_Entity", "at_tangent") else "vec2")
+            if aname == "at_midBlock" and aname not in custom_attr_types:
+                atype = "vec4"
+            attr_fallback_decls.append(f"const {atype} {aname} = {_zero_for_attr_type(atype, aname)};")
+
+    fallback_globals: list[str] = []
+    seen_fb: set[str] = set()
+    for utype, uname, expr in custom_uniform_fallbacks:
+        if uname not in seen_fb and utype in _BUILTIN_VARYING_TYPES:
+            seen_fb.add(uname)
+            fallback_globals.append(f"const {utype} {uname} = {expr}; // fallback custom vertex uniform")
+
+    # Rename shader's main() -> _mrtx_user_main() so bridge init & Metal [0,1] Z remap run cleanly even with early returns.
+    main_re = re.compile(r"\bvoid\s+main\s*\(\s*(?:void)?\s*\)\s*\{")
+    if main_re.search(body):
+        body = main_re.sub("void _mrtx_user_main() {", body, count=1)
+        wrapper_lines = [
+            "",
+            "void main() {",
+            "    _mrtx_dec_uv0 = (a_texcoord0 - step(vec2(0.5), a_texcoord0) * 0.5) * 2.0;",
+            "    vec2 _mrtx_lm = a_texcoord1;",
+            "    float _mrtx_lm_max = max(_mrtx_lm.x, _mrtx_lm.y);",
+            "    if (_mrtx_lm_max > 0.0 && _mrtx_lm_max < 0.0003) {",
+            "        _mrtx_lm *= (65535.0 / 15.0);",
+            "    } else if (_mrtx_lm_max >= 0.0003 && _mrtx_lm_max < 0.005) {",
+            "        _mrtx_lm *= (65535.0 / 240.0);",
+            "    } else if (_mrtx_lm_max > 1.001) {",
+            "        _mrtx_lm /= (_mrtx_lm_max > 15.5 ? 240.0 : 15.0);",
+            "    }",
+            "    _mrtx_dec_lm = clamp(_mrtx_lm, vec2(0.0), vec2(1.0));",
+            "    _mrtx_v_viewPos = (_mrtx_rc.u_modelView * vec4(a_position, 1.0)).xyz;",
+            "    _mrtx_v_uv0 = _mrtx_dec_uv0;",
+            "    _mrtx_v_lmUV = _mrtx_dec_lm;",
+            "    _mrtx_user_main();",
+        ]
+        if uses_gl_proj_expr:
+            wrapper_lines.append("    gl_Position.z = 0.5 * (gl_Position.z + gl_Position.w);")
+        wrapper_lines.append("}")
+        body = body.rstrip() + "\n" + "\n".join(wrapper_lines) + "\n"
+    else:
+        errors.append(f"Vertex pass '{pass_name}' has no void main() entry point.")
+
+    # Inject referenced OptiFine directive constants.
+    merged_consts: dict[str, tuple[str, str]] = {}
+    merged_consts.update(OPTIFINE_DEFAULT_CONSTANTS)
+    if pack_constants:
+        merged_consts.update(pack_constants)
+    merged_consts.update(pass_optifine_consts)
+    scan_c = _strip_comments_keep_newlines(body)
+    optifine_const_decls = [
+        f"const {ct} {cn} = {cv};"
+        for cn, (ct, cv) in merged_consts.items()
+        if cn not in option_by_glsl and cn not in seen_fb and re.search(rf"(?<![.\w]){re.escape(cn)}\b", scan_c)
+    ]
+
+    uses_eu = "mrtx_eu." in body
+    uses_shu = "mrtx_shu." in body
+    body = _strip_const_for_dynamic_exprs(body)
+
+    # Emit vertex UBOs at non-colliding bindings 0 (Bedrock _Global), 2 (Frame), 3 (Ext), 4 (Shadow).
+    fu_vert_glsl = MRTX_FRAME_UNIFORMS_GLSL.replace("binding = 0)", f"binding = {VERT_FRAME_UNIFORMS_BUFFER_SLOT})")
+    eu_vert_glsl = MRTX_EXTENDED_UNIFORMS_GLSL.replace("binding = 1)", f"binding = {VERT_EXTENDED_UNIFORMS_BUFFER_SLOT})")
+    shu_vert_glsl = MRTX_SHADOW_UNIFORMS_GLSL.replace("binding = 2)", f"binding = {VERT_SHADOW_UNIFORMS_BUFFER_SLOT})")
+
+    header_parts: list[str] = [
+        "#version 450",
+        f"// Patched by MetalRTX Studio (vertex pass: {pass_name}, stage: {pass_stage}, source GLSL: {source_version}, target: universal)",
+        "#ifndef MC_VERSION",
+        "#define MC_VERSION 12104",
+        "#endif",
+        "#ifndef MC_GL_VERSION",
+        "#define MC_GL_VERSION 410",
+        "#endif",
+        "#ifndef MC_GLSL_VERSION",
+        "#define MC_GLSL_VERSION 410",
+        "#endif",
+        "#ifndef IS_IRIS",
+        "#define IS_IRIS 1",
+        "#endif",
+        "",
+        MRTX_RENDERCHUNK_VGLOBAL_GLSL,
+        "",
+        fu_vert_glsl,
+    ]
+    if uses_eu:
+        header_parts.extend(["", eu_vert_glsl])
+    if uses_shu:
+        header_parts.extend(["", shu_vert_glsl])
+
+    # Verified Standard Bedrock 26.70 RenderChunk attributes (stride 20, bufferIndex 1).
+    header_parts.extend([
+        "",
+        "layout(location = 0) in vec4 a_color0;",
+        "layout(location = 1) in vec3 a_position;",
+        "layout(location = 2) in vec2 a_texcoord0;",
+        "layout(location = 3) in vec2 a_texcoord1;",
+        "",
+    ])
+    for lv in varying_link.internal_varyings:
+        q = f"{lv.qualifier} " if lv.qualifier else ""
+        header_parts.append(f"layout(location = {lv.location}) {q}out {lv.glsl_type} {lv.name};")
+    for lv in varying_link.linked:
+        q = f"{lv.qualifier} " if lv.qualifier else ""
+        header_parts.append(f"layout(location = {lv.location}) {q}out {lv.glsl_type} {lv.name};")
+
+    header_parts.extend([
+        "",
+        "vec2 _mrtx_dec_uv0 = vec2(0.0);",
+        "vec2 _mrtx_dec_lm = vec2(0.0);",
+    ])
+    if uses_clip_vertex:
+        header_parts.append("vec4 _mrtx_gl_ClipVertex = vec4(0.0);")
+    if need_lm_mat:
+        header_parts.append(_MRTX_LIGHTMAP_TEX_MAT_GLSL)
+    if need_rigid_inv:
+        header_parts.extend(["", _MRTX_RIGID_INV_HELPER_GLSL])
+    if uses_ftransform and uses_gl_proj_expr and not is_shadow:
+        header_parts.extend([
+            "",
+            "vec4 _mrtx_metal_to_gl_clip(vec4 _c) { return vec4(_c.x, _c.y, 2.0 * _c.z - _c.w, _c.w); }",
+        ])
+    if spec_const_decls:
+        header_parts.extend(["", *spec_const_decls])
+    if enum_tag_defines:
+        header_parts.extend(["", *dict.fromkeys(enum_tag_defines)])
+    if attr_fallback_decls:
+        header_parts.extend(["", *attr_fallback_decls])
+    if optifine_const_decls:
+        header_parts.extend(["", *optifine_const_decls])
+    if fallback_globals:
+        header_parts.extend(["", *fallback_globals])
+
+    return VertexPatchResult(
+        pass_name=pass_name,
+        glsl_source="\n".join(header_parts) + "\n\n" + body.strip() + "\n",
+        source_version=source_version,
+        vertex_layout=vertex_layout,
+        uses_frame_uniforms=True,
+        uses_extended_uniforms=uses_eu,
+        uses_shadow_uniforms=uses_shu,
+        uses_gl_projection=uses_gl_proj_expr,
+        warnings=warnings,
+        errors=errors,
+    )
 
 
 @dataclass
@@ -496,11 +1130,11 @@ def _replace_uniform_identifiers_safe(code: str, mapping: dict[str, str]) -> tup
 
 
 def _replace_sampler_map(code: str, mapping: dict[str, str]) -> str:
-    """Replace sampler identifiers in code AND `#define ALIAS <sampler>` lines (skipping #undef/#if)."""
+    """Replace sampler identifiers in code AND `#define ALIAS <sampler>` lines (skipping #undef/#if and fn calls)."""
     if not mapping:
         return code
     keys_sorted = sorted(mapping.keys(), key=len, reverse=True)
-    pat = re.compile(r"(?<![.\w])(" + "|".join(re.escape(k) for k in keys_sorted) + r")\b")
+    pat = re.compile(r"(?<![.\w])(" + "|".join(re.escape(k) for k in keys_sorted) + r")\b(?!\s*\()")
     out_lines: list[str] = []
     in_block = False
     for line in code.split("\n"):
@@ -911,8 +1545,11 @@ def patch_fragment_pass(
     vsh_rel_path: str | None = None,
     vsh_source: str | None = None,
     pack_files: dict[str, str] | None = None,
+    pass_stage: str = "composite",
+    varying_link: VaryingLinkResult | None = None,
 ) -> PatchResult:
     """Patch a preprocessed Iris/OptiFine fragment shader into Vulkan GLSL 450."""
+    is_geometry = pass_stage in ("shadow", "gbuffers")
     warnings: list[str] = []
     errors: list[str] = []
     unsupported_exts: list[str] = []
@@ -1101,7 +1738,10 @@ def patch_fragment_pass(
                     for uname in names:
                         declared_samplercube.add(uname)
                 for uname in names:
-                    if uname in ALL_KNOWN_SAMPLERS or uname in BUFFER_ALIASES:
+                    if is_geometry and uname in _GEOM_SAMPLER_ALIASES:
+                        canon = _GEOM_SAMPLER_ALIASES[uname]
+                        declared_samplers[uname] = canon
+                    elif uname in ALL_KNOWN_SAMPLERS or uname in BUFFER_ALIASES:
                         canon = BUFFER_ALIASES.get(uname, uname)
                         declared_samplers[uname] = canon
                         if "Shadow" in utype:
@@ -1181,11 +1821,11 @@ def patch_fragment_pass(
     if uses_shadow2d_cmp:
         compat_tags.append("shadow2d_sw_compare")
 
-    # Lift matching vertex shader (.vsh) varying computations into fragment helper (v0.8+).
+    # Lift matching vertex shader (.vsh) varying computations into fragment helper (v0.8+, fullscreen only).
     fsh_varying_names = {vn for _q, _vt, vn in kept_varyings}
     lifted_vsh = None
     vsh_computed_varyings: set[str] = set()
-    if use_v08_ubos and vsh_source and vsh_rel_path and pack_files is not None:
+    if not is_geometry and use_v08_ubos and vsh_source and vsh_rel_path and pack_files is not None:
         lifted_vsh = lift_vsh_varyings(
             vsh_rel_path=vsh_rel_path,
             vsh_raw_source=vsh_source,
@@ -1235,13 +1875,31 @@ def patch_fragment_pass(
         skip_preprocessor=True,
     )
 
-    # Replace legacy gl_Color with neutral vec4(1.0) fallback.
+    # Replace legacy gl_Color: linked varying for geometry passes, neutral vec4(1.0) for fullscreen.
     if re.search(r"\bgl_Color\b", _strip_comments_keep_newlines(body)):
-        compat_tags.append("gl_color_fallback")
-        warnings.append("Replaced legacy 'gl_Color' with neutral vec4(1.0) fallback.")
-        body = _sub_outside_comments_and_strings(
-            body, re.compile(r"\bgl_Color\b"), lambda _m: "vec4(1.0)", skip_preprocessor=True
-        )
+        if is_geometry and varying_link is not None and varying_link.uses_gl_color:
+            body = _sub_outside_comments_and_strings(
+                body, re.compile(r"\bgl_Color\b"), lambda _m: "_mrtx_gl_Color", skip_preprocessor=True
+            )
+        else:
+            compat_tags.append("gl_color_fallback")
+            warnings.append("Replaced legacy 'gl_Color' with neutral vec4(1.0) fallback.")
+            body = _sub_outside_comments_and_strings(
+                body, re.compile(r"\bgl_Color\b"), lambda _m: "vec4(1.0)", skip_preprocessor=True
+            )
+    if is_geometry:
+        if varying_link is not None and varying_link.uses_fog_frag_coord:
+            body = _sub_outside_comments_and_strings(
+                body, re.compile(r"\bgl_FogFragCoord\b"), lambda _m: "_mrtx_gl_FogFragCoord", skip_preprocessor=True
+            )
+        if re.search(r"\bat_tangent\b", _strip_comments_keep_newlines(body)):
+            body = _sub_outside_comments_and_strings(
+                body, re.compile(r"\bat_tangent\b"), lambda _m: "_mrtx_geom_tangent()", skip_preprocessor=True
+            )
+        if re.search(r"\b(?:gl_Normal|vaNormal)\b", _strip_comments_keep_newlines(body)):
+            body = _sub_outside_comments_and_strings(
+                body, re.compile(r"\b(?:gl_Normal|vaNormal)\b"), lambda _m: "_mrtx_geom_normal()", skip_preprocessor=True
+            )
 
     # Replace legacy GLSL 120 gl_Fog.* built-ins with MRTXFrameUniforms / standard fallbacks.
     if re.search(r"\bgl_Fog\b", _strip_comments_keep_newlines(body)):
@@ -1281,48 +1939,75 @@ def patch_fragment_pass(
             "Normalized legacy desktop-HDR pre-tonemap gain (350x / 50x -> 1.0x / 1.5x) for sRGB Bedrock scene input."
         )
 
-    # Map varyings: texcoord (vec2 OR vec4) -> layout(location = 0) in vec2 <name>; extras -> deduplicated fallback globals.
+    # Map varyings: geometry stages use linked locations from link_varying_interface;
+    # fullscreen stages map texcoord -> layout(location = 0) in vec2 and extras -> fallback globals.
     in_decls: list[str] = []
     fallback_globals: list[str] = []
     struct_fallback_varyings: list[tuple[str, str]] = []
     seen_fallback_names: set[str] = set()
     texcoord_name: str | None = None
     vec4_texcoord_aliases: list[str] = []
-    for qual, vtype, vname in kept_varyings:
-        is_uv_varying = ("texcoord" in vname.lower() or "uv" in vname.lower() or "coord" in vname.lower())
-        if vtype == "vec2" and texcoord_name is None and is_uv_varying:
-            texcoord_name = vname
-            seen_fallback_names.add(vname)
-            q_prefix = f"{qual} " if qual else ""
-            in_decls.append(f"layout(location = 0) {q_prefix}in vec2 {vname};")
-        elif vtype == "vec4" and is_uv_varying and texcoord_name is None:
-            # Classic OptiFine packs (SEUS Renewed, SEUS v11) declare `varying vec4 texcoord;`.
-            # Map to fullscreen UV vec4(_mrtx_texcoord, 0.0, 1.0) so shaders never sample (0, 0)!
-            texcoord_name = "_mrtx_texcoord"
-            seen_fallback_names.add("_mrtx_texcoord")
-            seen_fallback_names.add(vname)
-            q_prefix = f"{qual} " if qual else ""
-            in_decls.append(f"layout(location = 0) {q_prefix}in vec2 _mrtx_texcoord;")
-            vec4_texcoord_aliases.append(vname)
-            compat_tags.append("vec4_texcoord_remapped")
-        elif vname in seen_fallback_names:
-            continue
-        elif vtype in _BUILTIN_VARYING_TYPES:
-            seen_fallback_names.add(vname)
-            default_expr = _default_for_varying(vtype, vname)
-            if vname in vsh_computed_varyings:
-                fallback_globals.append(f"{vtype} {vname} = {default_expr}; // lifted from .vsh")
+    if is_geometry and varying_link is not None:
+        for lv in varying_link.internal_varyings:
+            q_prefix = f"{lv.qualifier} " if lv.qualifier else ""
+            in_decls.append(f"layout(location = {lv.location}) {q_prefix}in {lv.glsl_type} {lv.name};")
+            seen_fallback_names.add(lv.name)
+        for lv in varying_link.linked:
+            q_prefix = f"{lv.qualifier} " if lv.qualifier else ""
+            in_decls.append(f"layout(location = {lv.location}) {q_prefix}in {lv.glsl_type} {lv.name};")
+            seen_fallback_names.add(lv.name)
+        for ft, fn in varying_link.fsh_only:
+            if fn in seen_fallback_names:
+                continue
+            seen_fallback_names.add(fn)
+            if ft in _BUILTIN_VARYING_TYPES:
+                default_expr = _default_for_varying(ft, fn)
+                fallback_globals.append(f"const {ft} {fn} = {default_expr}; // unwritten varying fallback")
             else:
-                fallback_globals.append(f"const {vtype} {vname} = {default_expr}; // fallback varying")
-                warnings.append(
-                    f"Varying '{vtype} {vname}' has no fullscreen VS counterpart; initialized to {default_expr}."
-                )
-        else:
-            seen_fallback_names.add(vname)
-            struct_fallback_varyings.append((vtype, vname))
-            warnings.append(
-                f"Struct varying '{vtype} {vname}' has no fullscreen VS counterpart; replaced with zero-initialized global."
+                struct_fallback_varyings.append((ft, fn))
+        for ti in varying_link.texcoord_indices:
+            body = _sub_outside_comments_and_strings(
+                body,
+                re.compile(rf"\bgl_TexCoord\s*\[\s*{ti}\s*\]"),
+                lambda _m, idx=ti: f"_mrtx_gl_TexCoord_{idx}",
+                skip_preprocessor=True,
             )
+    else:
+        for qual, vtype, vname in kept_varyings:
+            is_uv_varying = ("texcoord" in vname.lower() or "uv" in vname.lower() or "coord" in vname.lower())
+            if vtype == "vec2" and texcoord_name is None and is_uv_varying:
+                texcoord_name = vname
+                seen_fallback_names.add(vname)
+                q_prefix = f"{qual} " if qual else ""
+                in_decls.append(f"layout(location = 0) {q_prefix}in vec2 {vname};")
+            elif vtype == "vec4" and is_uv_varying and texcoord_name is None:
+                # Classic OptiFine packs (SEUS Renewed, SEUS v11) declare `varying vec4 texcoord;`.
+                # Map to fullscreen UV vec4(_mrtx_texcoord, 0.0, 1.0) so shaders never sample (0, 0)!
+                texcoord_name = "_mrtx_texcoord"
+                seen_fallback_names.add("_mrtx_texcoord")
+                seen_fallback_names.add(vname)
+                q_prefix = f"{qual} " if qual else ""
+                in_decls.append(f"layout(location = 0) {q_prefix}in vec2 _mrtx_texcoord;")
+                vec4_texcoord_aliases.append(vname)
+                compat_tags.append("vec4_texcoord_remapped")
+            elif vname in seen_fallback_names:
+                continue
+            elif vtype in _BUILTIN_VARYING_TYPES:
+                seen_fallback_names.add(vname)
+                default_expr = _default_for_varying(vtype, vname)
+                if vname in vsh_computed_varyings:
+                    fallback_globals.append(f"{vtype} {vname} = {default_expr}; // lifted from .vsh")
+                else:
+                    fallback_globals.append(f"const {vtype} {vname} = {default_expr}; // fallback varying")
+                    warnings.append(
+                        f"Varying '{vtype} {vname}' has no fullscreen VS counterpart; initialized to {default_expr}."
+                    )
+            else:
+                seen_fallback_names.add(vname)
+                struct_fallback_varyings.append((vtype, vname))
+                warnings.append(
+                    f"Struct varying '{vtype} {vname}' has no fullscreen VS counterpart; replaced with zero-initialized global."
+                )
 
     if vec4_texcoord_aliases:
         alias_map = {nm: f"vec4({texcoord_name}, 0.0, 1.0)" for nm in vec4_texcoord_aliases}
@@ -1393,8 +2078,8 @@ def patch_fragment_pass(
         else:
             struct_fallback_varyings.append((utype, uname))
 
-    # Handle gl_TexCoord[0].
-    if re.search(r"\bgl_TexCoord\s*\[\s*0\s*\]", _strip_comments_keep_newlines(body)):
+    # Handle gl_TexCoord[0] (fullscreen fallback only; geometry passes already linked gl_TexCoord[i]).
+    if not is_geometry and re.search(r"\bgl_TexCoord\s*\[\s*0\s*\]", _strip_comments_keep_newlines(body)):
         if texcoord_name is None:
             texcoord_name = "_mrtx_texcoord"
             in_decls.append("layout(location = 0) in vec2 _mrtx_texcoord;")
@@ -1403,9 +2088,8 @@ def patch_fragment_pass(
             re.compile(r"\bgl_TexCoord\s*\[\s*0\s*\](?:\.(?:st|xy))?"),
             lambda _m, tc=texcoord_name: tc,
         )
-        # If someone wrote gl_TexCoord[0].st after .pq or vec4 context, remaining bare matched above.
 
-    if texcoord_name is None:
+    if not is_geometry and texcoord_name is None:
         in_decls.append("layout(location = 0) in vec2 _mrtx_texcoord;")
 
     # Handle gl_FragColor / gl_FragData[N] (clamped safely to Metal's 8-attachment limit 0..7).
@@ -1540,12 +2224,23 @@ def patch_fragment_pass(
     ]
     used_orig_to_canon: dict[str, str] = {}
     for orig, canon in declared_samplers.items():
-        if re.search(rf"(?<![.\w]){re.escape(orig)}\b", code_scan):
+        if re.search(rf"(?<![.\w]){re.escape(orig)}\b(?!\s*\()", code_scan):
             used_orig_to_canon[orig] = canon
 
     used_canons = set(used_orig_to_canon.values())
-    ordered_canons = [c for c in canon_preferred_order if c in used_canons]
-    ordered_canons.extend(sorted(c for c in used_canons if c not in ordered_canons))
+    if is_geometry:
+        # Lock texture(0)=lightmap and texture(1)=gtexture (Bedrock RenderChunk contract).
+        ordered_canons = ["lightmap", "gtexture"]
+        for opt_g in ("normals", "specular"):
+            if opt_g in used_canons:
+                ordered_canons.append(opt_g)
+        for c in canon_preferred_order:
+            if c in used_canons and c not in ordered_canons:
+                ordered_canons.append(c)
+        ordered_canons.extend(sorted(c for c in used_canons if c not in ordered_canons))
+    else:
+        ordered_canons = [c for c in canon_preferred_order if c in used_canons]
+        ordered_canons.extend(sorted(c for c in used_canons if c not in ordered_canons))
 
     tex_decls: list[str] = []
     input_logical_names: list[str] = []
@@ -1560,13 +2255,10 @@ def patch_fragment_pass(
         # in universal / v0.4-v0.6 Standard mode, depthtex0 binds hardware depth (depth2d<float>).
         is_depth0 = (canon == "depthtex0") and (runtime_target != "v0.8")
         is_depth_any = canon in _DEPTH_SAMPLERS
-        # Use combined sampler2D in Vulkan GLSL 450 so user-defined helper functions
-        # accepting `sampler2D` (e.g. cas_filter, get_closest_fragment) compile cleanly.
-        # msl_compiler.py rewrites emitted samplers to shared [[sampler(0)]] / [[sampler(1)]].
         tex_decls.append(f"layout(set = 0, binding = {tex_slot}) uniform sampler2D {tex_var};")
 
-        manifest_name = prior_buffer_outputs.get(canon, canon)
-        if canon not in RUNTIME_TEXTURES and canon not in prior_buffer_outputs:
+        manifest_name = canon if is_geometry else prior_buffer_outputs.get(canon, canon)
+        if not is_geometry and canon not in RUNTIME_TEXTURES and canon not in prior_buffer_outputs:
             warnings.append(
                 f"Pass '{pass_name}' samples '{canon}', which is not provided by MRTXPackManager v0.4.3 "
                 "or written by an earlier pass."
@@ -1866,6 +2558,9 @@ def patch_fragment_pass(
     if fallback_globals:
         header_parts.append("")
         header_parts.extend(fallback_globals)
+    if is_geometry:
+        header_parts.append("")
+        header_parts.append(_MRTX_GEOM_HELPERS_GLSL)
 
     final_glsl = "\n".join(header_parts) + "\n\n" + body.strip() + "\n"
 

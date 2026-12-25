@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Universal G-Buffers — Milestone M1 (`studio/` schema, format preservation, directives, `universal` target) (DONE — committed locally on `universal-gbuffers`, not pushed)
-- **Last updated:** 2026-12-25 (Prompt 048)
+- **Active phase:** Universal G-Buffers — Milestone M2 (Iris-first + OptiFine legacy geometry compiler, varying linker, `-S vert`) (DONE — committed locally on `universal-gbuffers`, not pushed)
+- **Last updated:** 2026-12-25 (Prompt 049)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -596,9 +596,27 @@
 - [x] Verification PASS: `python3 -m unittest discover -s studio/tests -v` (`Ran 24 tests in 35.725s — OK`), `git diff --check` clean, zero `runtime/` edits.
 - [x] Handoff log `docs/agent_logs/2026-12-25_048_gemini-helium-xhigh_universal_gbuffers_m1_schema.md`.
 
+### Prompt 049 — Universal G-Buffers Milestone M2 (Iris-First + OptiFine Legacy Geometry Compiler)
+
+- [x] Stage discovery & Iris fallback inheritance (`studio/converter/contract.py`, `studio/converter/preprocessor.py`):
+  - [x] Added `UNIVERSAL_GEOMETRY_PASSES`, `UNIVERSAL_FALLBACK_TARGETS`, `IRIS_PROGRAM_FALLBACKS`, `VERT_*_BUFFER_SLOT`, `GEOM_*_TEXTURE_SLOT`, `PROTECTED_GEOMETRY_BUILTINS`, and `MRTX_RENDERCHUNK_VGLOBAL_{GLSL,MSL}` (992 B / `0x3E0`).
+  - [x] `load_pack_contents(..., include_geometry=(runtime_target == "universal"))` discovers & pairs `.vsh`+`.fsh` for `shadow*`, `gbuffers_*`, `deferred*`, `composite*`, `final`, resolving fallbacks (`source_program`) while keeping `v0.8` unchanged.
+- [x] Iris + OptiFine vertex patcher & varying linker (`studio/converter/glsl_patcher.py`):
+  - [x] Added `link_varying_interface()` linking internal varyings (`loc 0..2`: `_mrtx_v_viewPos`, `_mrtx_v_uv0`, `_mrtx_v_lmUV`), `gl_FrontColor`/`gl_Color`, `gl_TexCoord[i]`, `gl_FogFragCoord`, and matched `out`/`in` varyings (`loc >= 3`) with merged `flat`/`noperspective`/`smooth` qualifiers and safe `const` defaults for `.fsh`-only inputs.
+  - [x] Added `patch_vertex_pass()` bridging both modern Iris (`vaPosition`, `vaColor`, `vaUV0`, `vaUV2`, `vaNormal`, `modelViewMatrix*`, `projectionMatrix*`, `normalMatrix`, `textureMatrix`, `chunkOffset`) and legacy OptiFine (`gl_Vertex`, `gl_Color`, `gl_Normal`, `gl_MultiTexCoord0..2`, `ftransform()`, `gl_ModelViewMatrix*`, `gl_ProjectionMatrix*`, `gl_ModelViewProjectionMatrix`, `gl_NormalMatrix`, `gl_TextureMatrix[0..1]`, `gl_FrontColor`, `gl_TexCoord[0..7]`, `gl_FogFragCoord`, `gl_ClipVertex`, `mc_Entity`, `mc_midTexCoord`, `at_tangent`, `at_midBlock`) onto Bedrock 26.70 `RenderChunk` attrs `0..3` + `buffer(0)` (`_Global`) + non-colliding vertex UBOs `buffer(2/3/4)`.
+  - [x] Decodes `a_texcoord0` bit-15 flag (`step(0.5, ...)`) and `a_texcoord1` (`0..15` / `0..240` bands); remaps GL `[-1, 1]` Z → Metal `[0, 1]` Z (`0.5 * (z + w)`) without double-converting pure `ftransform()` camera passes.
+  - [x] Extended `patch_fragment_pass()` for `shadow`/`gbuffers` stages: locks `texture(0)=lightmap`, `texture(1)=gtexture` (`normals`/`specular` at `2`/`3`), guards `_replace_sampler_map` with `(?!\s*\()` so `uniform sampler2D texture;` never corrupts GLSL 450 `texture(...)` calls, and injects `dFdx`/`dFdy` `_mrtx_geom_normal()` & `_mrtx_geom_tangent()`.
+- [x] Vertex+fragment MSL compiler, auto-repair guard & validator (`msl_compiler.py`, `auto_repair.py`, `validator.py`, `pipeline.py`):
+  - [x] Added `compile_geometry_pair_to_msl()` (`-S vert` + `-S frag` → combined `shaders/<pass>.metal` with unique `<pass>_vert_in`/`_vert_out`/`_frag_in`/`_frag_out`/`_MRTOut` structs and preserved `[[stage_in]]`/`[[attribute(N)]]`/`[[user(locnN)]]`).
+  - [x] Disabled blind zero-injection in `repair_glsl_errors(..., is_geometry=True)` for `PROTECTED_GEOMETRY_BUILTINS`.
+  - [x] Updated `validator.py` for geometry pairs (checks `MRTXRenderChunkVGlobal` @ `[[buffer(0)]]`, forbids `[[buffer(1)]]` collision, matches fragment `[[user(locnN)]]` types against vertex outputs).
+  - [x] Fixed offset-shift bug caught by test: `_strip_color_attrs_from_struct` now runs on `head` after slicing `code[: m.start()]`.
+- [x] Added `test_m2_modern_iris_geometry_pack_universal`, `test_m2_legacy_optifine_geometry_pack_universal`, and `test_m2_auto_repair_refuses_protected_geometry_builtins_and_z_math`.
+- [x] Verification PASS: `python3 -m unittest discover -s studio/tests -v` (`Ran 27 tests in 55.167s — OK`), `git diff --check` clean, zero `runtime/` changes.
+- [x] Handoff log `docs/agent_logs/2026-12-25_049_gemini-helium-xhigh_universal_gbuffers_m2_geometry_compiler.md`.
+
 ## Exact Next Step
 
-**Milestone M2 — `studio/` Universal Stage Discovery & Vertex+Fragment Compiler (on branch `universal-gbuffers`, no `runtime/` changes yet):**
-1. Extend `studio/converter/preprocessor.py` to discover and pair `.vsh` + `.fsh` for `shadow`, `gbuffers_*` (with OptiFine fallback inheritance), `deferred*`, `composite*`, and `final`.
-2. Add `patch_vertex_pass`, varying location linker (`.vsh` `out` ↔ `.fsh` `in`), and `-S vert` compilation in `msl_compiler.py` using Bedrock `RenderChunk` `buffer(0)`/`buffer(1)` + non-colliding vertex UBO slots (`buffer(2/3/4)`) and Metal `[0, 1]` Z clip-space output.
-3. Update `validator.py` for non-fullscreen vertex+fragment passes and test offline in M3 against `MakeUp-UltraFast` → `BSL` → `Complementary` → `SEUS-Renewed` from `shaders/raw/` into `shaders/prepared/`.
+**Milestone M3 — Offline 4-Pack Matrix & Numeric Dry-Run (on `universal-gbuffers`, no `runtime/` changes yet):**
+1. Convert real packs from `shaders/raw/` into `shaders/prepared/` (`runtime_target="universal"`) in bring-up order: `MakeUp-UltraFast-9.6b.zip` → `BSL_v10.1.10.zip` → `ComplementaryReimagined_r5.10.1 (1).zip` → `SEUS-Renewed-v1.0.1 (1).zip`.
+2. Fix any real-pack GLSL/MSL edge cases surfaced by `glslangValidator`/`spirv-cross`/`validator.py` (failing loudly on protected geometry symbols — zero silent stubs or per-pack hacks).
