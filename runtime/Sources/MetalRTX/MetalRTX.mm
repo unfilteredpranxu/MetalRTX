@@ -20,6 +20,7 @@
 #import "MRTXPackManager.h"
 #import "MetalRTXShaders.h"
 #import "MetalRTXPlanBClassifier.h"
+#import "MetalRTXPlanBMath.h"
 #include "Vendor/fishhook.h"
 
 #import <CoreGraphics/CoreGraphics.h>
@@ -140,6 +141,13 @@ static inline bool planBModeActive() {
     const int m = planBModeAtomic().load(std::memory_order_relaxed);
     return m >= 1 && m <= 3;
 }
+
+struct PlanBLiveCameraFrame {
+    PlanBCameraMatrices mats{};
+    uint32_t frameId = 0;
+    bool valid = false;
+};
+bool planBCopyRecentLiveCamera(PlanBLiveCameraFrame &out);
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -344,6 +352,9 @@ struct ActiveWorldFrame {
     float liveCamBasis[9] = {};
     float liveFullView[16] = {};
     bool hasLiveFullView = false;
+    bool hasLiveNearFar = false;
+    float liveNearPlane = 0.025f;
+    float liveFarPlane = 512.0f;
     float liveCamPos[3] = {0.0f, 64.0f, 0.0f};
     float liveShadowMV[16] = {};
     float liveShadowMVInv[16] = {};
@@ -3000,17 +3011,20 @@ void populateFrameAndExtendedUniforms(const ActiveWorldFrame &frame,
     const float w = static_cast<float>(std::max<NSUInteger>(res.worldColor.width, 1));
     const float h = static_cast<float>(std::max<NSUInteger>(res.worldColor.height, 1));
     const float aspect = w / std::max(h, 1.0f);
-    const float nearZ = 0.025f;
-    const float farZ = 512.0f;
+    const float nearZ = (frame.hasLiveNearFar && std::isfinite(frame.liveNearPlane)) ? frame.liveNearPlane : 0.025f;
+    const float farZ = (frame.hasLiveNearFar && std::isfinite(frame.liveFarPlane)) ? frame.liveFarPlane : 512.0f;
     const double now = CACurrentMediaTime();
     const float guaranteedTime = resolveGuaranteedFrameTime(frame);
     const uint32_t fc = frameCounter().fetch_add(1, std::memory_order_relaxed);
+    const bool isPlanBProj = (std::strcmp(frame.projSrc, "planB") == 0);
 
     // 1. Camera Projection & ModelView matrices (strictly validated; never pass rotated/singular ViewProj).
-    auto isValidProjection = [](const float m[16]) -> bool {
+    auto isValidProjection = [isPlanBProj](const float m[16]) -> bool {
+        const float minDiag = isPlanBProj ? 0.1f : 0.35f;
+        const float maxDiag = isPlanBProj ? 8.0f : 4.0f;
         return std::isfinite(m[0]) && std::isfinite(m[5]) && std::isfinite(m[11]) &&
-               m[0] > 0.35f && m[0] < 4.0f &&
-               m[5] > 0.35f && m[5] < 4.0f &&
+               m[0] > minDiag && m[0] < maxDiag &&
+               m[5] > minDiag && m[5] < maxDiag &&
                std::fabs(m[11]) > 0.01f;
     };
     auto isValidOrthonormal3x3 = [](const float b[9]) -> bool {
@@ -3634,8 +3648,8 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
         su.texelSizeX = 1.0f / static_cast<float>(std::max<NSUInteger>(res.worldColor.width, 1));
         su.texelSizeY = 1.0f / static_cast<float>(std::max<NSUInteger>(res.worldColor.height, 1));
         su.isDepthReversed = frame.isDepthReversed ? 1.0f : 0.0f;
-        su.nearPlane = 0.025f;
-        su.farPlane = 512.0f;
+        su.nearPlane = eu.nearPlane;
+        su.farPlane = eu.farPlane;
         const float dayFactor = std::clamp(std::sin(eu.sunAngle * 6.2831853f) * 2.0f + 0.35f, 0.0f, 1.0f);
         const float rainAtten = 1.0f - std::clamp(eu.rainStrength * 0.35f, 0.0f, 0.5f);
         su.skyLightLevel = std::clamp(lerpF(0.28f, 0.95f, dayFactor) * rainAtten, 0.15f, 1.0f);
@@ -3761,8 +3775,11 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
         const float mvDet = eu.gbufferModelView[0] * (eu.gbufferModelView[5] * eu.gbufferModelView[10] - eu.gbufferModelView[6] * eu.gbufferModelView[9]) -
                             eu.gbufferModelView[1] * (eu.gbufferModelView[4] * eu.gbufferModelView[10] - eu.gbufferModelView[6] * eu.gbufferModelView[8]) +
                             eu.gbufferModelView[2] * (eu.gbufferModelView[4] * eu.gbufferModelView[9] - eu.gbufferModelView[5] * eu.gbufferModelView[8]);
-        const BOOL projFallback = !(frame.hasLiveMatrices && eu.gbufferProjection[0] > 0.35f && eu.gbufferProjection[0] < 4.0f);
-        const BOOL mvFallback = frame.vvActive
+        const bool isPlanBCam = (std::strcmp(frame.projSrc, "planB") == 0);
+        const BOOL projFallback = isPlanBCam
+            ? !(frame.hasLiveMatrices && eu.gbufferProjection[0] > 0.1f && eu.gbufferProjection[0] < 8.0f)
+            : !(frame.hasLiveMatrices && eu.gbufferProjection[0] > 0.35f && eu.gbufferProjection[0] < 4.0f);
+        const BOOL mvFallback = (frame.vvActive || isPlanBCam)
             ? !(frame.hasLiveFullView || frame.hasLiveCamBasis)
             : (!frame.hasLiveCamBasis || (std::fabs(eu.gbufferModelView[0] - 1.0f) < 1e-4f && std::fabs(eu.gbufferModelView[1]) < 1e-4f));
         const float liveFovDeg = (eu.gbufferProjection[5] > 0.05f)
@@ -4784,6 +4801,9 @@ std::atomic<int> &planBLastSkipLogMode() { static auto *v = new std::atomic<int>
 std::atomic<float> &planBFallbackSunX() { static auto *v = new std::atomic<float>(0.30039f); return *v; }
 std::atomic<float> &planBFallbackSunY() { static auto *v = new std::atomic<float>(0.85110f); return *v; }
 std::atomic<float> &planBFallbackSunZ() { static auto *v = new std::atomic<float>(0.43056f); return *v; }
+std::mutex &planBCameraMutex() { static auto *v = new std::mutex(); return *v; }
+PlanBLiveCameraFrame &planBLiveCameraState() { static auto *v = new PlanBLiveCameraFrame(); return *v; }
+std::atomic<uint32_t> &planBCamLastCapturedFrame() { static auto *v = new std::atomic<uint32_t>(0xFFFFFFFFu); return *v; }
 
 enum class PlanBIndexedDrawKind : uint8_t {
     kPlain,
@@ -5256,17 +5276,58 @@ void planBMaybeEmitSkipDiagnostics(int mode, uint32_t frameHooked, uint32_t pres
     }
 }
 
+bool planBCopyRecentLiveCamera(PlanBLiveCameraFrame &out) {
+    const uint32_t curFrameId = planBPresentFrameCounter().load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(planBCameraMutex());
+    const PlanBLiveCameraFrame &st = planBLiveCameraState();
+    if (!st.valid || curFrameId < st.frameId || (curFrameId - st.frameId) > 1u) {
+        return false;
+    }
+    out = st;
+    return true;
+}
+
+void planBTryCaptureLiveCamera(const PlanBEncoderState &snap, uint32_t curFrameId) {
+    id<MTLBuffer> vb0 = snap.vb0;
+    if (!vb0 || vb0.storageMode == MTLStorageModePrivate) return;
+    const uint64_t bufLen = static_cast<uint64_t>(vb0.length);
+    const uint64_t bufOff = static_cast<uint64_t>(snap.vb0Offset);
+    if (bufOff > bufLen || (bufLen - bufOff) < kPlanBVertMinBytes) return;
+    const void *contents = vb0.contents;
+    if (!contents) return;
+
+    float tmp[kPlanBVertMinFloats];
+    std::memcpy(tmp, static_cast<const uint8_t *>(contents) + bufOff, kPlanBVertMinBytes);
+
+    PlanBCameraMatrices mats{};
+    if (!planBExtractLiveCamera(tmp, kPlanBVertMinFloats, mats)) return;
+
+    {
+        std::lock_guard<std::mutex> lock(planBCameraMutex());
+        PlanBLiveCameraFrame &st = planBLiveCameraState();
+        st.mats = mats;
+        st.frameId = curFrameId;
+        st.valid = true;
+    }
+    planBCamLastCapturedFrame().store(curFrameId, std::memory_order_release);
+}
+
 bool planBMaybeHookIndexedDraw(id enc, SEL _cmd, MTLPrimitiveType t, NSUInteger count, MTLIndexType it,
                                id<MTLBuffer> ib, NSUInteger off,
                                PlanBIndexedDrawKind kind,
                                NSUInteger instanceCount, NSInteger baseVertex, NSUInteger baseInstance,
                                IMP orig) {
-    int mode = planBModeAtomic().load(std::memory_order_relaxed);
-    if (mode < 1 || mode > 3) return false;
+    const int mode = planBModeAtomic().load(std::memory_order_relaxed);
+    const bool planBActive = (mode >= 1 && mode <= 3);
+    const uint32_t curFrameId = planBPresentFrameCounter().load(std::memory_order_relaxed);
+    const bool needCamCapture = (planBCamLastCapturedFrame().load(std::memory_order_relaxed) != curFrameId);
+    if (!planBActive && !needCamCapture) return false;
     PlanBRuntimeState &st = planBState();
     auto skipDraw = [&](std::atomic<uint32_t> &counter) {
-        counter.fetch_add(1, std::memory_order_relaxed);
-        planBSkippedDraws().fetch_add(1, std::memory_order_relaxed);
+        if (planBActive) {
+            counter.fetch_add(1, std::memory_order_relaxed);
+            planBSkippedDraws().fetch_add(1, std::memory_order_relaxed);
+        }
         return false;
     };
     PlanBEncoderState snap;
@@ -5292,8 +5353,10 @@ bool planBMaybeHookIndexedDraw(id enc, SEL _cmd, MTLPrimitiveType t, NSUInteger 
     }
     if (!descFound) return skipDraw(st.skip.descMiss);
     if (!descIsRenderChunk4Attr) {
-        st.skip.lastAttrCount.store(cachedDesc.vertexAttrCount, std::memory_order_relaxed);
-        st.skip.lastVDNil.store(cachedDesc.vertexDescriptor == nil ? 1u : 0u, std::memory_order_relaxed);
+        if (planBActive) {
+            st.skip.lastAttrCount.store(cachedDesc.vertexAttrCount, std::memory_order_relaxed);
+            st.skip.lastVDNil.store(cachedDesc.vertexDescriptor == nil ? 1u : 0u, std::memory_order_relaxed);
+        }
         return skipDraw(st.skip.attrMismatch);
     }
     PlanBDrawSignature sig{};
@@ -5315,6 +5378,14 @@ bool planBMaybeHookIndexedDraw(id enc, SEL _cmd, MTLPrimitiveType t, NSUInteger 
     if (match == PLANB_SKIP_TEXTURE_MISMATCH) return skipDraw(st.skip.skipTex);
     if (match == PLANB_SKIP_BUFFER_MISMATCH) return skipDraw(st.skip.skipBuf);
     if (match != PLANB_MATCH_RENDER_CHUNK) return skipDraw(st.skip.skipBuf);
+
+    // Passive camera matrix capture runs once/frame on first valid Standard RenderChunk
+    // draw even when Plan B Mode == OFF so Java packs get live matrices.
+    if (needCamCapture) {
+        planBTryCaptureLiveCamera(snap, curFrameId);
+    }
+    if (!planBActive) return false;
+
     id<MTLRenderPipelineState> planBPso = planBGetOrBuildPSO(origPSO, ((id<MTLRenderCommandEncoder>)enc).device);
     if (!planBPso) return skipDraw(st.skip.psoNil);
 
@@ -7617,6 +7688,33 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
                     std::lock_guard<std::mutex> vvLock(vvLiveMutex());
                     finishedFrame.vvActive = vvLiveState().activeThisFrame;
                 }
+                if (!finishedFrame.vvActive) {
+                    PlanBLiveCameraFrame planBCam{};
+                    if (planBCopyRecentLiveCamera(planBCam)) {
+                        std::memcpy(finishedFrame.liveViewProj, planBCam.mats.projMat, sizeof(finishedFrame.liveViewProj));
+                        std::memcpy(finishedFrame.liveInvViewProj, planBCam.mats.projInv, sizeof(finishedFrame.liveInvViewProj));
+                        std::memcpy(finishedFrame.liveFullView, planBCam.mats.viewMat, sizeof(finishedFrame.liveFullView));
+                        finishedFrame.liveCamBasis[0] = planBCam.mats.viewMat[0];
+                        finishedFrame.liveCamBasis[1] = planBCam.mats.viewMat[4];
+                        finishedFrame.liveCamBasis[2] = planBCam.mats.viewMat[8];
+                        finishedFrame.liveCamBasis[3] = planBCam.mats.viewMat[1];
+                        finishedFrame.liveCamBasis[4] = planBCam.mats.viewMat[5];
+                        finishedFrame.liveCamBasis[5] = planBCam.mats.viewMat[9];
+                        finishedFrame.liveCamBasis[6] = planBCam.mats.viewMat[2];
+                        finishedFrame.liveCamBasis[7] = planBCam.mats.viewMat[6];
+                        finishedFrame.liveCamBasis[8] = planBCam.mats.viewMat[10];
+                        finishedFrame.hasLiveMatrices = true;
+                        finishedFrame.hasLiveFullView = true;
+                        finishedFrame.hasLiveCamBasis = true;
+                        finishedFrame.hasLiveNearFar = true;
+                        finishedFrame.liveNearPlane = planBCam.mats.nearPlane;
+                        finishedFrame.liveFarPlane = planBCam.mats.farPlane;
+                        finishedFrame.projFovDeg = planBCam.mats.fovDeg;
+                        finishedFrame.projOffset = static_cast<uint32_t>(kPlanBVertOffMVP);
+                        std::snprintf(finishedFrame.projSrc, sizeof(finishedFrame.projSrc), "planB");
+                        std::snprintf(finishedFrame.mvSrc, sizeof(finishedFrame.mvSrc), "planB");
+                    }
+                }
                 realDrawableColorForPost = colorTex;
                 hasPostProcessToRun = YES;
                 wf.inWorld = false;
@@ -7657,6 +7755,14 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
                         wf.pass3MatrixDone = false;
                         wf.hasLiveMatrices = false;
                         wf.hasLiveCamBasis = false;
+                        wf.hasLiveFullView = false;
+                        wf.hasLiveNearFar = false;
+                        wf.liveNearPlane = 0.025f;
+                        wf.liveFarPlane = 512.0f;
+                        wf.projOffset = 0;
+                        wf.projFovDeg = 0.0f;
+                        std::snprintf(wf.projSrc, sizeof(wf.projSrc), "fallback70");
+                        std::snprintf(wf.mvSrc, sizeof(wf.mvSrc), "identity");
                         wf.hasLiveFrameTime = false;
                         wf.worldPassIndex = 0; // Pass 1 (Clear+Clear)
                         wf.origColorPtr = colorPtr;

@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 1F — Plan B Phase 1 Polish Complete (DONE ✅)
-- **Last updated:** 2026-12-25 (Prompt 044)
+- **Active phase:** Phase 2A — Live Plan B Camera Matrices & View-Space Sun into FrameUniforms (DONE ✅)
+- **Last updated:** 2026-12-25 (Prompt 045)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -549,6 +549,19 @@
 - [x] `runtime/Sources/MetalRTX/MetalRTXShaders.h` (`planb_renderchunk_fs` `mode == 3`): replaced flat Lambert diffuse with wrap diffuse + hemisphere ambient (`hemi = 0.38 + 0.14 * (n.y * 0.5 + 0.5)`, `light = hemi + 0.52 * mix(wrapNdl, ndl, 0.65)`), giving natural noon lighting on vertical foliage/sides (`top=1.04, side=0.497, bot=0.38`).
 - [x] Verification PASS: classifier `PLANB_CLASSIFIER_TESTS_PASS`, `clang++` ABI `PP=48 Frame=368 Ext=592 Synth=64 Shadow=256 PlanB=64`, `studio/tests` `Ran 22 tests in 0.038s — OK (skipped=19)`, dry-run + compile-order + shader-order + delimiter balance audits OK, `id<MTLRenderPipelineReflection>` 0 matches, `git diff --check` clean.
 - [x] Handoff log `docs/agent_logs/2026-12-25_044_antigravity_planb_phase1_polish.md`.
+
+### Prompt 045 — Plan B Phase 2A: Live Camera Matrices & View-Space Sun into `FrameUniforms`
+
+- [x] Audited `populateFrameAndExtendedUniforms`, `makePerspectiveMatrix4x4` (`fallback70`), `tryExtractVVPerspectiveProj`, `mulBasis3x3Vec3`, and `UNIFORMS_FULL` (`MetalRTX.mm` + `MetalRTXShaders.h`):
+  - Column-major `float[16]` layout (`m[col * 4 + row]`), Y-up (`m[5] > 0`), right-handed `-Z` forward (`m[11] = -1`).
+  - `fallback70` (`makePerspectiveMatrix4x4`) writes Metal `[0, 1]` Z formulas into `out[10]/out[14]`, whereas Java packs / `tryExtractVVPerspectiveProj` expect OpenGL `[-1, 1]` NDC Z (`row2_gl = 2.0 * row2_metal - row3_metal` for Standard-Z Metal `[0, 1]`).
+  - `gbufferModelView` is pure camera rotation (`translation = (0,0,0)`), right-handed `-Z` forward; `sunPosition`/`moonPosition`/`shadowLightPosition`/`upPosition` rotate world vectors by `gbufferModelView` 3x3 rows via `mulBasis3x3Vec3`, normalize, and scale by `100.0f`.
+- [x] Added pure C++17 header `runtime/Sources/MetalRTX/MetalRTXPlanBMath.h` with double-precision `planBInvertMat4Double`, `planBMat4MulDouble`, `planBInvertMat4`, `planBConvertMetalProjToGL`, `planBExtractNearFarFromGLProj`, and `planBExtractLiveCamera` (validates all 48 floats finite, `u_view` orthonormal `|det| ∈ [0.90, 1.10]`, `|det(u_modelView)| >= 1e-6`, `P_metal = u_modelViewProj * inv(u_modelView)`, Metal→OpenGL NDC Z conversion, `P[0], P[5] ∈ (0.1, 8.0)`, `|P[11]| > 0.01`, `P * inv(P) ≈ I`, `near`/`far` extraction with infinite-far fallback).
+- [x] Wired passive once-per-frame capture in `runtime/Sources/MetalRTX/MetalRTX.mm`: `PlanBLiveCameraFrame` + lazy heap singletons (`planBCameraMutex`, `planBLiveCameraState`, `planBCamLastCapturedFrame`), `planBTryCaptureLiveCamera`, `planBCopyRecentLiveCamera` (accepts current or 1-frame-prior capture), runs even when `planBMode == 0` (OFF) without PSO swap or skip-counter pollution.
+- [x] Wired live matrices into `finishedFrame` at `isWorldEnd` (when `!finishedFrame.vvActive`, highest priority), setting `projSrc="planB"`, `projOffset=0x0B0`, `mvSrc="planB"`, `hasLiveNearFar`, and `liveNearPlane`/`liveFarPlane`; forwarded `eu.nearPlane`/`eu.farPlane` to `SynthGBufferUniforms`; updated `isValidProjection` & `UNIFORMS_FULL` (`projFallback`/`mvFallback`) for `planB` without touching VV or `fallback70`/`identity` menu fallback; reset camera fields at `isWorldStart`.
+- [x] Added `runtime/tests/test_planb_math.cpp` (double/float inverse, large chunk translation recovery, Metal→GL NDC Z & `near`/`far`, reverse-Z, live A16 values & infinite-far fallback, identity view, NaN/Inf/singular/non-orthonormal/bad-proj rejections).
+- [x] Verification PASS: `test_planb_classifier` (`PLANB_CLASSIFIER_TESTS_PASS`), `test_planb_math` (`PLANB_MATH_TESTS_PASS`, both `g++` & `clang++ -std=c++17 -Wall -Wextra -Werror`), ABI `PP=48 Frame=368 Ext=592 Synth=64 Shadow=256 PlanB=64`, `studio/tests` `Ran 22 tests in 0.038s — OK (skipped=19)`, compile-order + delimiter balance + `id<MTLRenderPipelineReflection>` 0 matches + `git diff --check` clean.
+- [x] Handoff log `docs/agent_logs/2026-12-25_045_antigravity_planb_phase2a_live_matrices.md`.
 
 ## Exact Next Step
 

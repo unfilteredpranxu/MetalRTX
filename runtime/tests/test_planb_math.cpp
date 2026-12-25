@@ -1,0 +1,246 @@
+#include "../Sources/MetalRTX/MetalRTXPlanBMath.h"
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+
+static void setIdentity(float m[16]) {
+    std::memset(m, 0, sizeof(float) * 16);
+    m[0] = m[5] = m[10] = m[15] = 1.0f;
+}
+
+static void mulMat4(const float a[16], const float b[16], float out[16]) {
+    float tmp[16];
+    for (int c = 0; c < 4; ++c) {
+        for (int r = 0; r < 4; ++r) {
+            float acc = 0.0f;
+            for (int k = 0; k < 4; ++k) acc += a[k * 4 + r] * b[c * 4 + k];
+            tmp[c * 4 + r] = acc;
+        }
+    }
+    std::memcpy(out, tmp, sizeof(tmp));
+}
+
+static void makeMetalStdZPersp(float fovYDeg, float aspect, float n, float f, float out[16]) {
+    std::memset(out, 0, sizeof(float) * 16);
+    const float rad = fovYDeg * (3.14159265358979323846f / 180.0f);
+    const float s = 1.0f / std::tan(rad * 0.5f);
+    out[0] = s / aspect;
+    out[5] = s;
+    out[10] = f / (n - f);
+    out[11] = -1.0f;
+    out[14] = (f * n) / (n - f);
+}
+
+static void makeMetalRevZInfPersp(float fovYDeg, float aspect, float n, float out[16]) {
+    std::memset(out, 0, sizeof(float) * 16);
+    const float rad = fovYDeg * (3.14159265358979323846f / 180.0f);
+    const float s = 1.0f / std::tan(rad * 0.5f);
+    out[0] = s / aspect;
+    out[5] = s;
+    out[10] = 0.0f;
+    out[11] = -1.0f;
+    out[14] = n;
+}
+
+static void makeRotXYZ(float rx, float ry, float rz, float out[16]) {
+    const float cx = std::cos(rx), sx = std::sin(rx);
+    const float cy = std::cos(ry), sy = std::sin(ry);
+    const float cz = std::cos(rz), sz = std::sin(rz);
+    float mx[16], my[16], mz[16], tmp[16];
+    setIdentity(mx); mx[5] = cx; mx[6] = sx; mx[9] = -sx; mx[10] = cx;
+    setIdentity(my); my[0] = cy; my[2] = -sy; my[8] = sy; my[10] = cy;
+    setIdentity(mz); mz[0] = cz; mz[1] = sz; mz[4] = -sz; mz[5] = cz;
+    mulMat4(my, mx, tmp);
+    mulMat4(mz, tmp, out);
+}
+
+static float maxIdentityErr(const float a[16], const float b[16]) {
+    float p[16];
+    mulMat4(a, b, p);
+    float err = 0.0f;
+    for (int c = 0; c < 4; ++c) {
+        for (int r = 0; r < 4; ++r) {
+            const float target = (r == c) ? 1.0f : 0.0f;
+            err = std::max(err, std::fabs(p[c * 4 + r] - target));
+        }
+    }
+    return err;
+}
+
+static void writeBuf(float buf[kPlanBVertMinFloats],
+                     const float uView[16],
+                     const float uMVP[16],
+                     const float uMV[16]) {
+    std::memset(buf, 0, kPlanBVertMinBytes);
+    std::memcpy(buf + (kPlanBVertOffView / sizeof(float)), uView, 64);
+    std::memcpy(buf + (kPlanBVertOffMVP / sizeof(float)), uMVP, 64);
+    std::memcpy(buf + (kPlanBVertOffMV / sizeof(float)), uMV, 64);
+}
+
+int main() {
+    // 1. Exact 4x4 matrix inverse:
+    //    - Double-precision inverse with large translation (789.0) holds to < 1e-12.
+    //    - Float32 inverse round-trip holds to < 1e-5f for both M*inv(M) and inv(M)*M.
+    float rot[16], invRot[16];
+    makeRotXYZ(0.35f, -0.92f, 0.14f, rot);
+    rot[12] = 123.4f;
+    rot[13] = -45.6f;
+    rot[14] = 789.0f;
+    double rotD[16], invRotD[16], prodD[16];
+    for (int i = 0; i < 16; ++i) rotD[i] = static_cast<double>(rot[i]);
+    assert(planBInvertMat4Double(rotD, invRotD));
+    planBMat4MulDouble(invRotD, rotD, prodD);
+    double maxDErr = 0.0;
+    for (int c = 0; c < 4; ++c) {
+        for (int r = 0; r < 4; ++r) {
+            maxDErr = std::max(maxDErr, std::fabs(prodD[c * 4 + r] - ((r == c) ? 1.0 : 0.0)));
+        }
+    }
+    assert(maxDErr < 1e-12);
+
+    rot[12] = 12.34f;
+    rot[13] = -4.56f;
+    rot[14] = 7.89f;
+    assert(planBInvertMat4(rot, invRot));
+    assert(maxIdentityErr(rot, invRot) < 1e-5f);
+    assert(maxIdentityErr(invRot, rot) < 1e-5f);
+
+    float pMetal[16], pMetalInv[16];
+    makeMetalStdZPersp(70.0f, 2360.0f / 1640.0f, 0.025f, 512.0f, pMetal);
+    assert(planBInvertMat4(pMetal, pMetalInv));
+    assert(maxIdentityErr(pMetal, pMetalInv) < 1e-4f);
+
+    // 2. Recover P_gl from MVP = P_metal * MV with large chunk translation + rotation.
+    float uView[16];
+    makeRotXYZ(0.34f, -0.97f, 0.0f, uView);
+    float model[16];
+    setIdentity(model);
+    model[12] = 256.5f;
+    model[13] = -18.25f;
+    model[14] = -412.75f;
+    float uMV[16], uMVP[16];
+    mulMat4(uView, model, uMV);
+    mulMat4(pMetal, uMV, uMVP);
+
+    float buf[kPlanBVertMinFloats];
+    writeBuf(buf, uView, uMVP, uMV);
+
+    PlanBCameraMatrices out{};
+    assert(planBExtractLiveCamera(buf, kPlanBVertMinFloats, out));
+
+    // Check viewMat is pure rotation (translation zeroed) matching uView 3x3.
+    assert(out.viewMat[12] == 0.0f && out.viewMat[13] == 0.0f && out.viewMat[14] == 0.0f && out.viewMat[15] == 1.0f);
+    for (int c = 0; c < 3; ++c) {
+        for (int r = 0; r < 3; ++r) {
+            assert(std::fabs(out.viewMat[c * 4 + r] - uView[c * 4 + r]) < 1e-5f);
+        }
+    }
+    assert(maxIdentityErr(out.viewMat, out.viewInv) < 1e-5f);
+    assert(maxIdentityErr(out.projMat, out.projInv) < 1e-4f);
+
+    // 3. Check OpenGL [-1, 1] NDC Z conversion, Y-up, RH -Z, FOV=70, near=0.025, far=512.
+    assert(out.projMat[0] > 0.0f && out.projMat[5] > 0.0f);
+    assert(std::fabs(out.projMat[11] - (-1.0f)) < 1e-5f);
+    assert(std::fabs(out.fovDeg - 70.0f) < 0.05f);
+    assert(std::fabs(out.nearPlane - 0.025f) < 1e-4f);
+    assert(std::fabs(out.farPlane - 512.0f) < 0.5f);
+    auto zNdcGL = [&](float zView) -> float {
+        const float zClip = out.projMat[10] * zView + out.projMat[14];
+        const float wClip = out.projMat[11] * zView + out.projMat[15];
+        return zClip / wClip;
+    };
+    assert(std::fabs(zNdcGL(-0.025f) - (-1.0f)) < 1e-3f);
+    assert(std::fabs(zNdcGL(-512.0f) - 1.0f) < 1e-3f);
+
+    // 4. Reverse-Z Metal [0, 1] -> OpenGL [-1, 1] conversion.
+    float pRev[16], pRevGL[16];
+    makeMetalRevZInfPersp(75.0f, 1.5f, 0.05f, pRev);
+    planBConvertMetalProjToGL(pRev, pRevGL);
+    const float zNearRev = (pRevGL[10] * -0.05f + pRevGL[14]) / (pRevGL[11] * -0.05f);
+    const float zFarRev = (pRevGL[10] * -10000.0f + pRevGL[14]) / (pRevGL[11] * -10000.0f);
+    assert(std::fabs(zNearRev - (-1.0f)) < 1e-4f);
+    assert(std::fabs(zFarRev - 1.0f) < 1e-3f);
+
+    // 5. Infinite-far Standard Bedrock projection yields near=0.025, fallback far=512.0.
+    float pInf[16];
+    std::memset(pInf, 0, sizeof(pInf));
+    pInf[0] = 0.39324f;
+    pInf[5] = 0.56578f;
+    pInf[10] = -1.0f;
+    pInf[11] = -1.0f;
+    pInf[14] = -0.025f;
+    const float liveView[16] = {
+         0.56078f, -0.27357f,  0.78146f, 0.0f,
+         0.00000f,  0.94384f,  0.33041f, 0.0f,
+        -0.82796f, -0.18529f,  0.52929f, 0.0f,
+         0.00000f,  0.00000f,  0.00000f, 1.0f
+    };
+    float liveMV[16], liveMVP[16];
+    std::memcpy(liveMV, liveView, sizeof(liveMV));
+    liveMV[12] = -5.23f; liveMV[13] = -1.94f; liveMV[14] = 1.12f;
+    mulMat4(pInf, liveMV, liveMVP);
+    writeBuf(buf, liveView, liveMVP, liveMV);
+    assert(planBExtractLiveCamera(buf, kPlanBVertMinFloats, out));
+    assert(std::fabs(out.nearPlane - 0.025f) < 1e-4f);
+    assert(std::fabs(out.farPlane - 512.0f) < 1e-3f);
+    assert(std::fabs(out.projMat[5] / out.projMat[0] - (2360.0f / 1640.0f)) < 1e-2f);
+    assert(out.viewMat[12] == 0.0f && out.viewMat[13] == 0.0f && out.viewMat[14] == 0.0f);
+
+    // 6. Identity view matrix (looking straight along -Z) must be accepted.
+    float id[16];
+    setIdentity(id);
+    mulMat4(pMetal, id, uMVP);
+    writeBuf(buf, id, uMVP, id);
+    assert(planBExtractLiveCamera(buf, kPlanBVertMinFloats, out));
+
+    // 7. Rejections: null, truncated, NaN/Inf, singular MV, bad u_view det/scale, bad proj.
+    assert(!planBExtractLiveCamera(nullptr, kPlanBVertMinFloats, out));
+    assert(!planBExtractLiveCamera(buf, kPlanBVertMinFloats - 1, out));
+
+    writeBuf(buf, uView, uMVP, uMV);
+    buf[(kPlanBVertOffMVP / sizeof(float)) + 5] = std::numeric_limits<float>::quiet_NaN();
+    assert(!planBExtractLiveCamera(buf, kPlanBVertMinFloats, out));
+
+    writeBuf(buf, uView, uMVP, uMV);
+    buf[(kPlanBVertOffView / sizeof(float)) + 0] = std::numeric_limits<float>::infinity();
+    assert(!planBExtractLiveCamera(buf, kPlanBVertMinFloats, out));
+
+    float singMV[16];
+    std::memcpy(singMV, uMV, sizeof(singMV));
+    singMV[0] = singMV[1] = singMV[2] = singMV[3] = 0.0f;
+    writeBuf(buf, uView, uMVP, singMV);
+    assert(!planBExtractLiveCamera(buf, kPlanBVertMinFloats, out));
+
+    float scaledView[16];
+    setIdentity(scaledView);
+    scaledView[0] = 2.0f; scaledView[5] = 0.5f; scaledView[10] = 1.0f; // det=1 but not orthonormal
+    mulMat4(pMetal, scaledView, uMVP);
+    writeBuf(buf, scaledView, uMVP, scaledView);
+    assert(!planBExtractLiveCamera(buf, kPlanBVertMinFloats, out));
+
+    float badDetView[16];
+    setIdentity(badDetView);
+    badDetView[0] = 2.0f; badDetView[5] = 2.0f; badDetView[10] = 2.0f; // det=8
+    mulMat4(pMetal, badDetView, uMVP);
+    writeBuf(buf, badDetView, uMVP, badDetView);
+    assert(!planBExtractLiveCamera(buf, kPlanBVertMinFloats, out));
+
+    float badProj[16];
+    makeMetalStdZPersp(70.0f, 1.5f, 0.025f, 512.0f, badProj);
+    badProj[0] = 0.05f;
+    mulMat4(badProj, uMV, uMVP);
+    writeBuf(buf, uView, uMVP, uMV);
+    assert(!planBExtractLiveCamera(buf, kPlanBVertMinFloats, out));
+
+    float noPersp[16];
+    makeMetalStdZPersp(70.0f, 1.5f, 0.025f, 512.0f, noPersp);
+    noPersp[11] = 0.0f;
+    mulMat4(noPersp, uMV, uMVP);
+    writeBuf(buf, uView, uMVP, uMV);
+    assert(!planBExtractLiveCamera(buf, kPlanBVertMinFloats, out));
+
+    std::printf("PLANB_MATH_TESTS_PASS\n");
+    return 0;
+}
