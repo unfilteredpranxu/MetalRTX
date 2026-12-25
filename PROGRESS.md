@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Universal G-Buffers — Pre-CI Audit Fixes (P0 template dedup + P1 cutout `fc63` + sky-smear clear + pre-water `colortex` snapshot) (DONE — committed locally on `universal-gbuffers`, not pushed)
-- **Last updated:** 2026-12-25 (Prompt 053)
+- **Active phase:** Gate 1 — BSL Golden Target: MRT Reconciliation + On-Device G-Buffer Debug View (DONE — committed and pushed on `universal-gbuffers`)
+- **Last updated:** 2026-12-25 (Prompt 054)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -671,9 +671,18 @@
 - [x] Verification PASS: ABI check (`PP=48 Frame=368 Ext=592 Synth=64 Shadow=256 PlanB=64 PlanBGBuf=32`), `test_planb_classifier` & `test_planb_math` (`g++` & `clang++ -std=c++17 -Wall -Wextra -Werror`), all 11 `runtime/Sources/MetalRTX/` balance/ARC/zero-reflection audits, P1 runtime invariants, `python3 -m unittest discover -s studio/tests -v` (`Ran 31 tests in 121.986s — OK`), `git diff --check` clean, `shaders/` status empty.
 - [x] Handoff log `docs/agent_logs/2026-12-25_053_gemini-helium-xhigh_universal_gbuffers_audit_fixes.md`.
 
+### Prompt 054 — Gate 1: BSL `gbuffers_terrain` MRT Root Cause + Reconciliation + On-Device G-Buffer Debug View
+
+- [x] **BSL `mrt=1` Root Cause Verified:** Confirmed from `shaders/raw/BSL_v10.1.10.zip` (`lib/settings.glsl:64,69`, `shaders.properties:4-7`, `program/gbuffers_terrain.glsl:424-444`) that BSL v10.1.10 default & `profile.HIGH` disable both `MCBL_SS` and `ADVANCED_MATERIALS`, so `gbuffers_terrain` legitimately emits only `/* DRAWBUFFERS:0 */` (forward-lit `colortex0`, `r11f_g11f_b10f`). `C1` is `vlAlbedo`/`vl` (water/composite) and `C2` is TAA history (`colortex2Clear = false`). `gbufferContract` (`scene=0, lm=1, norm=2, mat=3`) is legacy v0.5/v0.6 synthetic metadata only and is ignored in universal mode.
+- [x] **Studio Geometry `output_targets` Reconciliation Fix (`msl_compiler.py`, `pipeline.py`, `validator.py`):** Set `mrt_color_slots = []` for `fragment void` geometry passes, reconciled non-shadow geometry `output_targets` against `compiled.mrt_color_slots` (dropping phantom dead-`#ifdef` targets like BSL `C8/C3/C6/C7`, preserving active MRTs, adding undeclared writes like SEUS `gbuffers_skybasic`, emitting `[]` for `fragment void` passes like `gbuffers_clouds`), and allowed `output_targets == []` for `gbuffers`/`shadow` in `validator.py`. Annotated `gbufferContract` log line as `(legacy synth only, unused in universal)` in `MRTXPackManager.mm`.
+- [x] Re-converted `shaders/prepared/BSL_v10.1.10_universal.mclpack` (`status=PASSED`, `validator passed=True errors=0 warnings=0`, `GEOM_MISMATCHES=0`, `dup_tpl=[]`, `leftovers=[]`, `terrain_fc63=True`, `terrain_discard=True`) and added `test_geom_output_targets_reconciled_with_compiled_msl` in `studio/tests/test_studio.py`.
+- [x] **On-Device G-Buffer Debug View (`MetalRTXMenu.h`, `MetalRTXMenu.mm`, `MetalRTXShaders.h`, `MetalRTX.mm`):** Added in-memory `GBuf Debug` cycle row under `Plan B` (`OFF` -> `C0 Albedo` -> `C1 Lightmap` -> `C2 Normals` -> `C3 Material` -> `Linear Depth` -> `OFF`, default `OFF`) + `mrtx_gbuf_debug_view_frag` (reusing `PostProcessUniforms` 48 B) blitting raw `C0..C3` right after `gbuffers_*` (before `deferred*`/`composite*`) or linearized `depthtex0` (`[0, 1]`, near = dark, far = bright, sky = `1.0`) before MetalFX upscale / hand / HUD.
+- [x] Verification PASS: ABI check (`PP=48 Frame=368 Ext=592 Synth=64 Shadow=256 PlanB=64 PlanBGBuf=32`), `test_planb_classifier` & `test_planb_math` (`g++` & `clang++ -std=c++17 -Wall -Wextra -Werror`), all 8 `runtime/Sources/MetalRTX/` files balanced + zero `id<MTLRenderPipelineReflection>` + zero unqualified `id<...> *` in `MetalRTX.mm`/`MRTXPackManager.mm`, `kPostProcessMSL` balanced, `python3 -m unittest discover -s studio/tests -v` (`Ran 32 tests in 106.223s — OK`), `git diff --check` clean.
+- [x] Handoff log `docs/agent_logs/2026-12-25_054_gemini-helium-high_gate1_bsl_mrt_and_gbuf_debug_view.md`.
+
 ## Exact Next Step
 
-**CI Build & On-Device Bring-Up (M5 Verification → M6 Shadow/Sky/Entities):**
-1. When authorized, push `universal-gbuffers` (or run macOS CI build manually) to compile `MetalRTX.dylib` with `xcodebuild`/`swift build` against `iPhoneOS.sdk` and catch any Objective-C++/Metal compiler errors.
-2. Sideload local `.ipa` via LocalSend → LiveContainer and test prepared universal packs in bring-up order: `MakeUp-UltraFast-9.6b_universal` → `BSL_v10.1.10_universal` → `ComplementaryReimagined_r5.10.1_universal` → `SEUS-Renewed-v1.0.1_universal`, inspecting `UNIV_GBUF:` and `UNIFORMS_FULL` lines in `metalrtx_session_log.txt`.
-3. Milestone M6: dedicated Actor (`gbuffers_entities`) / Sky (`gbuffers_skybasic`, `gbuffers_clouds`) vertex layouts, real `shadow` pass replay, and Iris `renderStage` constants.
+**Gate 2 — Verify Depth Reconstruction + Clean BSL Daylight:**
+1. Pull macOS CI build of `MetalRTX.dylib` from `universal-gbuffers`, sideload local `.ipa` + re-converted `BSL_v10.1.10_universal.mclpack` via LocalSend → LiveContainer.
+2. Toggle `GBuf Debug` on-device (`C0 Albedo`, `C1 Lightmap`, `C2 Normals`, `C3 Material`, `Linear Depth`) to verify BSL's forward-lit `C0` terrain and `depthtex0` linear depth range/Z-convention, then verify clean BSL daylight rendering.
+3. Re-sweep `MakeUp`, `Complementary`, and `SEUS` to pick up the `output_targets` reconciliation fix, then proceed to M6 (`gbuffers_entities` / `gbuffers_skybasic` / `gbuffers_clouds` / `shadow` replay).

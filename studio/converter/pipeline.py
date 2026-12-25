@@ -416,6 +416,20 @@ def convert_pack(
 
             msl_path = pack_dir / compiled.shader_rel_path
             msl_path.write_text(compiled.msl_source, encoding="utf-8")
+            if stage_guess != "shadow":
+                if not compiled.mrt_color_slots:
+                    resolved_geom_targets = []
+                elif len(patch.output_targets) == len(compiled.mrt_color_slots):
+                    resolved_geom_targets = list(patch.output_targets)
+                else:
+                    resolved_geom_targets = [
+                        patch.output_targets[i] if i < len(patch.output_targets) else f"colortex{slot}"
+                        for i, slot in enumerate(compiled.mrt_color_slots)
+                    ]
+                if resolved_geom_targets:
+                    primary_logical = resolved_geom_targets[0]
+                    out_name = f"{primary_logical}_{dp.name}"
+                    pixel_format = config.colortex_formats.get(primary_logical, "rgba16f")
             p_meta = _build_pass_pipeline_meta(dp.name, False, config)
             p_meta["vertex_function"] = compiled.vertex_function
             p_meta["source_program"] = dp.source_program or dp.name

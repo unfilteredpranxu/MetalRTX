@@ -383,7 +383,8 @@ def _validate_manifest(manifest: Any, pack_dir: Path, errors: list[str], warning
             errors.append(f"manifest.json: passes[{i}] 'is_final' must be a boolean.")
         out_targets = p.get("output_targets")
         if out_targets is not None:
-            if not isinstance(out_targets, list) or not all(isinstance(x, str) for x in out_targets) or not out_targets:
+            is_geom_void_ok = p.get("stage") in ("gbuffers", "shadow")
+            if not isinstance(out_targets, list) or not all(isinstance(x, str) for x in out_targets) or (not out_targets and not is_geom_void_ok):
                 errors.append(f"manifest.json: passes[{i}] 'output_targets' must be a non-empty array of strings.")
             elif len(out_targets) > MAX_METAL_COLOR_ATTACHMENTS:
                 errors.append(

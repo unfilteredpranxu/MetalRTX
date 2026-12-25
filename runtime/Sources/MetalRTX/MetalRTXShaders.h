@@ -979,6 +979,43 @@ fragment float4 mrtx_vv_debug_view_frag(
     return float4(safeFinalRGB(albedo), 1.0);
 }
 
+// On-device G-Buffer debug view shader (Gate 1).
+// mode (stored in u.exposure): 1=C0 Albedo, 2=C1 Lightmap, 3=C2 Normals, 4=C3 Material, 5=Linear Depth.
+// u.vibrance > 0.5 indicates colortexTex holds a live target (otherwise outputs black).
+// Uses PostProcessUniforms (48 B) unchanged so all ABIs remain untouched.
+fragment float4 mrtx_gbuf_debug_view_frag(
+    FullscreenOut in [[stage_in]],
+    texture2d<float> colortexTex [[texture(0)]],
+    depth2d<float> worldDepth [[texture(1)]],
+    sampler linSamp [[sampler(0)]],
+    sampler nearSamp [[sampler(1)]],
+    constant PostProcessUniforms &u [[buffer(0)]]
+) {
+    int mode = int(u.exposure + 0.5);
+    float2 uvC = clamp(in.uv, 0.0, 1.0);
+    if (mode == 5) {
+        float dRaw = clamp(normalizeDepth(worldDepth.sample(nearSamp, uvC).r, u.isDepthReversed), 0.0, 1.0);
+        if (dRaw >= 0.99999) {
+            return float4(1.0, 1.0, 1.0, 1.0);
+        }
+        float nearP = max(u.nearPlane, 0.001);
+        float farP = max(u.farPlane, nearP + 0.1);
+        float zLin = linearizeDepth(dRaw, nearP, farP);
+        float vis = clamp((zLin - nearP) / max(farP - nearP, 1e-4), 0.0, 1.0);
+        return float4(vis, vis, vis, 1.0);
+    }
+    if (u.vibrance <= 0.5) {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+    float3 c = colortexTex.sample(nearSamp, uvC).rgb;
+    c = float3(
+        isfinite(c.r) ? clamp(c.r, 0.0, 4.0) : 0.0,
+        isfinite(c.g) ? clamp(c.g, 0.0, 4.0) : 0.0,
+        isfinite(c.b) ? clamp(c.b, 0.0, 4.0) : 0.0
+    );
+    return float4(safeFinalRGB(c), 1.0);
+}
+
 // Pre-water opaque depth snapshot pass: worldDepth (Depth32Float_Stencil8) -> opaqueDepthTex (R32Float).
 fragment float4 mrtx_depth_copy_fs(
     FullscreenOut in [[stage_in]],

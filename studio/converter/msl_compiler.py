@@ -1124,7 +1124,7 @@ def _normalize_geometry_fragment_msl(
             new_params.append(f"{t_type} _mrtx_unused_tex_{canon} [[texture({idx})]]")
 
     is_mrt = False
-    mrt_color_slots: list[int] = [0]
+    mrt_color_slots: list[int] = [] if ret_type == "void" else [0]
     frag_ret_type = ret_type
     mrt_struct_decl = ""
     strip_fout_color_attrs = False

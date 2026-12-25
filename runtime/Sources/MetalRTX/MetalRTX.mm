@@ -81,6 +81,7 @@
 @property (nonatomic, strong) id<MTLDepthStencilState> planBDepthMergeState;
 @property (nonatomic, strong) id<MTLRenderPipelineState> vvGbufBridgePSO;
 @property (nonatomic, strong) id<MTLRenderPipelineState> vvDebugViewPSO;
+@property (nonatomic, strong) id<MTLRenderPipelineState> gbufDebugViewPSO;
 @property (nonatomic, strong) id<MTLComputePipelineState> probePSO;
 @property (nonatomic, strong) id<MTLComputePipelineState> depthProbePSO;
 @property (nonatomic, strong) id<MTLComputePipelineState> texDepthProbePSO;
@@ -1403,6 +1404,13 @@ BOOL ensurePostProcessPipelines(id<MTLDevice> device, MTLPixelFormat outputColor
                 res.vvDebugViewPSO = buildFullscreenPSO(res, vs, @"mrtx_vv_debug_view_frag", outputColorFormat, @"MRTX_VVDebugView", &addedToArchive, &dbgErr);
                 if (!res.vvDebugViewPSO) {
                     NSLog(@"[MetalRTX] mrtx_vv_debug_view_frag PSO error (Standard mode unaffected): %@", dbgErr.localizedDescription ?: @"unknown");
+                }
+            }
+            if (!res.gbufDebugViewPSO || res.psoColorFormat != outputColorFormat) {
+                NSError *gdbgErr = nil;
+                res.gbufDebugViewPSO = buildFullscreenPSO(res, vs, @"mrtx_gbuf_debug_view_frag", outputColorFormat, @"MRTX_GBufDebugView", &addedToArchive, &gdbgErr);
+                if (!res.gbufDebugViewPSO) {
+                    NSLog(@"[MetalRTX] mrtx_gbuf_debug_view_frag PSO error: %@", gdbgErr.localizedDescription ?: @"unknown");
                 }
             }
             if (!res.rgba16fCopyPSO) {
@@ -4026,6 +4034,65 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
 
     const BOOL useMetalFX = (frame.isScaledDown && frame.settings.useMetalFXSpatial &&
                              res.spatialScaler != nil && res.postOut != nil);
+
+    // Gate 1 on-device G-Buffer debug view: blit raw C0..C3 (right after gbuffers_*) or linearized
+    // depthtex0 directly to the final post-process output (before MetalFX upscale / hand / HUD).
+    const int gbufDbgMode = frame.settings.gbufDebugView;
+    if (gbufDbgMode >= 1 && gbufDbgMode <= 5 && res.gbufDebugViewPSO) {
+        id<MTLTexture> dbgColorTex = nil;
+        if (gbufDbgMode <= 4) {
+            const int dbgSlot = gbufDbgMode - 1;
+            dbgColorTex = activeColortex[dbgSlot] ?: getPoolSlotTex(pack.colortexPingA, dbgSlot);
+        }
+        id<MTLTexture> dbgDepthTex = (planBDepthSynced && res.planBSyncedDepthTex) ? res.planBSyncedDepthTex : probeDepthTex;
+        if (gbufDbgMode != 5 || dbgDepthTex != nil) {
+            metalrtx::PostProcessUniforms dbgU{};
+            dbgU.exposure = static_cast<float>(gbufDbgMode);
+            dbgU.vibrance = (dbgColorTex != nil) ? 1.0f : 0.0f;
+            dbgU.isDepthReversed = frame.isDepthReversed ? 1.0f : 0.0f;
+            dbgU.nearPlane = eu.nearPlane;
+            dbgU.farPlane = eu.farPlane;
+            id<MTLTexture> dbgTarget = useMetalFX ? res.postOut : realDrawableColor;
+            encodeFullscreenPass(cmdBuf, dbgTarget, res.gbufDebugViewPSO,
+                                 dbgColorTex ?: res.shadowWhiteTex, dbgDepthTex, nil,
+                                 res.linearSampler, res.nearestSampler, dbgU, @"MRTX_GBufDebugView");
+            if (useMetalFX) {
+#if MRTX_HAS_METALFX_HEADERS
+                if (@available(iOS 16.0, *)) {
+                    id<MTLFXSpatialScaler> scaler = res.spatialScaler;
+                    if (scaler && res.quadCopyPSO) {
+                        if (!res.upscaleOut || res.upscaleOut.width != realDrawableColor.width ||
+                            res.upscaleOut.height != realDrawableColor.height ||
+                            res.upscaleOut.pixelFormat != realDrawableColor.pixelFormat) {
+                            MTLTextureUsage upUsage = scaler.outputTextureUsage |
+                                                      MTLTextureUsageShaderWrite |
+                                                      MTLTextureUsageShaderRead |
+                                                      MTLTextureUsageRenderTarget;
+                            res.upscaleOut = makePrivateTexture(res.device,
+                                                                realDrawableColor.width,
+                                                                realDrawableColor.height,
+                                                                realDrawableColor.pixelFormat,
+                                                                upUsage,
+                                                                @"MRTX_UpscaleOut");
+                        }
+                        if (res.upscaleOut) {
+                            scaler.colorTexture = res.postOut;
+                            scaler.outputTexture = res.upscaleOut;
+                            scaler.inputContentWidth = res.renderW;
+                            scaler.inputContentHeight = res.renderH;
+                            [scaler encodeToCommandBuffer:cmdBuf];
+                            metalrtx::PostProcessUniforms rawCopyU{};
+                            encodeFullscreenPass(cmdBuf, realDrawableColor, res.quadCopyPSO,
+                                                 res.upscaleOut, nil, nil,
+                                                 res.linearSampler, nil, rawCopyU, @"MRTX_UpscaleCopy");
+                        }
+                    }
+                }
+#endif
+            }
+            return YES;
+        }
+    }
 
     NSMutableDictionary<NSString *, id<MTLTexture>> *outputs = [NSMutableDictionary dictionary];
     SEL encSel = @selector(renderCommandEncoderWithDescriptor:);

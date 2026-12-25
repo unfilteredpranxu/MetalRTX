@@ -47,7 +47,8 @@ static MetalRTXSettingsSnapshot g_settings = {
     0,     // dimensionOverride (Auto)
     NO,    // vvShadowBridgeEnabled
     0,     // vvDebugView (0=Off)
-    NO     // skipRedundantVVPasses
+    NO,    // skipRedundantVVPasses
+    0      // gbufDebugView (0=OFF, in-memory only)
 };
 static NSInteger g_guiScaleSetting = 0; // 0=Auto, 1=0.75x, 2=1.0x, 3=1.25x, 4=1.5x
 static BOOL g_settingsLoaded = NO;
@@ -151,7 +152,7 @@ static void saveSettingsLocked(const MetalRTXSettingsSnapshot *s) {
 static MetalRTXSettingsSnapshot defaultSettingsSnapshot(void) {
     MetalRTXSettingsSnapshot d = {
         YES, 0.35f, 0.35f, 1.05f, 0.20f, 1.00f, YES, NO,
-        0, 0, 1.00f, YES, NO, 0, NO, 0, NO
+        0, 0, 1.00f, YES, NO, 0, NO, 0, NO, 0
     };
     return d;
 }
@@ -632,7 +633,7 @@ typedef NS_ENUM(NSInteger, MRTXControlKind) {
         return @[@"Shaders Enabled", @"Exposure", @"Bloom", @"Atmospheric Fog", @"Vibrance", @"Vignette + Sharpen"];
     }
     if ([key isEqualToString:@"planb"]) {
-        return @[@"Plan B Mode"];
+        return @[@"Plan B Mode", @"GBuf Debug"];
     }
     if ([key isEqualToString:@"quality"]) {
         return @[@"Render Scale", @"MetalFX Spatial", @"SS Shadows", @"VV Shadow Bridge",
@@ -1456,6 +1457,11 @@ typedef NS_ENUM(NSInteger, MRTXControlKind) {
             [stack addArrangedSubview:wrap];
             [self refreshPlanBDiagnostics];
         }
+        if (match(@"GBuf Debug")) {
+            [stack addArrangedSubview:[self makeEnumRowWithTitle:@"GBuf Debug" key:@"gbufDebugView"
+                                                        choices:@[@"OFF", @"C0 Albedo", @"C1 Lightmap", @"C2 Normals", @"C3 Material", @"Linear Depth"]
+                                                   currentIndex:st.gbufDebugView]];
+        }
     } else if ([key isEqualToString:@"quality"]) {
         if (match(@"Render Scale")) {
             NSInteger idx = (st.renderScale < 0.70f) ? 2 : ((st.renderScale < 0.88f) ? 1 : 0);
@@ -1678,6 +1684,9 @@ typedef NS_ENUM(NSInteger, MRTXControlKind) {
         } else if ([key isEqualToString:@"vvDebugView"]) {
             int v = (int)next;
             mutateSettings(^{ g_settings.vvDebugView = v; });
+        } else if ([key isEqualToString:@"gbufDebugView"]) {
+            int v = (int)next;
+            mutateSettings(^{ g_settings.gbufDebugView = v; });
         } else if ([key isEqualToString:@"dimensionOverride"]) {
             int v = (int)next;
             mutateSettings(^{ g_settings.dimensionOverride = v; });

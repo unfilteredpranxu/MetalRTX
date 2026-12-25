@@ -1892,6 +1892,98 @@ class EndToEndConversionTests(unittest.TestCase):
         self.assertIn("MRTX_CUTOUT_DISCARD", terr_msl)
         self.assertIn("discard_fragment()", terr_msl)
 
+    def test_geom_output_targets_reconciled_with_compiled_msl(self) -> None:
+        pack_root = self.tmpdir / "GeomTargets_v1.0"
+        (pack_root / "shaders").mkdir(parents=True)
+        vsh = (
+            "#version 120\n"
+            "varying vec2 texcoord;\n"
+            "void main() {\n"
+            "    texcoord = gl_MultiTexCoord0.xy;\n"
+            "    gl_Position = ftransform();\n"
+            "}\n"
+        )
+        # 1) Inactive #ifdef branch declares DRAWBUFFERS:08367, but only gl_FragData[0] is active (like BSL default).
+        (pack_root / "shaders" / "gbuffers_terrain.vsh").write_text(vsh, encoding="utf-8")
+        (pack_root / "shaders" / "gbuffers_terrain.fsh").write_text(
+            "#version 120\n"
+            "uniform sampler2D texture;\n"
+            "varying vec2 texcoord;\n"
+            "void main() {\n"
+            "    /* DRAWBUFFERS:0 */\n"
+            "    gl_FragData[0] = texture2D(texture, texcoord);\n"
+            "    #ifdef UNUSED_ADV_MAT\n"
+            "    /* DRAWBUFFERS:08367 */\n"
+            "    gl_FragData[1] = vec4(1.0);\n"
+            "    gl_FragData[2] = vec4(0.5);\n"
+            "    gl_FragData[3] = vec4(0.25);\n"
+            "    gl_FragData[4] = vec4(0.75);\n"
+            "    #endif\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        # 2) Active 4-target MRT (all 4 declared and written).
+        (pack_root / "shaders" / "gbuffers_water.vsh").write_text(vsh, encoding="utf-8")
+        (pack_root / "shaders" / "gbuffers_water.fsh").write_text(
+            "#version 120\n"
+            "uniform sampler2D texture;\n"
+            "varying vec2 texcoord;\n"
+            "void main() {\n"
+            "    /* DRAWBUFFERS:0367 */\n"
+            "    vec4 c = texture2D(texture, texcoord);\n"
+            "    gl_FragData[0] = c;\n"
+            "    gl_FragData[1] = vec4(0.2, 0.4, 0.0, 1.0);\n"
+            "    gl_FragData[2] = vec4(0.5, 0.5, 1.0, 1.0);\n"
+            "    gl_FragData[3] = vec4(0.1, 0.2, 0.3, 1.0);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        # 3) Undeclared second gl_FragData[1] write (like SEUS gbuffers_skybasic).
+        (pack_root / "shaders" / "gbuffers_skybasic.vsh").write_text(vsh, encoding="utf-8")
+        (pack_root / "shaders" / "gbuffers_skybasic.fsh").write_text(
+            "#version 120\n"
+            "varying vec2 texcoord;\n"
+            "void main() {\n"
+            "    gl_FragData[0] = vec4(texcoord, 0.0, 1.0);\n"
+            "    gl_FragData[1] = vec4(0.0, 1.0, 0.0, 1.0);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        # 4) Void/discard-only geometry pass (like BSL gbuffers_clouds).
+        (pack_root / "shaders" / "gbuffers_clouds.vsh").write_text(vsh, encoding="utf-8")
+        (pack_root / "shaders" / "gbuffers_clouds.fsh").write_text(
+            "#version 120\n"
+            "void main() {\n"
+            "    /* DRAWBUFFERS:0367 */\n"
+            "    discard;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "composite.fsh").write_text(
+            "#version 120\n"
+            "/* DRAWBUFFERS:0 */\n"
+            "uniform sampler2D colortex0;\n"
+            "varying vec2 texcoord;\n"
+            "void main() { gl_FragData[0] = texture2D(colortex0, texcoord); }\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "final.fsh").write_text(
+            "#version 120\n"
+            "uniform sampler2D colortex0;\n"
+            "varying vec2 texcoord;\n"
+            "void main() { gl_FragColor = texture2D(colortex0, texcoord); }\n",
+            encoding="utf-8",
+        )
+        res = convert_pack(pack_root, self.tmpdir / "out_geom_targets", runtime_target="universal")
+        self.assertTrue(res.success, f"Geom targets test failed: {res.validation.errors} / {res.report['passes']}")
+        manifest = json.loads((Path(res.output_dir) / "manifest.json").read_text(encoding="utf-8"))
+        by_name = {p["name"]: p for p in manifest["passes"]}
+        self.assertEqual(by_name["gbuffers_terrain"]["output_targets"], ["colortex0"])
+        self.assertEqual(by_name["gbuffers_water"]["output_targets"], ["colortex0", "colortex3", "colortex6", "colortex7"])
+        self.assertEqual(by_name["gbuffers_skybasic"]["output_targets"], ["colortex0", "colortex1"])
+        self.assertEqual(by_name["gbuffers_clouds"]["output_targets"], [])
+
+
 
 class WebServerTests(unittest.TestCase):
     def setUp(self) -> None:

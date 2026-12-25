@@ -26,6 +26,7 @@ typedef struct MetalRTXSettingsSnapshot {
     BOOL vvShadowBridgeEnabled;  // default NO (experimental VV cascade 0 shadowtex0/1 binding)
     int vvDebugView;             // 0=Off, 1=Albedo, 2=Normals, 3=Depth, 4=Shadow0, 5=Lit/Alb
     BOOL skipRedundantVVPasses;  // default NO (signature-based skip of P39-P41/P44-P56/P57-P68; NEVER skips P42/P43/P71-P73)
+    int gbufDebugView;           // 0=OFF, 1=C0 Albedo, 2=C1 Lightmap, 3=C2 Normals, 4=C3 Material, 5=Linear Depth
 } MetalRTXSettingsSnapshot;
 
 typedef void (*MetalRTXDumpCallback)(void);
