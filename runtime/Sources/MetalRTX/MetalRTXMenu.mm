@@ -15,6 +15,7 @@ extern "C" void MetalRTXPlanBGetDiagnostics(uint32_t *lastFrameHookedDraws,
                                              uint32_t *totalPsoCached,
                                              int32_t *psoCompileStatus,
                                              bool *detectedVV);
+extern "C" const char *MetalRTXPlanBGetSkipDiagnostics(uint32_t *descs, uint32_t *lastAttrCount);
 
 static NSString *const kMRTXVersionBanner = @"MetalRTX v0.8.0";
 static NSString *const kMRTXVersionBadge  = @"v0.8.0";
@@ -1353,8 +1354,17 @@ typedef NS_ENUM(NSInteger, MRTXControlKind) {
         lbl.textColor = mrtxMuted();
     } else {
         const char *pso = (psoStatus == 1) ? "OK" : ((psoStatus < 0) ? "ERR" : "UNBUILT");
-        lbl.text = [NSString stringWithFormat:@"Standard | Hooked: %u draws | PSO: %s | Cache: %u",
-                                              lastFrame, pso, cached];
+        if (lastFrame == 0) {
+            uint32_t descs = 0;
+            uint32_t lastAttr = 0;
+            const char *skipReason = MetalRTXPlanBGetSkipDiagnostics(&descs, &lastAttr);
+            lbl.text = [NSString stringWithFormat:
+                @"Standard | Hooked: %u draws | PSO: %s | Cache: %u | Skip: %s descs=%u attr=%u",
+                lastFrame, pso, cached, skipReason ? skipReason : "none", descs, lastAttr];
+        } else {
+            lbl.text = [NSString stringWithFormat:@"Standard | Hooked: %u draws | PSO: %s | Cache: %u",
+                                                  lastFrame, pso, cached];
+        }
         lbl.textColor = (psoStatus == 1) ? mrtxGreen() : mrtxAmber();
     }
 }

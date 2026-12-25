@@ -4569,6 +4569,7 @@ void captureAttachment(AttachmentSnapshot &out, MTLRenderPassAttachmentDescripto
 // ---------------------------------------------------------------------------
 
 void registerDeviceClass(id<MTLDevice> device);
+void mrx_registerPlanBDeviceIfNeeded(id<MTLDevice> device);
 void registerCommandQueueClass(id<MTLCommandQueue> queue);
 void registerCommandBufferClass(id<MTLCommandBuffer> cmdBuf);
 void registerRenderEncoderClass(id<MTLRenderCommandEncoder> encoder);
@@ -4716,6 +4717,35 @@ struct PlanBEncoderState {
     uint8_t fragBuf0Bytes[kPlanBFragBytesSnap] = {};
 };
 
+struct PlanBSkipCounters {
+    std::atomic<uint32_t> encMiss{0};
+    std::atomic<uint32_t> psoNil{0};
+    std::atomic<uint32_t> descMiss{0};
+    std::atomic<uint32_t> attrMismatch{0};
+    std::atomic<uint32_t> lastAttrCount{0};
+    std::atomic<uint32_t> lastVDNil{0};
+    std::atomic<uint32_t> skipEmpty{0};
+    std::atomic<uint32_t> skipVV{0};
+    std::atomic<uint32_t> skipNoDepth{0};
+    std::atomic<uint32_t> skipTex{0};
+    std::atomic<uint32_t> skipBuf{0};
+};
+
+struct PlanBSkipSnapshot {
+    uint32_t encMiss = 0;
+    uint32_t psoNil = 0;
+    uint32_t descMiss = 0;
+    uint32_t attrMismatch = 0;
+    uint32_t lastAttrCount = 0;
+    bool lastVDNil = false;
+    uint32_t skipEmpty = 0;
+    uint32_t skipVV = 0;
+    uint32_t skipNoDepth = 0;
+    uint32_t skipTex = 0;
+    uint32_t skipBuf = 0;
+    uint32_t descCount = 0;
+};
+
 struct PlanBRuntimeState {
     std::recursive_mutex mutex;
     id<MTLDevice> device = nil;
@@ -4726,6 +4756,8 @@ struct PlanBRuntimeState {
     std::unordered_map<uintptr_t, PlanBPSODescCache> descs;
     std::unordered_map<uintptr_t, id<MTLRenderPipelineState>> psoCache;
     std::unordered_set<uintptr_t> psoFailed;
+    PlanBSkipCounters skip;
+    PlanBSkipSnapshot lastSkip;
 };
 
 PlanBRuntimeState &planBState() { static auto *v = new PlanBRuntimeState(); return *v; }
@@ -4745,6 +4777,9 @@ std::atomic<uint32_t> &planBTotalPsoCached() { static auto *v = new std::atomic<
 std::atomic<int32_t> &planBPsoCompileStatus() { static auto *v = new std::atomic<int32_t>(0); return *v; }
 std::atomic<bool> &planBDetectedVVAtomic() { static auto *v = new std::atomic<bool>(false); return *v; }
 std::atomic<bool> &planBLastFrameDetectedVVAtomic() { static auto *v = new std::atomic<bool>(false); return *v; }
+std::atomic<uint32_t> &planBPresentFrameCounter() { static auto *v = new std::atomic<uint32_t>(0); return *v; }
+std::atomic<uint32_t> &planBLastSkipLogFrame() { static auto *v = new std::atomic<uint32_t>(0xFFFFFFFFu); return *v; }
+std::atomic<int> &planBLastSkipLogMode() { static auto *v = new std::atomic<int>(-999); return *v; }
 extern "C" void MetalRTXSetPlanBMode(int mode) {
     if (mode < 0 || mode > 3) mode = 0;
     const int prev = planBModeAtomic().exchange(mode, std::memory_order_relaxed);
@@ -4753,6 +4788,24 @@ extern "C" void MetalRTXSetPlanBMode(int mode) {
     planBLiveFrameHookedDraws().store(0, std::memory_order_relaxed);
     planBDetectedVVAtomic().store(false, std::memory_order_relaxed);
     planBLastFrameDetectedVVAtomic().store(false, std::memory_order_relaxed);
+    {
+        PlanBRuntimeState &st = planBState();
+        st.skip.encMiss.store(0, std::memory_order_relaxed);
+        st.skip.psoNil.store(0, std::memory_order_relaxed);
+        st.skip.descMiss.store(0, std::memory_order_relaxed);
+        st.skip.attrMismatch.store(0, std::memory_order_relaxed);
+        st.skip.lastAttrCount.store(0, std::memory_order_relaxed);
+        st.skip.lastVDNil.store(0, std::memory_order_relaxed);
+        st.skip.skipEmpty.store(0, std::memory_order_relaxed);
+        st.skip.skipVV.store(0, std::memory_order_relaxed);
+        st.skip.skipNoDepth.store(0, std::memory_order_relaxed);
+        st.skip.skipTex.store(0, std::memory_order_relaxed);
+        st.skip.skipBuf.store(0, std::memory_order_relaxed);
+        std::lock_guard<std::recursive_mutex> lock(st.mutex);
+        st.lastSkip = PlanBSkipSnapshot{};
+    }
+    planBLastSkipLogFrame().store(0xFFFFFFFFu, std::memory_order_relaxed);
+    planBLastSkipLogMode().store(-999, std::memory_order_relaxed);
     NSString *line = [NSString stringWithFormat:@"[PLAN_B] mode=%d (changed from %d)", mode, prev];
     NSLog(@"%@", line);
     MRTXSessionLogAppend(line);
@@ -5029,34 +5082,117 @@ void planBMaybeEmitTelemetry(int mode, const float sunDir[4]) {
     }
 }
 
+const char *planBTopSkipReason(const PlanBSkipSnapshot &s) {
+    const char *reason = "none";
+    uint32_t top = 0;
+    auto pick = [&](const char *name, uint32_t count) {
+        if (count > top) {
+            top = count;
+            reason = name;
+        }
+    };
+    pick("encMiss", s.encMiss);
+    pick("psoNil", s.psoNil);
+    pick("descMiss", s.descMiss);
+    pick("attrMismatch", s.attrMismatch);
+    pick("empty", s.skipEmpty);
+    pick("vv", s.skipVV);
+    pick("noDepth", s.skipNoDepth);
+    pick("tex", s.skipTex);
+    pick("buf", s.skipBuf);
+    return reason;
+}
+
+PlanBSkipSnapshot planBSnapshotFrameSkip() {
+    PlanBSkipSnapshot snap;
+    PlanBRuntimeState &st = planBState();
+    snap.encMiss = st.skip.encMiss.exchange(0, std::memory_order_relaxed);
+    snap.psoNil = st.skip.psoNil.exchange(0, std::memory_order_relaxed);
+    snap.descMiss = st.skip.descMiss.exchange(0, std::memory_order_relaxed);
+    snap.attrMismatch = st.skip.attrMismatch.exchange(0, std::memory_order_relaxed);
+    snap.lastAttrCount = st.skip.lastAttrCount.load(std::memory_order_relaxed);
+    snap.lastVDNil = (st.skip.lastVDNil.load(std::memory_order_relaxed) != 0);
+    snap.skipEmpty = st.skip.skipEmpty.exchange(0, std::memory_order_relaxed);
+    snap.skipVV = st.skip.skipVV.exchange(0, std::memory_order_relaxed);
+    snap.skipNoDepth = st.skip.skipNoDepth.exchange(0, std::memory_order_relaxed);
+    snap.skipTex = st.skip.skipTex.exchange(0, std::memory_order_relaxed);
+    snap.skipBuf = st.skip.skipBuf.exchange(0, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::recursive_mutex> lock(st.mutex);
+        snap.descCount = static_cast<uint32_t>(st.descs.size());
+        st.lastSkip = snap;
+    }
+    return snap;
+}
+
+void planBMaybeEmitSkipDiagnostics(int mode, uint32_t frameHooked, uint32_t presentFrame,
+                                   const PlanBSkipSnapshot &snap) {
+    if (mode < 1 || mode > 3 || frameHooked != 0) return;
+    uint32_t last = planBLastSkipLogFrame().load(std::memory_order_relaxed);
+    const int lastMode = planBLastSkipLogMode().load(std::memory_order_relaxed);
+    const bool due = (last == 0xFFFFFFFFu) || (lastMode != mode) || (presentFrame >= last + 120u);
+    if (!due) return;
+    if (!planBLastSkipLogFrame().compare_exchange_strong(last, presentFrame)) return;
+    planBLastSkipLogMode().store(mode, std::memory_order_relaxed);
+    char line[512];
+    std::snprintf(line, sizeof(line),
+                  "[PLAN_B_SKIP] descs=%u encMiss=%u psoNil=%u descMiss=%u attrMismatch=%u(lastAttr=%u,vdNil=%u) empty=%u vv=%u noDepth=%u tex=%u buf=%u",
+                  snap.descCount,
+                  snap.encMiss,
+                  snap.psoNil,
+                  snap.descMiss,
+                  snap.attrMismatch,
+                  snap.lastAttrCount,
+                  snap.lastVDNil ? 1u : 0u,
+                  snap.skipEmpty,
+                  snap.skipVV,
+                  snap.skipNoDepth,
+                  snap.skipTex,
+                  snap.skipBuf);
+    NSString *msg = [NSString stringWithUTF8String:line];
+    if (msg) {
+        NSLog(@"%@", msg);
+        MRTXSessionLogAppend(msg);
+    }
+}
+
 bool planBMaybeHookIndexedDraw(id enc, SEL _cmd, MTLPrimitiveType t, NSUInteger count, MTLIndexType it,
                                id<MTLBuffer> ib, NSUInteger off, IMP orig) {
     int mode = planBModeAtomic().load(std::memory_order_relaxed);
     if (mode < 1 || mode > 3) return false;
-    auto skipDraw = [&]() {
+    PlanBRuntimeState &st = planBState();
+    auto skipDraw = [&](std::atomic<uint32_t> &counter) {
+        counter.fetch_add(1, std::memory_order_relaxed);
         planBSkippedDraws().fetch_add(1, std::memory_order_relaxed);
         return false;
     };
     PlanBEncoderState snap;
     {
-        std::lock_guard<std::recursive_mutex> lock(planBState().mutex);
+        std::lock_guard<std::recursive_mutex> lock(st.mutex);
         auto mit = planBEncoders().find(reinterpret_cast<uintptr_t>((__bridge void *)enc));
-        if (mit == planBEncoders().end()) return skipDraw();
+        if (mit == planBEncoders().end()) return skipDraw(st.skip.encMiss);
         snap = mit->second;
     }
     id<MTLRenderPipelineState> origPSO = snap.pso;
-    if (!origPSO) return skipDraw();
+    if (!origPSO) return skipDraw(st.skip.psoNil);
     PlanBPSODescCache cachedDesc{};
     bool descFound = false;
+    bool descIsRenderChunk4Attr = false;
     {
-        std::lock_guard<std::recursive_mutex> lock(planBState().mutex);
-        auto dit = planBState().descs.find(reinterpret_cast<uintptr_t>((__bridge const void *)origPSO));
-        if (dit != planBState().descs.end() && dit->second.isRenderChunk4Attr) {
+        std::lock_guard<std::recursive_mutex> lock(st.mutex);
+        auto dit = st.descs.find(reinterpret_cast<uintptr_t>((__bridge const void *)origPSO));
+        if (dit != st.descs.end()) {
             cachedDesc = dit->second;
             descFound = true;
+            descIsRenderChunk4Attr = dit->second.isRenderChunk4Attr;
         }
     }
-    if (!descFound) return skipDraw();
+    if (!descFound) return skipDraw(st.skip.descMiss);
+    if (!descIsRenderChunk4Attr) {
+        st.skip.lastAttrCount.store(cachedDesc.vertexAttrCount, std::memory_order_relaxed);
+        st.skip.lastVDNil.store(cachedDesc.vertexDescriptor == nil ? 1u : 0u, std::memory_order_relaxed);
+        return skipDraw(st.skip.attrMismatch);
+    }
     PlanBDrawSignature sig{};
     sig.colorAttachmentCount = cachedDesc.colorAttachmentCount;
     sig.hasDepth = cachedDesc.hasDepth;
@@ -5069,9 +5205,15 @@ bool planBMaybeHookIndexedDraw(id enc, SEL _cmd, MTLPrimitiveType t, NSUInteger 
     sig.hasFt0_16x16 = (snap.fragTex0W == 16 && snap.fragTex0H == 16);
     sig.hasFt1_1024x1024 = (snap.fragTex1W == 1024 && snap.fragTex1H == 1024);
     sig.indexCount = static_cast<uint32_t>(std::min<NSUInteger>(count, 0xFFFFFFFFu));
-    if (classifyPlanBDraw(sig) != PLANB_MATCH_RENDER_CHUNK) return skipDraw();
+    const PlanBMatchResult match = classifyPlanBDraw(sig);
+    if (match == PLANB_SKIP_EMPTY_DRAW) return skipDraw(st.skip.skipEmpty);
+    if (match == PLANB_SKIP_VV_MODE) return skipDraw(st.skip.skipVV);
+    if (match == PLANB_SKIP_NO_DEPTH) return skipDraw(st.skip.skipNoDepth);
+    if (match == PLANB_SKIP_TEXTURE_MISMATCH) return skipDraw(st.skip.skipTex);
+    if (match == PLANB_SKIP_BUFFER_MISMATCH) return skipDraw(st.skip.skipBuf);
+    if (match != PLANB_MATCH_RENDER_CHUNK) return skipDraw(st.skip.skipBuf);
     id<MTLRenderPipelineState> planBPso = planBGetOrBuildPSO(origPSO);
-    if (!planBPso) return skipDraw();
+    if (!planBPso) return skipDraw(st.skip.psoNil);
 
     metalrtx::PlanBDrawUniforms du{};
     du.mode = static_cast<uint32_t>(mode);
@@ -5100,6 +5242,20 @@ bool planBMaybeHookIndexedDraw(id enc, SEL _cmd, MTLPrimitiveType t, NSUInteger 
     planBLiveFrameHookedDraws().fetch_add(1, std::memory_order_relaxed);
     planBMaybeEmitTelemetry(mode, du.sunDirWorld);
     return true;
+}
+
+extern "C" const char *MetalRTXPlanBGetSkipDiagnostics(uint32_t *descs, uint32_t *lastAttrCount) {
+    PlanBRuntimeState &st = planBState();
+    PlanBSkipSnapshot snap{};
+    uint32_t currentDescCount = 0;
+    {
+        std::lock_guard<std::recursive_mutex> lock(st.mutex);
+        snap = st.lastSkip;
+        currentDescCount = static_cast<uint32_t>(st.descs.size());
+    }
+    if (descs) *descs = currentDescCount;
+    if (lastAttrCount) *lastAttrCount = snap.lastAttrCount;
+    return planBTopSkipReason(snap);
 }
 
 extern "C" void MetalRTXPlanBGetDiagnostics(uint32_t *lastFrameHookedDraws,
@@ -6959,11 +7115,15 @@ static void vvMaybeRunOnP71End(id enc) {
 
 void onFrameBoundaryPresent() {
     MetalRTXMenuNotifyFramePresented();
+    const uint32_t presentFrame = planBPresentFrameCounter().fetch_add(1, std::memory_order_relaxed) + 1u;
     {
         const uint32_t frameHooked = planBLiveFrameHookedDraws().exchange(0, std::memory_order_relaxed);
         planBLastFrameHookedDraws().store(frameHooked, std::memory_order_relaxed);
         const bool wasVV = planBDetectedVVAtomic().exchange(false, std::memory_order_relaxed);
         planBLastFrameDetectedVVAtomic().store(wasVV, std::memory_order_relaxed);
+        const PlanBSkipSnapshot skipSnap = planBSnapshotFrameSkip();
+        const int planBMode = planBModeAtomic().load(std::memory_order_relaxed);
+        planBMaybeEmitSkipDiagnostics(planBMode, frameHooked, presentFrame, skipSnap);
     }
     flushOrArmPassGraphOnPresent();
     flushOrArmVVProbeOnPresent();
@@ -7096,6 +7256,7 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
     if (!orig) return nil;
 
     id<MTLCommandBuffer> cmdBuf = (id<MTLCommandBuffer>)self;
+    mrx_registerPlanBDeviceIfNeeded(cmdBuf.device);
     MTLRenderPassDescriptor *useDescriptor = descriptor;
     BOOL redirectThisPass = NO;
     RedirectedEncoderInfo scaleInfo{};
@@ -7600,7 +7761,7 @@ id<MTLCommandQueue> mrx_newCommandQueueMax(id self, SEL _cmd, NSUInteger maxCoun
 
 id<CAMetalDrawable> mrx_nextDrawable(id self, SEL _cmd) {
     CAMetalLayer *layer = (CAMetalLayer *)self;
-    if (layer && layer.device) registerDeviceClass(layer.device);
+    if (layer && layer.device) mrx_registerPlanBDeviceIfNeeded(layer.device);
     IMP orig = getOrigImp(self, _cmd);
     if (!orig) return nil;
     id<CAMetalDrawable> drawable = reinterpret_cast<id<CAMetalDrawable> (*)(id, SEL)>(orig)(self, _cmd);
@@ -7618,6 +7779,12 @@ id<CAMetalDrawable> mrx_nextDrawable(id self, SEL _cmd) {
     return drawable;
 }
 
+void mrx_setDevice(id self, SEL _cmd, id<MTLDevice> device) {
+    mrx_registerPlanBDeviceIfNeeded(device);
+    IMP orig = getOrigImp(self, _cmd);
+    if (orig) reinterpret_cast<void (*)(id, SEL, id<MTLDevice>)>(orig)(self, _cmd, device);
+}
+
 // ---------------------------------------------------------------------------
 // Dynamic Runtime Class Registration
 // ---------------------------------------------------------------------------
@@ -7629,7 +7796,10 @@ void registerCAMetalLayer() {
         g_cametalLayerSwizzled = true;
     }
     Class cls = [CAMetalLayer class];
-    if (cls) swizzleInstanceMethod(cls, @selector(nextDrawable), reinterpret_cast<IMP>(mrx_nextDrawable));
+    if (cls) {
+        swizzleInstanceMethod(cls, @selector(nextDrawable), reinterpret_cast<IMP>(mrx_nextDrawable));
+        swizzleInstanceMethod(cls, @selector(setDevice:), reinterpret_cast<IMP>(mrx_setDevice));
+    }
 }
 
 static void recordGeomVertexDescriptor(MTLRenderPipelineDescriptor *desc) {
@@ -7718,6 +7888,18 @@ void mrx_newRenderPipelineStateOptsCompletion(id self, SEL _cmd, MTLRenderPipeli
             if (completionHandler) completionHandler(pso, reflection, err);
         } copy];
     reinterpret_cast<void (*)(id, SEL, MTLRenderPipelineDescriptor *, MTLPipelineOption, void (^)(id<MTLRenderPipelineState>, MTLRenderPipelineReflection *, NSError *))>(orig)(self, _cmd, desc, opts, wrapped);
+}
+
+void mrx_registerPlanBDeviceIfNeeded(id<MTLDevice> device) {
+    if (!device) return;
+    Class cls = object_getClass(device);
+    if (!cls) return;
+    const uintptr_t ptr = reinterpret_cast<uintptr_t>(cls);
+    {
+        std::lock_guard<std::mutex> lock(swizzleMutex());
+        if (swizzledDeviceClasses().count(ptr) != 0) return;
+    }
+    registerDeviceClass(device);
 }
 
 void registerDeviceClass(id<MTLDevice> device) {
@@ -7813,7 +7995,7 @@ static id<MTLDevice> mrx_MTLCreateSystemDefaultDevice(void) {
     if (!fn) fn = reinterpret_cast<id<MTLDevice> (*)(void)>(dlsym(RTLD_NEXT, "MTLCreateSystemDefaultDevice"));
     if (!fn) return nil;
     id<MTLDevice> device = fn();
-    if (device) registerDeviceClass(device);
+    if (device) mrx_registerPlanBDeviceIfNeeded(device);
     return device;
 }
 

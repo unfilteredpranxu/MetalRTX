@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
 - **Active phase:** Phase 1D — Plan B Runtime Reliability & Diagnostics (DONE ✅)
-- **Last updated:** 2026-12-25 (Prompt 039)
+- **Last updated:** 2026-12-25 (Prompt 040)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -505,6 +505,15 @@
 - [x] Grep audit: `rg -n "id<MTLRenderPipelineReflection>" runtime` has 0 matches; `MTLRenderPipelineReflection *` present in the completion hook.
 - [x] `git diff --check` clean; commit local only, no push.
 - [x] Handoff log `docs/agent_logs/2026-12-25_039_deepseek-v4.1-flash-free_planb_reflection_class_type.md`.
+
+### Prompt 040 — Phase 1E: Plan B Early-Exit Skip Diagnostics & Device Hook Fallback
+
+- [x] `runtime/Sources/MetalRTX/MetalRTX.mm`: added atomic per-frame Plan B skip counters in `PlanBRuntimeState` for every early exit in `planBMaybeHookIndexedDraw`: `encMiss`, `psoNil`, `descMiss`, `attrMismatch` (with `lastAttrCount` and `lastVDNil`), `skipEmpty`, `skipVV`, `skipNoDepth`, `skipTex`, `skipBuf`; snapshot `descs.size()` and counters at frame boundary.
+- [x] Added throttled `[PLAN_B_SKIP] descs=<N> encMiss=<N> psoNil=<N> descMiss=<N> attrMismatch=<N>(lastAttr=<N>,vdNil=<0|1>) empty=<N> vv=<N> noDepth=<N> tex=<N> buf=<N>` logging to `MRTXSessionLogAppend` every 120 present frames when Plan B mode is active and `frameHooked == 0`, with immediate first log on mode change (reset sentinel/skip state in `MetalRTXSetPlanBMode`).
+- [x] Added `MetalRTXPlanBGetSkipDiagnostics` helper returning top skip reason, current `descs.size()`, and `lastAttrCount`; `MetalRTXMenu.mm` appends `| Skip: <reason> descs=<N> attr=<N>` to the 1-line Plan B banner when `Hooked == 0`.
+- [x] Added idempotent `mrx_registerPlanBDeviceIfNeeded(id<MTLDevice>)` wired from `mrx_MTLCreateSystemDefaultDevice`, `CAMetalLayer.nextDrawable`, new swizzled `CAMetalLayer.setDevice:`, and `mrx_renderCommandEncoderWithDescriptor:` via `cmdBuf.device`.
+- [x] Mandatory verification PASS: classifier `PLANB_CLASSIFIER_TESTS_PASS`, ABI sizes `PP=48, Frame=368, Ext=592, Synth=64, Shadow=256, PlanB=64`, studio tests `22/22 OK`, reflection grep 0 matches, static audit PASS, `git diff --check` clean.
+- [x] Handoff log `docs/agent_logs/2026-12-25_040_deepseek-v4.1-flash-free_planb_early_exit_diagnostics.md`.
 
 ## Exact Next Step
 
