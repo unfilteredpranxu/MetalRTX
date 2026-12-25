@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 1 — Plan B Standard RenderChunk Hook
-- **Last updated:** 2026-12-25 (Prompt 032)
+- **Active phase:** Phase 1A — Plan B Standard RenderChunk Shader & Draw Uniforms (DONE ✅)
+- **Last updated:** 2026-12-25 (Prompt 033)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -446,6 +446,13 @@
 - [x] Created `docs/PLAN_B_STANDARD_SPEC.md` from `/tmp/audit_plan_b.out` (`SANITY checked=13842 mismatches=0`) covering standard `RenderChunk`, `Sky`/`SunMoon`/`Stars`/`Clouds`/`Actor`/`ActorTint`/`ItemInHandColor`/`Particle`/`UI` tables, zero-false-positive classifier (`P03`/`P04`/`P10` vs `P13` UI), Shadow Feasibility, and Phase 1 Hook Blueprint.
 - [x] Verified `.opencode/commands/verify.md` already has `mkdir -p /tmp/opencode` before `abi_check.cpp`.
 - [x] Created handoff log `docs/agent_logs/2026-12-25_032_plan_b_setup_and_spec.md`.
+
+### Prompt 033 — Plan B Phase 1A: Standard RenderChunk Shader & Draw Uniforms
+
+- [x] Added `PlanBDrawUniforms` (`64 B`, `alignas(16)`, `static_assert` size + alignment) with `mode` (`0=Off, 1=Albedo, 2=Normals, 3=SunLit`), `isAlphaTest`, `alphaRef`, `pad`, `sunDirWorld`, `sunColor`, `ambientColor`.
+- [x] Added standalone `kPlanBRenderChunkMSL` matching `docs/PLAN_B_STANDARD_SPEC.md`: 4 non-instanced `RenderChunk` attrs, 992 B vertex `_Global` (`u_view@0x030`, `SubPixelOffset@0x070`, `u_model[0]@0x140`, `u_proj@0x310`), `transpose(u_proj)` jittered column `.z`, fragment `s_LightMapTexture(0)`/`s_MatTexture(1)`, alpha-test discard, guarded `cross(dfdx,dfdy)` flat normal, Albedo/Normals/SunLit outputs.
+- [x] Existing uniform sizes untouched (`PP=48, Frame=368, Ext=592, Synth=64, Shadow=256`); C++17 ABI check PASS, `22/22` unit tests OK, numeric dry-run PASS.
+- [x] Handoff log `docs/agent_logs/2026-12-25_033_plan_b_phase1a_shaders.md`.
 
 ## Exact Next Step
 

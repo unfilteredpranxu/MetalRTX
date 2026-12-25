@@ -1155,6 +1155,149 @@ fragment float4 mrtx_composite_fs(
 }
 )MSL";
 
+// Phase 1A Plan B Standard RenderChunk draw uniforms (64 bytes, 16-byte aligned).
+struct alignas(16) PlanBDrawUniforms {
+    uint32_t mode;            // 0=Off, 1=Albedo, 2=Normals, 3=SunLit
+    uint32_t isAlphaTest;     // non-zero enables alpha-test discard
+    float alphaRef;           // alpha-test threshold
+    float pad;                // 16-byte alignment padding
+    float sunDirWorld[4];     // world-space direction toward sun
+    float sunColor[4];        // linear sun color
+    float ambientColor[4];    // linear ambient color
+};
+static_assert(sizeof(PlanBDrawUniforms) == 64, "PlanBDrawUniforms must stay 64 bytes");
+static_assert(alignof(PlanBDrawUniforms) == 16, "PlanBDrawUniforms must be 16-byte aligned");
+
+// Phase 1A Plan B Standard RenderChunk minimal G-buffer shader.
+// Strictly follows docs/PLAN_B_STANDARD_SPEC.md:
+//   - Non-instanced RenderChunk attributes (no vertex normals/tangents).
+//   - Vertex _Global size 992 B: u_view @ 0x030, SubPixelOffset @ 0x070,
+//     u_model[0] @ 0x140, u_proj @ 0x310.
+//   - Fragment textures: s_LightMapTexture @ texture(0), s_MatTexture @ texture(1).
+static const char *const kPlanBRenderChunkMSL = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+
+struct PlanBRenderChunkIn {
+    float4 a_color0 [[attribute(0)]];
+    float3 a_position [[attribute(1)]];
+    float2 a_texcoord0 [[attribute(2)]];
+    float2 a_texcoord1 [[attribute(3)]];
+};
+
+struct PlanBRenderChunkOut {
+    float4 position [[position]];
+    float3 v_worldPos;
+    float2 v_texcoord0;
+    float2 v_lightmapUV;
+    float4 v_color0;
+};
+
+// Bedrock Standard RenderChunk vertex _Global (992 B / 0x3E0).
+// Offsets audited in docs/PLAN_B_STANDARD_SPEC.md Section 2.3.
+struct PlanBRenderChunkVGlobal {
+    float4 ViewPositionAndTime;   // 0x000
+    float4 RenderChunkFogAlpha;   // 0x010
+    float4 MeshContext;           // 0x020
+    float4x4 u_view;              // 0x030 (64 B)
+    float4 SubPixelOffset;        // 0x070
+    float4 FogColor;              // 0x080
+    float4 FogAndDistanceControl; // 0x090
+    float4 u_prevWorldPosOffset;  // 0x0A0
+    float4x4 u_modelViewProj;     // 0x0B0 (64 B)
+    float4x4 u_modelView;         // 0x0F0 (64 B)
+    float4 u_viewRect;            // 0x130
+    float4x4 u_model[4];          // 0x140 (256 B; u_model[0] = chunk transform)
+    float4 u_alphaRef4;           // 0x240
+    float4x4 u_viewProj;          // 0x250 (64 B)
+    float4x4 u_prevViewProj;      // 0x290 (64 B)
+    float4x4 u_invProj;           // 0x2D0 (64 B)
+    float4x4 u_proj;              // 0x310 (64 B)
+    float4x4 u_invViewProj;       // 0x350 (64 B)
+    float4x4 u_invView;           // 0x390 (64 B)
+    float4 u_viewTexel;           // 0x3D0
+};
+
+// Mirrors PlanBDrawUniforms (64 B) from MetalRTXShaders.h.
+struct PlanBDrawUniforms {
+    uint mode;              // 0=Off, 1=Albedo, 2=Normals, 3=SunLit
+    uint isAlphaTest;       // non-zero enables alpha-test discard
+    float alphaRef;
+    float pad;
+    float4 sunDirWorld;
+    float4 sunColor;
+    float4 ambientColor;
+};
+
+vertex PlanBRenderChunkOut planb_renderchunk_vs(
+    PlanBRenderChunkIn in [[stage_in]],
+    constant PlanBRenderChunkVGlobal &u [[buffer(0)]]
+) {
+    PlanBRenderChunkOut out;
+    float4 worldPos = u.u_model[0] * float4(in.a_position, 1.0);
+    float4 viewPos = u.u_view * float4(worldPos.xyz, 1.0);
+
+    // RenderDragon Metal uses transpose(u_proj); apply SubPixelOffset to the
+    // patched projection matrix column .z before projecting view position.
+    float4x4 patchedProj = transpose(u.u_proj);
+    float4 colZ = patchedProj.columns[2];
+    colZ.xy += u.SubPixelOffset.xy;
+    patchedProj.columns[2] = colZ;
+    float4 clipPos = patchedProj * viewPos;
+
+    out.position = clipPos;
+    out.v_worldPos = worldPos.xyz;
+    out.v_texcoord0 = in.a_texcoord0;
+    out.v_lightmapUV = in.a_texcoord1;
+    out.v_color0 = in.a_color0;
+    return out;
+}
+
+fragment float4 planb_renderchunk_fs(
+    PlanBRenderChunkOut in [[stage_in]],
+    texture2d<float> s_LightMapTexture [[texture(0)]],
+    texture2d<float> s_MatTexture [[texture(1)]],
+    sampler samp [[sampler(0)]],
+    constant PlanBDrawUniforms &u [[buffer(0)]]
+) {
+    float2 matUV = in.v_texcoord0;
+    float4 matSample = s_MatTexture.sample(samp, matUV);
+    if (u.isAlphaTest != 0u && matSample.a < u.alphaRef) {
+        discard_fragment();
+    }
+
+    float4 albedo = matSample * in.v_color0;
+
+    // Flat geometric normal from screen-space derivatives, with zero-length guard.
+    float3 rawN = cross(dfdx(in.v_worldPos), dfdy(in.v_worldPos));
+    float lenSq = dot(rawN, rawN);
+    float3 n = (isfinite(lenSq) && lenSq > 1e-12)
+        ? (rawN * rsqrt(lenSq))
+        : float3(0.0, 1.0, 0.0);
+
+    if (u.mode == 1u) {
+        // Albedo
+        return float4(albedo.rgb, albedo.a);
+    }
+    if (u.mode == 2u) {
+        // Normals: n * 0.5 + 0.5
+        return float4(clamp(n * 0.5 + 0.5, 0.0, 1.0), 1.0);
+    }
+    if (u.mode == 3u) {
+        // SunLit: albedo modulated by ambient + directional sun diffuse.
+        float3 sunDir = u.sunDirWorld.xyz;
+        float sunLenSq = dot(sunDir, sunDir);
+        float3 safeSunDir = (isfinite(sunLenSq) && sunLenSq > 1e-12)
+            ? (sunDir * rsqrt(sunLenSq))
+            : float3(0.0, 1.0, 0.0);
+        float ndl = max(dot(n, safeSunDir), 0.0);
+        float3 lit = albedo.rgb * (u.ambientColor.rgb + u.sunColor.rgb * ndl);
+        return float4(clamp(lit, 0.0, 1.0), albedo.a);
+    }
+    return float4(clamp(albedo.rgb, 0.0, 1.0), albedo.a);
+}
+)MSL";
+
 } // namespace metalrtx
 
 #endif /* METALRTX_SHADERS_H */
