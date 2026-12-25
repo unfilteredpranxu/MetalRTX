@@ -5953,7 +5953,7 @@ BOOL encodePlanBGBufferReplay(id<MTLCommandBuffer> cmdBuf,
 
 static void collectUniversalPassAttachments(MRTXCompiledPass *gp,
                                             MRTXCompiledPack *pack,
-                                            id<MTLTexture> *outTex,
+                                            id<MTLTexture> __strong *outTex,
                                             NSInteger *outAttSlots,
                                             NSInteger *outCtxSlots,
                                             int *outCount,
@@ -6096,7 +6096,7 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
 
     PlanBDrawHookGuard guard;
 
-    auto isOutputTexture = [](id<MTLTexture> cand, id<MTLTexture> const *outs, int outCount) -> bool {
+    auto isOutputTexture = [](id<MTLTexture> cand, id<MTLTexture> __strong const *outs, int outCount) -> bool {
         if (!cand) return false;
         const void *ptr = (__bridge const void *)cand;
         for (int i = 0; i < outCount; ++i) {
@@ -6106,7 +6106,7 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
     };
 
     auto buildGeomRPD = [&](MRTXCompiledPass *gp, BOOL clearDepth,
-                            id<MTLTexture> *outTex, int *outCount) -> MTLRenderPassDescriptor * {
+                            id<MTLTexture> __strong *outTex, int *outCount) -> MTLRenderPassDescriptor * {
         NSInteger attSlots[8] = {}, ctxSlots[8] = {};
         int count = 0;
         collectUniversalPassAttachments(gp, pack, outTex, attSlots, ctxSlots, &count, nullptr);
@@ -6131,7 +6131,7 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
     };
 
     auto bindPassCommon = [&](id<MTLRenderCommandEncoder> enc, MRTXCompiledPass *gp,
-                              id<MTLTexture> const *outTex, int outCount,
+                              id<MTLTexture> __strong const *outTex, int outCount,
                               id<MTLTexture> __strong const *readOverrides) {
         [enc setRenderPipelineState:gp.pipelineState];
         id<MTLDepthStencilState> dss = (gp.depthWriteEnabled || !res.planBDepthReadOnlyState)
@@ -6190,7 +6190,7 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
     };
 
     auto replayKind = [&](id<MTLRenderCommandEncoder> enc, MRTXCompiledPass *gp,
-                          uint8_t wantKind, id<MTLTexture> const *outTex, int outCount,
+                          uint8_t wantKind, id<MTLTexture> __strong const *outTex, int outCount,
                           id<MTLTexture> __strong const *readOverrides) {
         bindPassCommon(enc, gp, outTex, outCount, readOverrides);
         const bool bindVertLM = (gp.vertexInputSlots.count > 0);
