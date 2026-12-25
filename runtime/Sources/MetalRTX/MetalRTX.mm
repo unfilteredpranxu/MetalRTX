@@ -4720,6 +4720,11 @@ std::unordered_map<uintptr_t, PlanBEncoderState> &planBEncoders() {
     return *v;
 }
 std::atomic<int> &planBModeAtomic() { static auto *v = new std::atomic<int>(0); return *v; }
+
+extern "C" void MetalRTXSetPlanBMode(int mode) {
+    if (mode < 0 || mode > 3) mode = 0;
+    planBModeAtomic().store(mode, std::memory_order_relaxed);
+}
 std::atomic<uint64_t> &planBHookedDraws() { static auto *v = new std::atomic<uint64_t>(0); return *v; }
 std::atomic<uint64_t> &planBSkippedDraws() { static auto *v = new std::atomic<uint64_t>(0); return *v; }
 std::atomic<uint32_t> &planBLastTelemetryFrame() { static auto *v = new std::atomic<uint32_t>(0xFFFFFFFFu); return *v; }
@@ -7689,61 +7694,6 @@ static id<MTLDevice> getActiveMetalDevice(void) {
 }
 
 
-@interface MRTXPlanBToggleTarget : NSObject
-@property (nonatomic, weak) UIButton *button;
-- (void)onTap;
-@end
-
-@implementation MRTXPlanBToggleTarget
-- (void)onTap {
-    int next = (planBModeAtomic().load(std::memory_order_relaxed) + 1) & 3;
-    planBModeAtomic().store(next, std::memory_order_relaxed);
-    [[NSUserDefaults standardUserDefaults] setInteger:next forKey:@"com.metalrtx.planBMode"];
-    NSArray<NSString *> *names = @[@"Off", @"Albedo", @"Normals", @"SunLit"];
-    NSString *title = [NSString stringWithFormat:@"Plan B: %@", names[(NSUInteger)next]];
-    [self.button setTitle:title forState:UIControlStateNormal];
-}
-@end
-
-static void installPlanBHudToggle(void) {
-    static MRTXPlanBToggleTarget *target = nil;
-    static UIButton *button = nil;
-    static int attempts = 0;
-    if (button) return;
-    UIWindow *keyWindow = nil;
-    for (UIWindow *w in UIApplication.sharedApplication.windows) {
-        if (w.isKeyWindow) { keyWindow = w; break; }
-    }
-    if (!keyWindow) keyWindow = UIApplication.sharedApplication.windows.firstObject;
-    if (!keyWindow) {
-        if (attempts++ < 15) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                installPlanBHudToggle();
-            });
-        }
-        return;
-    }
-    int mode = planBModeAtomic().load(std::memory_order_relaxed);
-    NSArray<NSString *> *names = @[@"Off", @"Albedo", @"Normals", @"SunLit"];
-    target = [[MRTXPlanBToggleTarget alloc] init];
-    button = [UIButton buttonWithType:UIButtonTypeSystem];
-    [button setTitle:[NSString stringWithFormat:@"Plan B: %@", names[(NSUInteger)mode]] forState:UIControlStateNormal];
-    button.titleLabel.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold];
-    button.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.78];
-    button.layer.cornerRadius = 8.0;
-    button.translatesAutoresizingMaskIntoConstraints = NO;
-    target.button = button;
-    [button addTarget:target action:@selector(onTap) forControlEvents:UIControlEventTouchUpInside];
-    [keyWindow addSubview:button];
-    UILayoutGuide *safe = keyWindow.safeAreaLayoutGuide;
-    [NSLayoutConstraint activateConstraints:@[
-        [button.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:8.0],
-        [button.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-8.0],
-        [button.heightAnchor constraintEqualToConstant:28.0],
-        [button.widthAnchor constraintGreaterThanOrEqualToConstant:118.0]
-    ]];
-}
-
 extern "C" void MetalRTXRequestFrameDump(void) {
     manualCaptureRequested().store(true, std::memory_order_release);
     manualProbeRequested().store(true, std::memory_order_release);
@@ -7801,9 +7751,6 @@ static void MetalRTXInit(void) {
             NSLog(@"[MetalRTX v0.8.0] initialized (fishhook rc=%d)", rc);
 
             MetalRTXMenuInstallWithRetry(15, MetalRTXRequestFrameDump, getActiveMetalDevice);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                installPlanBHudToggle();
-            });
         }
     });
 }

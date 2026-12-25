@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 1B — Plan B RenderChunk Hook, PSO Cache & Draw Uniforms (DONE ✅)
-- **Last updated:** 2026-12-25 (Prompt 034)
+- **Active phase:** Phase 1C — Sodium/Iris Settings HUD Redesign (DONE ✅)
+- **Last updated:** 2026-12-25 (Prompt 035)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -462,6 +462,16 @@
 - [x] Added Plan B HUD cycle toggle (`Plan B: Off / Albedo / Normals / SunLit`, persisted under `com.metalrtx.planBMode`, default Off) and throttled `[PLAN_B]` telemetry every ~120 frames with `mode`, `hookedDraws`, `skippedDraws`, `psoCacheSize`, `sunDir`.
 - [x] Verification PASS: C++17 ABI check OK, `22/22` unit tests OK, static audit balanced delimiters + exact entry names/buffer index match + zero `kP06Off*` inside Plan B block.
 - [x] Handoff log `docs/agent_logs/2026-12-25_034_plan_b_phase1b_hook.md`.
+
+### Prompt 035 — Phase 1C: Sodium/Iris Settings HUD Redesign
+
+- [x] Inventoried every existing runtime UI control and preserved all 17 `MetalRTXSettingsSnapshot` settings, active pack selector/profile/dynamic pack options, rescan/reload, Dump Frame, Reset Defaults, FPS/VV telemetry pill, and Plan B mode.
+- [x] Rebuilt `runtime/Sources/MetalRTX/MetalRTXMenu.mm` in a Sodium/Iris-style two-column layout: smoked `rgba(10,12,16,0.82)` panels, sharp `0–2pt` corners, `1pt` dark borders/dividers, bold monospaced typography with subtle `1pt` dark text shadow, `2pt` active-section accent bar, and square green-check / red-X toggle checkboxes.
+- [x] Left sidebar: live `Search...` field filtering all settings across sections, grouped nav (`MetalRTX` -> General / Plan B / Quality, Shader Packs, Display & UI, Diagnostics), and pack status footer. Right panel: `UIScrollView` with `• <Section>` header and tight single-row label + stepper/checkbox/slider/action controls.
+- [x] Added working `GUI Scale` setting (`Auto`, `0.75x`, `1.0x`, `1.25x`, `1.5x`) persisted at `com.metalrtx.guiScale`; `Auto` derives scale from the shorter safe screen dimension. Overlay root tracks `safeAreaInsets` / bounds changes from rotation and iPad split resize, relayouts live, clamps panel to safe area, and keeps row heights `>= 34pt`.
+- [x] Paired Plan B control (`Plan B Mode`: Off / Albedo / Normals / SunLit) through new `MetalRTXSetPlanBMode` runtime bridge persisted at `com.metalrtx.planBMode`; removed the old duplicate floating Plan B button from `MetalRTX.mm`. Reset Defaults resets Plan B, GUI Scale, settings, and active pack defaults.
+- [x] Verification PASS: C++17 ABI check (`ABI_CHECK_PASS`), `22/22` unit tests OK, static Obj-C++ UI audit PASS (balanced delimiters, `@implementation`/`@end`, all `@selector` targets defined, `safeAreaInsets` + `guiScale` relayout paths, zero placeholder/TODO controls).
+- [x] Handoff log `docs/agent_logs/2026-12-25_035_sodium_iris_hud_redesign.md`.
 
 ## Exact Next Step
 
