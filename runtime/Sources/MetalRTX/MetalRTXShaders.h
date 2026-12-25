@@ -1251,8 +1251,21 @@ vertex PlanBRenderChunkOut planb_renderchunk_vs(
     ));
     out.v_worldPos = invViewRot * viewPos;
 
-    out.v_texcoord0 = in.a_texcoord0;
-    out.v_lightmapUV = in.a_texcoord1;
+    // Bedrock 26.70 packs a per-vertex flag in bit 15 (0x8000 / +0.5) of
+    // ushort2Normalized a_texcoord0. Decode BEFORE rasterizer interpolation so
+    // quads spanning flagged/unflagged vertices sample the exact 1/64 atlas tile.
+    out.v_texcoord0 = fract(in.a_texcoord0 * 2.0);
+
+    // Lightmap UV (a_texcoord1): live pass=3 vertices carry raw uint16 0..15.
+    // Handle ushort2Normalized (0..15/65535), unnormalized (0..15), and 0..1.
+    float2 lmUV = in.a_texcoord1;
+    float lmMax = max(lmUV.x, lmUV.y);
+    if (lmMax < 0.002) {
+        lmUV = (lmUV * 65535.0 + 0.5) / 16.0;
+    } else if (lmMax > 1.5) {
+        lmUV = (lmUV + 0.5) / 16.0;
+    }
+    out.v_lightmapUV = clamp(lmUV, float2(0.03125), float2(0.96875));
     out.v_color0 = in.a_color0;
     return out;
 }

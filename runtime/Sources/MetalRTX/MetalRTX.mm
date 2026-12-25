@@ -4780,6 +4780,10 @@ std::atomic<bool> &planBLastFrameDetectedVVAtomic() { static auto *v = new std::
 std::atomic<uint32_t> &planBPresentFrameCounter() { static auto *v = new std::atomic<uint32_t>(0); return *v; }
 std::atomic<uint32_t> &planBLastSkipLogFrame() { static auto *v = new std::atomic<uint32_t>(0xFFFFFFFFu); return *v; }
 std::atomic<int> &planBLastSkipLogMode() { static auto *v = new std::atomic<int>(-999); return *v; }
+// Normalized default (0.30, 0.85, 0.43) updated once/present from live worldTime.
+std::atomic<float> &planBFallbackSunX() { static auto *v = new std::atomic<float>(0.30039f); return *v; }
+std::atomic<float> &planBFallbackSunY() { static auto *v = new std::atomic<float>(0.85110f); return *v; }
+std::atomic<float> &planBFallbackSunZ() { static auto *v = new std::atomic<float>(0.43056f); return *v; }
 
 enum class PlanBIndexedDrawKind : uint8_t {
     kPlain,
@@ -5029,11 +5033,68 @@ id<MTLRenderPipelineState> planBGetOrBuildPSO(id<MTLRenderPipelineState> origPSO
     planBTotalPsoCached().store(cacheCount, std::memory_order_relaxed);
     planBPsoCompileStatus().store(1, std::memory_order_relaxed);
     {
-        NSString *line = [NSString stringWithFormat:@"[PLAN_B_PSO] built RenderChunk PSO cache=%u status=1", cacheCount];
+        MTLVertexDescriptor *origVD = cached.vertexDescriptor;
+        auto attrFmt = [&](NSUInteger i) -> unsigned long {
+            MTLVertexAttributeDescriptor *a = origVD ? origVD.attributes[i] : nil;
+            return a ? static_cast<unsigned long>(a.format) : 0ul;
+        };
+        auto attrOff = [&](NSUInteger i) -> unsigned long {
+            MTLVertexAttributeDescriptor *a = origVD ? origVD.attributes[i] : nil;
+            return a ? static_cast<unsigned long>(a.offset) : 0ul;
+        };
+        auto attrBuf = [&](NSUInteger i) -> unsigned long {
+            MTLVertexAttributeDescriptor *a = origVD ? origVD.attributes[i] : nil;
+            return a ? static_cast<unsigned long>(a.bufferIndex) : 0ul;
+        };
+        auto attrStride = [&](NSUInteger i) -> unsigned long {
+            MTLVertexAttributeDescriptor *a = origVD ? origVD.attributes[i] : nil;
+            if (!a || !origVD || a.bufferIndex >= 31) return 0ul;
+            MTLVertexBufferLayoutDescriptor *l = origVD.layouts[a.bufferIndex];
+            return l ? static_cast<unsigned long>(l.stride) : 0ul;
+        };
+        NSString *line = [NSString stringWithFormat:
+            @"[PLAN_B_PSO] built RenderChunk PSO cache=%u status=1 attrs=[0:f%lu@%lu/b%lu/s%lu 1:f%lu@%lu/b%lu/s%lu 2:f%lu@%lu/b%lu/s%lu 3:f%lu@%lu/b%lu/s%lu]",
+            cacheCount,
+            attrFmt(0), attrOff(0), attrBuf(0), attrStride(0),
+            attrFmt(1), attrOff(1), attrBuf(1), attrStride(1),
+            attrFmt(2), attrOff(2), attrBuf(2), attrStride(2),
+            attrFmt(3), attrOff(3), attrBuf(3), attrStride(3)];
         NSLog(@"%@", line);
         MRTXSessionLogAppend(line);
     }
     return bp;
+}
+
+void planBUpdateFallbackSunWorld() {
+    const double now = CACurrentMediaTime();
+    const int timeOverride = MetalRTXMenuGetSettings().timeOverride;
+    float worldTime = 6000.0f;
+    {
+        std::lock_guard<std::mutex> lock(renderMutex());
+        LiveEnvTracker &env = envTracker();
+        if (env.autoStartTime <= 0.0) env.autoStartTime = now;
+        switch (timeOverride) {
+            case 1:  worldTime = 6000.0f; break;
+            case 2:  worldTime = 12450.0f; break;
+            case 3:  worldTime = 18000.0f; break;
+            default: worldTime = static_cast<float>(std::fmod(6000.0 + (now - env.autoStartTime) * 20.0, 24000.0)); break;
+        }
+    }
+    const float sunAngle = static_cast<float>(std::fmod(worldTime / 24000.0, 1.0));
+    const float theta = sunAngle * 6.28318530718f;
+    float sx = std::cos(theta);
+    float sy = std::sin(theta);
+    float sz = 0.28f;
+    float lenSq = sx * sx + sy * sy + sz * sz;
+    if (!std::isfinite(lenSq) || lenSq <= 1e-6f || sy <= 0.05f) {
+        // Default crisp daytime direction when underground/night/unset.
+        sx = 0.30f; sy = 0.85f; sz = 0.43f;
+        lenSq = sx * sx + sy * sy + sz * sz;
+    }
+    const float inv = 1.0f / std::sqrt(lenSq);
+    planBFallbackSunX().store(sx * inv, std::memory_order_relaxed);
+    planBFallbackSunY().store(sy * inv, std::memory_order_relaxed);
+    planBFallbackSunZ().store(sz * inv, std::memory_order_relaxed);
 }
 
 void planBResolveSunDir(const PlanBEncoderState &snap, float out[4]) {
@@ -5049,15 +5110,18 @@ void planBResolveSunDir(const PlanBEncoderState &snap, float out[4]) {
             avail = static_cast<uint64_t>(b.length - snap.fragBuf0Offset);
         }
     }
-    auto tryReadNegNorm = [&](size_t off) -> bool {
+    auto tryReadUnitSunDir = [&](size_t off) -> bool {
         if (!base || avail < off + 16) return false;
         float raw[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         std::memcpy(raw, base + off, 16);
+        // Reject RGBA/roughness vectors (e.g. [0.5,0.5,0.5,0.5]) and non-unit FogAndDistanceControl.
+        if (!std::isfinite(raw[3]) || std::fabs(raw[3]) > 0.01f) return false;
         float sx = -raw[0];
         float sy = -raw[1];
         float sz = -raw[2];
         float lenSq = sx * sx + sy * sy + sz * sz;
-        if (!std::isfinite(lenSq) || lenSq <= 1e-8f) return false;
+        if (!std::isfinite(lenSq) || lenSq < 0.90f || lenSq > 1.10f) return false;
+        if (sy <= 0.0f) return false;
         float inv = 1.0f / std::sqrt(lenSq);
         out[0] = sx * inv;
         out[1] = sy * inv;
@@ -5065,11 +5129,14 @@ void planBResolveSunDir(const PlanBEncoderState &snap, float out[4]) {
         out[3] = 0.0f;
         return true;
     };
-    // Live A16 pass=3 draw=0 stores sun->ground LightWorldSpaceDirection at 0x060
-    // even inside the shared 4 MB ring buffer; fall back to 0x050, then (0, 1, 0).
-    if (tryReadNegNorm(kPlanBFragOffLightDir1040)) return;
-    if (tryReadNegNorm(kPlanBFragOffLightDir960)) return;
-    out[0] = 0.0f; out[1] = 1.0f; out[2] = 0.0f; out[3] = 0.0f;
+    // Spec §2.3 places LightWorldSpaceDirection at 0x050 (frag+0x000 is u_view, NOT sun dir).
+    // Check 0x050 then 0x060 with strict unit-vector & above-horizon validation.
+    if (tryReadUnitSunDir(kPlanBFragOffLightDir960)) return;
+    if (tryReadUnitSunDir(kPlanBFragOffLightDir1040)) return;
+    out[0] = planBFallbackSunX().load(std::memory_order_relaxed);
+    out[1] = planBFallbackSunY().load(std::memory_order_relaxed);
+    out[2] = planBFallbackSunZ().load(std::memory_order_relaxed);
+    out[3] = 0.0f;
 }
 
 void planBMaybeEmitTelemetry(int mode, const float sunDir[4]) {
@@ -7193,6 +7260,7 @@ void onFrameBoundaryPresent() {
         planBLastFrameDetectedVVAtomic().store(wasVV, std::memory_order_relaxed);
         const PlanBSkipSnapshot skipSnap = planBSnapshotFrameSkip();
         const int planBMode = planBModeAtomic().load(std::memory_order_relaxed);
+        if (planBMode >= 1 && planBMode <= 3) planBUpdateFallbackSunWorld();
         planBMaybeEmitSkipDiagnostics(planBMode, frameHooked, presentFrame, skipSnap);
     }
     flushOrArmPassGraphOnPresent();

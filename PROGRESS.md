@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 1F — Plan B Live MVP Projection & SunDir Fix (DONE ✅)
-- **Last updated:** 2026-12-25 (Prompt 042)
+- **Active phase:** Phase 1F — Plan B UV Decode, Strict SunDir Validation & PSO Attr Log (DONE ✅)
+- **Last updated:** 2026-12-25 (Prompt 043)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -531,6 +531,15 @@
 - [x] `runtime/Sources/MetalRTX/MetalRTX.mm` (`planBResolveSunDir`): removed `1024..1280` length gate, clamped `fragBuf0Bytes` availability, reads `0x060` first (bounds + finite + `lenSq > 1e-8f`), negates to ground→sun, falls back to `0x050`, then `(0, 1, 0)`.
 - [x] Verification PASS: classifier `PLANB_CLASSIFIER_TESTS_PASS`, `clang++` ABI `PP=48 Frame=368 Ext=592 Synth=64 Shadow=256 PlanB=64`, `studio/tests` `Ran 22 tests in 0.041s — OK (skipped=19)` (no `glslang`/`spirv-cross` on VM), `transpose(u.u_proj)` 0 matches, `git diff --check` clean, C++/MSL delimiter balance OK, numeric dry-run OK.
 - [x] Handoff log `docs/agent_logs/2026-12-25_042_antigravity_planb_mvp_sundir_fix.md`.
+
+### Prompt 043 — Phase 1F: Plan B Flagged UV Decode, Strict SunDir Validation & PSO Attr Log
+
+- [x] Live A16 test of `19124d5` confirmed `Normals` mode renders 100% pixel-perfect 3D Minecraft terrain at 60 FPS (`Hooked: 283–343 draws | PSO: OK | Cache: 4`).
+- [x] `runtime/Sources/MetalRTX/MetalRTXShaders.h` (`planb_renderchunk_vs`): decoded bit-15 flagged `ushort2Normalized` `a_texcoord0` with `fract(in.a_texcoord0 * 2.0)` BEFORE rasterizer interpolation (exact `1/64 × 1/64` tile bounds on all 3 live quads), plus guarded `a_texcoord1` lightmap decode (`ushort2Normalized` / `ushort2` / `0..1`, clamped `[0.03125, 0.96875]`).
+- [x] `runtime/Sources/MetalRTX/MetalRTX.mm`: confirmed against `docs/PLAN_B_STANDARD_SPEC.md` §2.3 that `frag+0x000` is `u_view` (camera pitch row), NOT sun dir; updated `planBResolveSunDir` to check `0x050` then `0x060` with strict `|raw[3]| <= 0.01f`, `lenSq ∈ [0.90, 1.10]`, and negated `sy > 0.0f` checks, falling back to lock-free `planBFallbackSunX/Y/Z()` updated once/present by `planBUpdateFallbackSunWorld()` (live `worldTime` sunWorld, or normalized `(0.30, 0.85, 0.43)` when underground/night/unset).
+- [x] Folded original `vertexDescriptor` attributes `0..3` (`format`, `offset`, `bufferIndex`, `stride`) into the single `[PLAN_B_PSO]` log line in `planBGetOrBuildPSO` (4 lines/session).
+- [x] Verification PASS: classifier `PLANB_CLASSIFIER_TESTS_PASS`, `clang++` ABI `PP=48 Frame=368 Ext=592 Synth=64 Shadow=256 PlanB=64`, `studio/tests` `Ran 22 tests in 0.028s — OK (skipped=19)`, numeric dry-run (all 3 live quads + lightmap + `sunDir` rejection) OK, C++/MSL delimiter balance OK, `id<MTLRenderPipelineReflection>` 0 matches, `git diff --check` clean.
+- [x] Handoff log `docs/agent_logs/2026-12-25_043_antigravity_planb_uv_sundir_pso_attrs.md`.
 
 ## Exact Next Step
 
