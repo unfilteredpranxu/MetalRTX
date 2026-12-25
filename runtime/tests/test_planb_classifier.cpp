@@ -55,6 +55,14 @@ int main() {
     standalone.fb0Offset = 0;
     assert(classifyPlanBDraw(standalone) == PLANB_MATCH_RENDER_CHUNK);
 
+    // Terrain atlas size check accepts both 1024x512 (A16 JSON dump) and 1024x1024, rejects < 512.
+    assert(isStandardTerrainAtlasSize(1024, 512) == true);
+    assert(isStandardTerrainAtlasSize(1024, 1024) == true);
+    assert(isStandardTerrainAtlasSize(512, 512) == true);
+    assert(isStandardTerrainAtlasSize(256, 256) == false);
+    assert(isStandardTerrainAtlasSize(1024, 256) == false);
+    assert(isStandardTerrainAtlasSize(256, 1024) == false);
+
     // Real Standard Bedrock RenderChunk PSOs (cache=1/3/4):
     //   attr[0]: UChar4Normalized (9) @ 8, attr[1]: Half4 (27) @ 0, stride 20.
     assert(isStandardRenderChunkVertexLayout(4, 9, 8, 27, 0) == true);

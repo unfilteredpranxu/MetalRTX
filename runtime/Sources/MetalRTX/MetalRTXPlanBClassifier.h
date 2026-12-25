@@ -13,9 +13,13 @@ struct PlanBDrawSignature {
     uint64_t fb0Offset;
     bool sameRingBuffer;
     bool hasFt0_16x16;
-    bool hasFt1_1024x1024;
+    bool hasFt1_1024x1024; // true when s_MatTexture terrain atlas matches >= 512x512 (e.g. 1024x512 or 1024x1024)
     uint32_t indexCount;
 };
+
+static inline bool isStandardTerrainAtlasSize(uint64_t width, uint64_t height) {
+    return (width >= 512 && height >= 512);
+}
 
 enum PlanBMatchResult {
     PLANB_MATCH_RENDER_CHUNK = 0,
