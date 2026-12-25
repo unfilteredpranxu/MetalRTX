@@ -5037,12 +5037,11 @@ id<MTLRenderPipelineState> planBGetOrBuildPSO(id<MTLRenderPipelineState> origPSO
 }
 
 void planBResolveSunDir(const PlanBEncoderState &snap, float out[4]) {
-    float raw[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const uint8_t *base = nullptr;
     uint64_t avail = 0;
     if (snap.fragBuf0IsBytes) {
         base = snap.fragBuf0Bytes;
-        avail = snap.fragBuf0Length;
+        avail = std::min<uint64_t>(snap.fragBuf0Length, sizeof(snap.fragBuf0Bytes));
     } else {
         id<MTLBuffer> b = snap.fragBuf0;
         if (b && b.storageMode != MTLStorageModePrivate && b.contents && b.length >= snap.fragBuf0Offset) {
@@ -5050,18 +5049,27 @@ void planBResolveSunDir(const PlanBEncoderState &snap, float out[4]) {
             avail = static_cast<uint64_t>(b.length - snap.fragBuf0Offset);
         }
     }
-    const size_t lightOff = (snap.fragBuf0Length >= 1024 && snap.fragBuf0Length <= 1280) ? kPlanBFragOffLightDir1040 : kPlanBFragOffLightDir960;
-    if (base && avail >= lightOff + 16) std::memcpy(raw, base + lightOff, 16);
-    float sx = -raw[0];
-    float sy = -raw[1];
-    float sz = -raw[2];
-    float lenSq = sx * sx + sy * sy + sz * sz;
-    if (!std::isfinite(lenSq) || lenSq <= 1e-12f) {
-        out[0] = 0.30f; out[1] = 0.85f; out[2] = 0.43f; out[3] = 0.0f;
-    } else {
+    auto tryReadNegNorm = [&](size_t off) -> bool {
+        if (!base || avail < off + 16) return false;
+        float raw[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        std::memcpy(raw, base + off, 16);
+        float sx = -raw[0];
+        float sy = -raw[1];
+        float sz = -raw[2];
+        float lenSq = sx * sx + sy * sy + sz * sz;
+        if (!std::isfinite(lenSq) || lenSq <= 1e-8f) return false;
         float inv = 1.0f / std::sqrt(lenSq);
-        out[0] = sx * inv; out[1] = sy * inv; out[2] = sz * inv; out[3] = 0.0f;
-    }
+        out[0] = sx * inv;
+        out[1] = sy * inv;
+        out[2] = sz * inv;
+        out[3] = 0.0f;
+        return true;
+    };
+    // Live A16 pass=3 draw=0 stores sun->ground LightWorldSpaceDirection at 0x060
+    // even inside the shared 4 MB ring buffer; fall back to 0x050, then (0, 1, 0).
+    if (tryReadNegNorm(kPlanBFragOffLightDir1040)) return;
+    if (tryReadNegNorm(kPlanBFragOffLightDir960)) return;
+    out[0] = 0.0f; out[1] = 1.0f; out[2] = 0.0f; out[3] = 0.0f;
 }
 
 void planBMaybeEmitTelemetry(int mode, const float sunDir[4]) {

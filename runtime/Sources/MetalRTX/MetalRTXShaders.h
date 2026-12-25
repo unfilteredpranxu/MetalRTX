@@ -1168,12 +1168,14 @@ struct alignas(16) PlanBDrawUniforms {
 static_assert(sizeof(PlanBDrawUniforms) == 64, "PlanBDrawUniforms must stay 64 bytes");
 static_assert(alignof(PlanBDrawUniforms) == 16, "PlanBDrawUniforms must be 16-byte aligned");
 
-// Phase 1A Plan B Standard RenderChunk minimal G-buffer shader.
-// Strictly follows docs/PLAN_B_STANDARD_SPEC.md:
+// Phase 1A/1F Plan B Standard RenderChunk minimal G-buffer shader.
+// Offsets verified against live iPad A16 metal_frame_dump.json (pass=3 draw=0,
+// vertex offset=406944, fragment offset=407936, delta=992 B / 0x3E0):
 //   - Non-instanced RenderChunk attributes (no vertex normals/tangents).
-//   - Vertex _Global size 992 B: u_view @ 0x030, SubPixelOffset @ 0x070,
-//     u_model[0] @ 0x140, u_proj @ 0x310.
-//   - Fragment textures: s_LightMapTexture @ texture(0), s_MatTexture @ texture(1).
+//   - Vertex _Global (992 B): u_view @ 0x030, u_modelViewProj @ 0x0B0,
+//     u_modelView @ 0x0F0 (all column-major).
+//   - Fragment textures: s_LightMapTexture @ texture(0) (16x16),
+//     s_MatTexture @ texture(1) (1024x1024).
 static const char *const kPlanBRenderChunkMSL = R"MSL(
 #include <metal_stdlib>
 using namespace metal;
@@ -1194,28 +1196,29 @@ struct PlanBRenderChunkOut {
 };
 
 // Bedrock Standard RenderChunk vertex _Global (992 B / 0x3E0).
-// Offsets audited in docs/PLAN_B_STANDARD_SPEC.md Section 2.3.
+// Live A16 pass=3 draw=0 (offset=406944) verified column-major matrices:
+//   0x030..0x06F u_view, 0x0B0..0x0EF u_modelViewProj, 0x0F0..0x12F u_modelView.
 struct PlanBRenderChunkVGlobal {
-    float4 ViewPositionAndTime;   // 0x000
-    float4 RenderChunkFogAlpha;   // 0x010
-    float4 MeshContext;           // 0x020
-    float4x4 u_view;              // 0x030 (64 B)
-    float4 SubPixelOffset;        // 0x070
-    float4 FogColor;              // 0x080
-    float4 FogAndDistanceControl; // 0x090
-    float4 u_prevWorldPosOffset;  // 0x0A0
-    float4x4 u_modelViewProj;     // 0x0B0 (64 B)
-    float4x4 u_modelView;         // 0x0F0 (64 B)
-    float4 u_viewRect;            // 0x130
-    float4x4 u_model[4];          // 0x140 (256 B; u_model[0] = chunk transform)
-    float4 u_alphaRef4;           // 0x240
-    float4x4 u_viewProj;          // 0x250 (64 B)
-    float4x4 u_prevViewProj;      // 0x290 (64 B)
-    float4x4 u_invProj;           // 0x2D0 (64 B)
-    float4x4 u_proj;              // 0x310 (64 B)
-    float4x4 u_invViewProj;       // 0x350 (64 B)
-    float4x4 u_invView;           // 0x390 (64 B)
-    float4 u_viewTexel;           // 0x3D0
+    float4 ViewPositionAndTime;   // 0x000 (16 B) — live: [0, 0, 0, time]
+    float4 RenderChunkFogAlpha;   // 0x010 (16 B)
+    float4 MeshContext;           // 0x020 (16 B)
+    float4x4 u_view;              // 0x030 (64 B, 0x030..0x06F) — column-major orthonormal rot
+    float4 SubPixelOffset;        // 0x070 (16 B)
+    float4 FogColor;              // 0x080 (16 B)
+    float4 FogAndDistanceControl; // 0x090 (16 B)
+    float4 u_prevWorldPosOffset;  // 0x0A0 (16 B)
+    float4x4 u_modelViewProj;     // 0x0B0 (64 B, 0x0B0..0x0EF) — column-major MVP
+    float4x4 u_modelView;         // 0x0F0 (64 B, 0x0F0..0x12F) — column-major MV
+    float4 u_viewRect;            // 0x130 (16 B)
+    float4x4 u_model[4];          // 0x140 (256 B, 0x140..0x23F)
+    float4 u_alphaRef4;           // 0x240 (16 B)
+    float4x4 u_viewProj;          // 0x250 (64 B, 0x250..0x28F)
+    float4x4 u_prevViewProj;      // 0x290 (64 B, 0x290..0x2CF)
+    float4x4 u_invProj;           // 0x2D0 (64 B, 0x2D0..0x30F)
+    float4x4 u_proj;              // 0x310 (64 B, 0x310..0x34F)
+    float4x4 u_invViewProj;       // 0x350 (64 B, 0x350..0x38F)
+    float4x4 u_invView;           // 0x390 (64 B, 0x390..0x3CF)
+    float4 u_viewTexel;           // 0x3D0 (16 B, 0x3D0..0x3DF; total 0x3E0 = 992 B)
 };
 
 // Mirrors PlanBDrawUniforms (64 B) from MetalRTXShaders.h.
@@ -1234,19 +1237,20 @@ vertex PlanBRenderChunkOut planb_renderchunk_vs(
     constant PlanBRenderChunkVGlobal &u [[buffer(0)]]
 ) {
     PlanBRenderChunkOut out;
-    float4 worldPos = u.u_model[0] * float4(in.a_position, 1.0);
-    float4 viewPos = u.u_view * float4(worldPos.xyz, 1.0);
+    float4 localPos = float4(in.a_position, 1.0);
+    // Use verified column-major u_modelViewProj directly (0x0B0).
+    out.position = u.u_modelViewProj * localPos;
 
-    // RenderDragon Metal uses transpose(u_proj); apply SubPixelOffset to the
-    // patched projection matrix column .z before projecting view position.
-    float4x4 patchedProj = transpose(u.u_proj);
-    float4 colZ = patchedProj.columns[2];
-    colZ.xy += u.SubPixelOffset.xy;
-    patchedProj.columns[2] = colZ;
-    float4 clipPos = patchedProj * viewPos;
+    // Camera-relative world position from column-major u_modelView (0x0F0)
+    // and orthonormal u_view rotation (0x030), avoiding unverified u_model[0].
+    float3 viewPos = (u.u_modelView * localPos).xyz;
+    float3x3 invViewRot = transpose(float3x3(
+        u.u_view[0].xyz,
+        u.u_view[1].xyz,
+        u.u_view[2].xyz
+    ));
+    out.v_worldPos = invViewRot * viewPos;
 
-    out.position = clipPos;
-    out.v_worldPos = worldPos.xyz;
     out.v_texcoord0 = in.a_texcoord0;
     out.v_lightmapUV = in.a_texcoord1;
     out.v_color0 = in.a_color0;
@@ -1268,12 +1272,17 @@ fragment float4 planb_renderchunk_fs(
 
     float4 albedo = matSample * in.v_color0;
 
-    // Flat geometric normal from screen-space derivatives, with zero-length guard.
-    float3 rawN = cross(dfdx(in.v_worldPos), dfdy(in.v_worldPos));
+    // Outward flat geometric normal in Metal top-left window coordinates (+y down):
+    // cross(dfdy, dfdx) points outward on front-facing terrain quads; orient toward
+    // the eye (-v_worldPos) so two-sided alpha-test cards remain properly lit.
+    float3 rawN = cross(dfdy(in.v_worldPos), dfdx(in.v_worldPos));
     float lenSq = dot(rawN, rawN);
     float3 n = (isfinite(lenSq) && lenSq > 1e-12)
         ? (rawN * rsqrt(lenSq))
         : float3(0.0, 1.0, 0.0);
+    if (dot(n, -in.v_worldPos) < 0.0) {
+        n = -n;
+    }
 
     if (u.mode == 1u) {
         // Albedo

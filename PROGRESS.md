@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 1F — Complete Plan B Draw Wiring & End-to-End Fix (DONE ✅)
-- **Last updated:** 2026-12-25 (Prompt 041)
+- **Active phase:** Phase 1F — Plan B Live MVP Projection & SunDir Fix (DONE ✅)
+- **Last updated:** 2026-12-25 (Prompt 042)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -523,6 +523,14 @@
 - [x] Kept all Phase 1E skip diagnostics (`[PLAN_B_SKIP]`, HUD `Skip:` line, `mrx_registerPlanBDeviceIfNeeded`) intact; audited `kPlanBRenderChunkMSL` and Plan B paths for Apple Clang Obj-C++ issues.
 - [x] Verification PASS: classifier `PLANB_CLASSIFIER_TESTS_PASS`, `clang++` ABI `PP=48 Frame=368 Ext=592 Synth=64 Shadow=256 PlanB=64`, `studio/tests` `Ran 22 tests in 0.036s — OK (skipped=19)` (no `glslang`/`spirv-cross` on VM), `planBMaybeHookIndexedDraw` in all 3 draw hooks, `id<MTLRenderPipelineReflection>` 0 matches, `git diff --check` clean, delimiter/static audit OK.
 - [x] Handoff log `docs/agent_logs/2026-12-25_041_antigravity_planb_draw_wiring_fix.md`.
+
+### Prompt 042 — Phase 1F: Plan B Live MVP Projection, Outward Normals & `0x060` SunDir Fix
+
+- [x] Live A16 test of `188bf9f` confirmed `Standard | Hooked: 327 draws | PSO: OK | Cache: 4` at 58–60 FPS (zero crashes); `metal_frame_dump.json` (`pass=3 draw=0`, vertex offset `406944`, fragment offset `407936`, delta `992 B`) pinned column-major `u_view @ 0x030`, `u_modelViewProj @ 0x0B0`, `u_modelView @ 0x0F0`, and fragment `LightWorldSpaceDirection @ 0x060` even on 4 MB ring buffers.
+- [x] `runtime/Sources/MetalRTX/MetalRTXShaders.h`: verified all hex offsets in `PlanBRenderChunkVGlobal`, replaced `transpose(u.u_proj)` chain with `out.position = u.u_modelViewProj * localPos;`, computed camera-relative `v_worldPos = invViewRot * (u.u_modelView * localPos).xyz`, fixed outward normal winding to `cross(dfdy, dfdx)` (Metal top-left `+y` down) with `dot(n, -in.v_worldPos) < 0.0` flip for two-sided alpha-test cards; kept `s_LightMapTexture` `texture(0)`, `s_MatTexture` `texture(1)`, and `matSample.a < u.alphaRef` discard intact.
+- [x] `runtime/Sources/MetalRTX/MetalRTX.mm` (`planBResolveSunDir`): removed `1024..1280` length gate, clamped `fragBuf0Bytes` availability, reads `0x060` first (bounds + finite + `lenSq > 1e-8f`), negates to ground→sun, falls back to `0x050`, then `(0, 1, 0)`.
+- [x] Verification PASS: classifier `PLANB_CLASSIFIER_TESTS_PASS`, `clang++` ABI `PP=48 Frame=368 Ext=592 Synth=64 Shadow=256 PlanB=64`, `studio/tests` `Ran 22 tests in 0.041s — OK (skipped=19)` (no `glslang`/`spirv-cross` on VM), `transpose(u.u_proj)` 0 matches, `git diff --check` clean, C++/MSL delimiter balance OK, numeric dry-run OK.
+- [x] Handoff log `docs/agent_logs/2026-12-25_042_antigravity_planb_mvp_sundir_fix.md`.
 
 ## Exact Next Step
 
