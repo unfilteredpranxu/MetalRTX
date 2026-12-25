@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 1A — Plan B Standard RenderChunk Shader & Draw Uniforms (DONE ✅)
-- **Last updated:** 2026-12-25 (Prompt 033)
+- **Active phase:** Phase 1B — Plan B RenderChunk Hook, PSO Cache & Draw Uniforms (DONE ✅)
+- **Last updated:** 2026-12-25 (Prompt 034)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -453,6 +453,15 @@
 - [x] Added standalone `kPlanBRenderChunkMSL` matching `docs/PLAN_B_STANDARD_SPEC.md`: 4 non-instanced `RenderChunk` attrs, 992 B vertex `_Global` (`u_view@0x030`, `SubPixelOffset@0x070`, `u_model[0]@0x140`, `u_proj@0x310`), `transpose(u_proj)` jittered column `.z`, fragment `s_LightMapTexture(0)`/`s_MatTexture(1)`, alpha-test discard, guarded `cross(dfdx,dfdy)` flat normal, Albedo/Normals/SunLit outputs.
 - [x] Existing uniform sizes untouched (`PP=48, Frame=368, Ext=592, Synth=64, Shadow=256`); C++17 ABI check PASS, `22/22` unit tests OK, numeric dry-run PASS.
 - [x] Handoff log `docs/agent_logs/2026-12-25_033_plan_b_phase1a_shaders.md`.
+
+### Prompt 034 — Plan B Phase 1B: RenderChunk Hook, PSO Cache & Draw Uniforms
+
+- [x] Added lock-protected Bedrock `MTLRenderPipelineState` descriptor cache in `mrx_newRenderPipelineState` / `mrx_newRenderPipelineStateOpts` (vertexDescriptor copy, color/depth/stencil formats, sampleCount, blend state, 4-attribute flag).
+- [x] Added lazy `kPlanBRenderChunkMSL` compile on the active device and cached one Plan B PSO per matched Bedrock PSO (cloning cached vertex layout/formats/blending, swapping only vertex+fragment functions; never rebuilt per draw).
+- [x] Added `mrx_drawIndexed` hook active only when Plan B mode is 1/2/3 (default Off): matches 16x16 frag texture 0, >=256x256 frag texture 1, vertex buffer 0 length >=992, and cached 4-attribute descriptor; builds `PlanBDrawUniforms` (mode, alpha test on P04 `worldPassIndex == 3` with `alphaRef = 0.5f`, toward-sun from fragment `_Global` `0x050`/`0x060`, clean daytime sun/ambient), binds at `[[buffer(0)]]`, invokes original draw, and restores original PSO and fragment buffer 0 immediately.
+- [x] Added Plan B HUD cycle toggle (`Plan B: Off / Albedo / Normals / SunLit`, persisted under `com.metalrtx.planBMode`, default Off) and throttled `[PLAN_B]` telemetry every ~120 frames with `mode`, `hookedDraws`, `skippedDraws`, `psoCacheSize`, `sunDir`.
+- [x] Verification PASS: C++17 ABI check OK, `22/22` unit tests OK, static audit balanced delimiters + exact entry names/buffer index match + zero `kP06Off*` inside Plan B block.
+- [x] Handoff log `docs/agent_logs/2026-12-25_034_plan_b_phase1b_hook.md`.
 
 ## Exact Next Step
 

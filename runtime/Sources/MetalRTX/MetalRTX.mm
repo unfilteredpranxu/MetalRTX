@@ -4659,7 +4659,366 @@ void mrx_setScissorRects(id self, SEL _cmd, const MTLScissorRect *rects, NSUInte
     if (orig) reinterpret_cast<void (*)(id, SEL, const MTLScissorRect *, NSUInteger)>(orig)(self, _cmd, rects, count);
 }
 
+
+// PLAN_B_PHASE1B_BEGIN
+constexpr size_t kPlanBFragOffLightDir960 = 0x050;
+constexpr size_t kPlanBFragOffLightDir1040 = 0x060;
+constexpr NSUInteger kPlanBMaxColorAttachments = 8;
+constexpr NSUInteger kPlanBFragBytesSnap = 1280;
+
+struct PlanBPSODescCache {
+    MTLVertexDescriptor *vertexDescriptor = nil;
+    MTLPixelFormat colorFormats[kPlanBMaxColorAttachments] = {};
+    MTLPixelFormat depthFormat = MTLPixelFormatInvalid;
+    MTLPixelFormat stencilFormat = MTLPixelFormatInvalid;
+    NSUInteger sampleCount = 1;
+    BOOL blendingEnabled[kPlanBMaxColorAttachments] = {};
+    MTLBlendOperation rgbBlendOp[kPlanBMaxColorAttachments] = {};
+    MTLBlendOperation alphaBlendOp[kPlanBMaxColorAttachments] = {};
+    MTLBlendFactor srcRGBBlend[kPlanBMaxColorAttachments] = {};
+    MTLBlendFactor dstRGBBlend[kPlanBMaxColorAttachments] = {};
+    MTLBlendFactor srcAlphaBlend[kPlanBMaxColorAttachments] = {};
+    MTLBlendFactor dstAlphaBlend[kPlanBMaxColorAttachments] = {};
+    MTLColorWriteMask writeMask[kPlanBMaxColorAttachments] = {};
+    uint32_t vertexAttrCount = 0;
+    bool isRenderChunk4Attr = false;
+};
+
+struct PlanBEncoderState {
+    __weak id<MTLRenderPipelineState> pso = nil;
+    __weak id<MTLBuffer> vb0 = nil;
+    NSUInteger vb0Offset = 0;
+    uint64_t vb0Length = 0;
+    __weak id<MTLTexture> fragTex0 = nil;
+    __weak id<MTLTexture> fragTex1 = nil;
+    uint64_t fragTex0W = 0;
+    uint64_t fragTex0H = 0;
+    uint64_t fragTex1W = 0;
+    uint64_t fragTex1H = 0;
+    __weak id<MTLBuffer> fragBuf0 = nil;
+    NSUInteger fragBuf0Offset = 0;
+    uint64_t fragBuf0Length = 0;
+    bool fragBuf0IsBytes = false;
+    uint8_t fragBuf0Bytes[kPlanBFragBytesSnap] = {};
+};
+
+struct PlanBRuntimeState {
+    std::recursive_mutex mutex;
+    id<MTLDevice> device = nil;
+    id<MTLLibrary> library = nil;
+    id<MTLFunction> vs = nil;
+    id<MTLFunction> fs = nil;
+    bool libraryFailed = false;
+    std::unordered_map<uintptr_t, PlanBPSODescCache> descs;
+    std::unordered_map<uintptr_t, id<MTLRenderPipelineState>> psoCache;
+    std::unordered_set<uintptr_t> psoFailed;
+};
+
+PlanBRuntimeState &planBState() { static auto *v = new PlanBRuntimeState(); return *v; }
+std::unordered_map<uintptr_t, PlanBEncoderState> &planBEncoders() {
+    static auto *v = new std::unordered_map<uintptr_t, PlanBEncoderState>();
+    return *v;
+}
+std::atomic<int> &planBModeAtomic() { static auto *v = new std::atomic<int>(0); return *v; }
+std::atomic<uint64_t> &planBHookedDraws() { static auto *v = new std::atomic<uint64_t>(0); return *v; }
+std::atomic<uint64_t> &planBSkippedDraws() { static auto *v = new std::atomic<uint64_t>(0); return *v; }
+std::atomic<uint32_t> &planBLastTelemetryFrame() { static auto *v = new std::atomic<uint32_t>(0xFFFFFFFFu); return *v; }
+
+void planBRecordPipeline(id enc, id<MTLRenderPipelineState> state) {
+    std::lock_guard<std::recursive_mutex> lock(planBState().mutex);
+    auto &st = planBEncoders()[reinterpret_cast<uintptr_t>((__bridge void *)enc)];
+    st.pso = state;
+}
+
+void planBRecordVertexBuffer(id enc, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger index) {
+    if (index != 0) return;
+    std::lock_guard<std::recursive_mutex> lock(planBState().mutex);
+    auto &st = planBEncoders()[reinterpret_cast<uintptr_t>((__bridge void *)enc)];
+    st.vb0 = buffer;
+    st.vb0Offset = offset;
+    st.vb0Length = buffer ? static_cast<uint64_t>(buffer.length) : 0;
+}
+
+void planBRecordVertexBufferOffset(id enc, NSUInteger offset, NSUInteger index) {
+    if (index != 0) return;
+    std::lock_guard<std::recursive_mutex> lock(planBState().mutex);
+    auto &st = planBEncoders()[reinterpret_cast<uintptr_t>((__bridge void *)enc)];
+    st.vb0Offset = offset;
+}
+
+void planBRecordFragmentBuffer(id enc, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger index) {
+    if (index != 0) return;
+    std::lock_guard<std::recursive_mutex> lock(planBState().mutex);
+    auto &st = planBEncoders()[reinterpret_cast<uintptr_t>((__bridge void *)enc)];
+    st.fragBuf0 = buffer;
+    st.fragBuf0Offset = offset;
+    st.fragBuf0Length = buffer ? static_cast<uint64_t>(buffer.length) : 0;
+    st.fragBuf0IsBytes = false;
+}
+
+void planBRecordFragmentBufferOffset(id enc, NSUInteger offset, NSUInteger index) {
+    if (index != 0) return;
+    std::lock_guard<std::recursive_mutex> lock(planBState().mutex);
+    auto &st = planBEncoders()[reinterpret_cast<uintptr_t>((__bridge void *)enc)];
+    st.fragBuf0Offset = offset;
+}
+
+void planBRecordFragmentBytes(id enc, const void *bytes, NSUInteger length, NSUInteger index) {
+    if (index != 0) return;
+    std::lock_guard<std::recursive_mutex> lock(planBState().mutex);
+    auto &st = planBEncoders()[reinterpret_cast<uintptr_t>((__bridge void *)enc)];
+    st.fragBuf0 = nil;
+    st.fragBuf0Offset = 0;
+    st.fragBuf0Length = static_cast<uint64_t>(length);
+    st.fragBuf0IsBytes = true;
+    std::memset(st.fragBuf0Bytes, 0, sizeof(st.fragBuf0Bytes));
+    if (bytes && length > 0) {
+        std::memcpy(st.fragBuf0Bytes, bytes, std::min<size_t>(length, sizeof(st.fragBuf0Bytes)));
+    }
+}
+
+void planBRecordFragmentTexture(id enc, id<MTLTexture> texture, NSUInteger index) {
+    if (index > 1) return;
+    std::lock_guard<std::recursive_mutex> lock(planBState().mutex);
+    auto &st = planBEncoders()[reinterpret_cast<uintptr_t>((__bridge void *)enc)];
+    if (index == 0) {
+        st.fragTex0 = texture;
+        st.fragTex0W = texture ? static_cast<uint64_t>(texture.width) : 0;
+        st.fragTex0H = texture ? static_cast<uint64_t>(texture.height) : 0;
+    } else {
+        st.fragTex1 = texture;
+        st.fragTex1W = texture ? static_cast<uint64_t>(texture.width) : 0;
+        st.fragTex1H = texture ? static_cast<uint64_t>(texture.height) : 0;
+    }
+}
+
+void planBClearEncoder(id enc) {
+    std::lock_guard<std::recursive_mutex> lock(planBState().mutex);
+    planBEncoders().erase(reinterpret_cast<uintptr_t>((__bridge void *)enc));
+}
+
+void planBRecordPipelineDescriptor(MTLRenderPipelineDescriptor *desc, id<MTLRenderPipelineState> pso, id<MTLDevice> device) {
+    if (!desc || !pso) return;
+    if (desc.label && [desc.label isEqualToString:@"MRTX_PlanB_RenderChunk"]) return;
+    PlanBPSODescCache c{};
+    c.vertexDescriptor = desc.vertexDescriptor ? [desc.vertexDescriptor copy] : nil;
+    c.depthFormat = desc.depthAttachmentPixelFormat;
+    c.stencilFormat = desc.stencilAttachmentPixelFormat;
+    c.sampleCount = desc.sampleCount;
+    for (NSUInteger i = 0; i < kPlanBMaxColorAttachments; ++i) {
+        MTLRenderPipelineColorAttachmentDescriptor *ca = desc.colorAttachments[i];
+        if (!ca) continue;
+        c.colorFormats[i] = ca.pixelFormat;
+        c.blendingEnabled[i] = ca.blendingEnabled;
+        c.rgbBlendOp[i] = ca.rgbBlendOperation;
+        c.alphaBlendOp[i] = ca.alphaBlendOperation;
+        c.srcRGBBlend[i] = ca.sourceRGBBlendFactor;
+        c.dstRGBBlend[i] = ca.destinationRGBBlendFactor;
+        c.srcAlphaBlend[i] = ca.sourceAlphaBlendFactor;
+        c.dstAlphaBlend[i] = ca.destinationAlphaBlendFactor;
+        c.writeMask[i] = ca.writeMask;
+    }
+    uint32_t attrCount = 0;
+    if (desc.vertexDescriptor) {
+        for (NSUInteger ai = 0; ai < 16; ++ai) {
+            MTLVertexAttributeDescriptor *a = desc.vertexDescriptor.attributes[ai];
+            if (a && a.format != MTLVertexFormatInvalid) ++attrCount;
+        }
+    }
+    c.vertexAttrCount = attrCount;
+    c.isRenderChunk4Attr = (c.vertexDescriptor != nil && attrCount == 4);
+    uintptr_t key = reinterpret_cast<uintptr_t>((__bridge const void *)pso);
+    std::lock_guard<std::recursive_mutex> lock(planBState().mutex);
+    if (device && !planBState().device) planBState().device = device;
+    planBState().descs[key] = c;
+    planBState().psoCache.erase(key);
+    planBState().psoFailed.erase(key);
+}
+
+id<MTLRenderPipelineState> planBGetOrBuildPSO(id<MTLRenderPipelineState> origPSO) {
+    if (!origPSO) return nil;
+    uintptr_t key = reinterpret_cast<uintptr_t>((__bridge const void *)origPSO);
+    PlanBRuntimeState &st = planBState();
+    std::lock_guard<std::recursive_mutex> lock(st.mutex);
+    auto dit = st.descs.find(key);
+    if (dit == st.descs.end() || !dit->second.isRenderChunk4Attr) return nil;
+    auto pit = st.psoCache.find(key);
+    if (pit != st.psoCache.end()) return pit->second;
+    if (st.psoFailed.count(key)) return nil;
+    PlanBPSODescCache cached = dit->second;
+    if (!st.device) {
+        st.psoFailed.insert(key);
+        return nil;
+    }
+    if (!st.library) {
+        if (st.libraryFailed) {
+            st.psoFailed.insert(key);
+            return nil;
+        }
+        NSError *err = nil;
+        MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+        opts.fastMathEnabled = YES;
+        NSString *src = [NSString stringWithUTF8String:metalrtx::kPlanBRenderChunkMSL];
+        st.library = [st.device newLibraryWithSource:src options:opts error:&err];
+        if (!st.library) {
+            st.libraryFailed = true;
+            NSLog(@"[PLAN_B] MSL compile failed: %@", err.localizedDescription ?: @"unknown");
+            st.psoFailed.insert(key);
+            return nil;
+        }
+        st.vs = [st.library newFunctionWithName:@"planb_renderchunk_vs"];
+        st.fs = [st.library newFunctionWithName:@"planb_renderchunk_fs"];
+        if (!st.vs || !st.fs) {
+            st.libraryFailed = true;
+            NSLog(@"[PLAN_B] Missing planb_renderchunk_vs/planb_renderchunk_fs entry points");
+            st.psoFailed.insert(key);
+            return nil;
+        }
+    }
+    MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
+    pd.label = @"MRTX_PlanB_RenderChunk";
+    pd.vertexFunction = st.vs;
+    pd.fragmentFunction = st.fs;
+    pd.vertexDescriptor = cached.vertexDescriptor;
+    pd.depthAttachmentPixelFormat = cached.depthFormat;
+    pd.stencilAttachmentPixelFormat = cached.stencilFormat;
+    pd.sampleCount = cached.sampleCount;
+    for (NSUInteger i = 0; i < kPlanBMaxColorAttachments; ++i) {
+        MTLRenderPipelineColorAttachmentDescriptor *ca = pd.colorAttachments[i];
+        if (!ca) continue;
+        ca.pixelFormat = cached.colorFormats[i];
+        ca.blendingEnabled = cached.blendingEnabled[i];
+        ca.rgbBlendOperation = cached.rgbBlendOp[i];
+        ca.alphaBlendOperation = cached.alphaBlendOp[i];
+        ca.sourceRGBBlendFactor = cached.srcRGBBlend[i];
+        ca.destinationRGBBlendFactor = cached.dstRGBBlend[i];
+        ca.sourceAlphaBlendFactor = cached.srcAlphaBlend[i];
+        ca.destinationAlphaBlendFactor = cached.dstAlphaBlend[i];
+        ca.writeMask = cached.writeMask[i];
+    }
+    NSError *err = nil;
+    id<MTLRenderPipelineState> bp = [st.device newRenderPipelineStateWithDescriptor:pd error:&err];
+    if (!bp) {
+        NSLog(@"[PLAN_B] PSO build failed: %@", err.localizedDescription ?: @"unknown");
+        st.psoFailed.insert(key);
+        return nil;
+    }
+    st.psoCache[key] = bp;
+    return bp;
+}
+
+void planBResolveSunDir(const PlanBEncoderState &snap, float out[4]) {
+    float raw[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const uint8_t *base = nullptr;
+    uint64_t avail = 0;
+    if (snap.fragBuf0IsBytes) {
+        base = snap.fragBuf0Bytes;
+        avail = snap.fragBuf0Length;
+    } else {
+        id<MTLBuffer> b = snap.fragBuf0;
+        if (b && b.storageMode != MTLStorageModePrivate && b.contents && b.length >= snap.fragBuf0Offset) {
+            base = static_cast<const uint8_t *>(b.contents) + snap.fragBuf0Offset;
+            avail = static_cast<uint64_t>(b.length - snap.fragBuf0Offset);
+        }
+    }
+    const size_t lightOff = (snap.fragBuf0Length >= 1024) ? kPlanBFragOffLightDir1040 : kPlanBFragOffLightDir960;
+    if (base && avail >= lightOff + 16) std::memcpy(raw, base + lightOff, 16);
+    float sx = -raw[0];
+    float sy = -raw[1];
+    float sz = -raw[2];
+    float lenSq = sx * sx + sy * sy + sz * sz;
+    if (!std::isfinite(lenSq) || lenSq <= 1e-12f) {
+        out[0] = 0.30f; out[1] = 0.85f; out[2] = 0.43f; out[3] = 0.0f;
+    } else {
+        float inv = 1.0f / std::sqrt(lenSq);
+        out[0] = sx * inv; out[1] = sy * inv; out[2] = sz * inv; out[3] = 0.0f;
+    }
+}
+
+void planBMaybeEmitTelemetry(int mode, const float sunDir[4]) {
+    uint32_t fc = frameCounter().load(std::memory_order_relaxed);
+    uint32_t last = planBLastTelemetryFrame().load(std::memory_order_relaxed);
+    bool due = (last == 0xFFFFFFFFu) || (fc >= last + 120u);
+    if (!due) return;
+    if (!planBLastTelemetryFrame().compare_exchange_strong(last, fc)) return;
+    size_t cacheSize = 0;
+    {
+        std::lock_guard<std::recursive_mutex> lock(planBState().mutex);
+        cacheSize = planBState().psoCache.size();
+    }
+    uint64_t hooked = planBHookedDraws().load(std::memory_order_relaxed);
+    uint64_t skipped = planBSkippedDraws().load(std::memory_order_relaxed);
+    char line[256];
+    std::snprintf(line, sizeof(line),
+                  "[PLAN_B] mode=%d hookedDraws=%llu skippedDraws=%llu psoCacheSize=%zu sunDir=(%.3f,%.3f,%.3f)",
+                  mode,
+                  (unsigned long long)hooked,
+                  (unsigned long long)skipped,
+                  cacheSize,
+                  sunDir[0], sunDir[1], sunDir[2]);
+    NSString *msg = [NSString stringWithUTF8String:line];
+    if (msg) MRTXSessionLogAppend(msg);
+}
+
+bool planBMaybeHookIndexedDraw(id enc, SEL _cmd, MTLPrimitiveType t, NSUInteger count, MTLIndexType it,
+                               id<MTLBuffer> ib, NSUInteger off, IMP orig) {
+    int mode = planBModeAtomic().load(std::memory_order_relaxed);
+    if (mode < 1 || mode > 3) return false;
+    auto skipDraw = [&]() {
+        planBSkippedDraws().fetch_add(1, std::memory_order_relaxed);
+        return false;
+    };
+    PlanBEncoderState snap;
+    {
+        std::lock_guard<std::recursive_mutex> lock(planBState().mutex);
+        auto mit = planBEncoders().find(reinterpret_cast<uintptr_t>((__bridge void *)enc));
+        if (mit == planBEncoders().end()) return skipDraw();
+        snap = mit->second;
+    }
+    id<MTLRenderPipelineState> origPSO = snap.pso;
+    if (!origPSO) return skipDraw();
+    if (snap.vb0Length < 992) return skipDraw();
+    if (snap.fragTex0W != 16 || snap.fragTex0H != 16) return skipDraw();
+    if (snap.fragTex1W < 256 || snap.fragTex1H < 256) return skipDraw();
+    {
+        std::lock_guard<std::recursive_mutex> lock(planBState().mutex);
+        auto dit = planBState().descs.find(reinterpret_cast<uintptr_t>((__bridge const void *)origPSO));
+        if (dit == planBState().descs.end() || !dit->second.isRenderChunk4Attr) return skipDraw();
+    }
+    id<MTLRenderPipelineState> planBPso = planBGetOrBuildPSO(origPSO);
+    if (!planBPso) return skipDraw();
+
+    metalrtx::PlanBDrawUniforms du{};
+    du.mode = static_cast<uint32_t>(mode);
+    bool alphaTest = (worldFrame().worldPassIndex == 3);
+    du.isAlphaTest = alphaTest ? 1u : 0u;
+    du.alphaRef = alphaTest ? 0.5f : 0.0f;
+    du.pad = 0.0f;
+    planBResolveSunDir(snap, du.sunDirWorld);
+    du.sunColor[0] = 1.0f; du.sunColor[1] = 0.96f; du.sunColor[2] = 0.88f; du.sunColor[3] = 1.0f;
+    du.ambientColor[0] = 0.25f; du.ambientColor[1] = 0.30f; du.ambientColor[2] = 0.38f; du.ambientColor[3] = 1.0f;
+
+    [enc setRenderPipelineState:planBPso];
+    [enc setFragmentBytes:&du length:sizeof(du) atIndex:0];
+    reinterpret_cast<void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id<MTLBuffer>, NSUInteger)>(orig)(enc, _cmd, t, count, it, ib, off);
+    if (origPSO) [enc setRenderPipelineState:origPSO];
+    id<MTLBuffer> restoreBuf = snap.fragBuf0;
+    if (snap.fragBuf0IsBytes) {
+        NSUInteger restoreLen = static_cast<NSUInteger>(std::min<uint64_t>(snap.fragBuf0Length, sizeof(snap.fragBuf0Bytes)));
+        [enc setFragmentBytes:snap.fragBuf0Bytes length:restoreLen atIndex:0];
+    } else if (restoreBuf) {
+        [enc setFragmentBuffer:restoreBuf offset:snap.fragBuf0Offset atIndex:0];
+    } else {
+        [enc setFragmentBuffer:nil offset:0 atIndex:0];
+    }
+    planBHookedDraws().fetch_add(1, std::memory_order_relaxed);
+    planBMaybeEmitTelemetry(mode, du.sunDirWorld);
+    return true;
+}
+// PLAN_B_PHASE1B_END
+
 void mrx_setRenderPipelineState(id self, SEL _cmd, id<MTLRenderPipelineState> state) {
+    planBRecordPipeline(self, state);
     if (isCapturingFrame().load(std::memory_order_acquire)) {
         std::string label = state ? fromNSString(state.label) : std::string{};
         uint64_t hash = state ? hashPipelineState((__bridge const void *)state, label) : 0;
@@ -5525,6 +5884,7 @@ static void flushVVBufferProbeAsync(VVBufferProbeDump &&dump) {
 }
 
 void mrx_setVertexBuffer(id self, SEL _cmd, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger index) {
+    planBRecordVertexBuffer(self, buffer, offset, index);
     uintptr_t encPtr = reinterpret_cast<uintptr_t>((__bridge void *)self);
     if (index == 0 && pendingPass3EncoderPtr().load(std::memory_order_acquire) == encPtr) {
         tryCapturePass3LiveMatrices(self, index, buffer, offset);
@@ -5543,6 +5903,11 @@ void mrx_setVertexBuffer(id self, SEL _cmd, id<MTLBuffer> buffer, NSUInteger off
 
 void mrx_setVertexBuffersRange(id self, SEL _cmd, const id<MTLBuffer> __unsafe_unretained *buffers, const NSUInteger *offsets, NSRange range) {
     uintptr_t encPtr = reinterpret_cast<uintptr_t>((__bridge void *)self);
+    if (buffers && offsets) {
+        for (NSUInteger i = 0; i < range.length; ++i) {
+            planBRecordVertexBuffer(self, buffers[i], offsets[i], range.location + i);
+        }
+    }
     if (buffers && offsets && range.location == 0 && range.length > 0 &&
         pendingPass3EncoderPtr().load(std::memory_order_acquire) == encPtr) {
         tryCapturePass3LiveMatrices(self, 0, buffers[0], offsets[0]);
@@ -5567,6 +5932,7 @@ void mrx_setVertexBuffersRange(id self, SEL _cmd, const id<MTLBuffer> __unsafe_u
 }
 
 void mrx_setVertexBufferOffset(id self, SEL _cmd, NSUInteger offset, NSUInteger index) {
+    planBRecordVertexBufferOffset(self, offset, index);
     uintptr_t encPtr = reinterpret_cast<uintptr_t>((__bridge void *)self);
     if (index <= 3 && vvP06EncoderPtr().load(std::memory_order_relaxed) == encPtr) {
         id<MTLBuffer> cached = nil;
@@ -5598,6 +5964,7 @@ void mrx_setVertexBytes(id self, SEL _cmd, const void *bytes, NSUInteger length,
 }
 
 void mrx_setFragmentBuffer(id self, SEL _cmd, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger index) {
+    planBRecordFragmentBuffer(self, buffer, offset, index);
     uintptr_t encPtr = reinterpret_cast<uintptr_t>((__bridge void *)self);
     if (index <= 3 && vvP06EncoderPtr().load(std::memory_order_relaxed) == encPtr) {
         {
@@ -5633,6 +6000,11 @@ void mrx_setFragmentBuffer(id self, SEL _cmd, id<MTLBuffer> buffer, NSUInteger o
 
 void mrx_setFragmentBuffersRange(id self, SEL _cmd, const id<MTLBuffer> __unsafe_unretained *buffers, const NSUInteger *offsets, NSRange range) {
     uintptr_t encPtr = reinterpret_cast<uintptr_t>((__bridge void *)self);
+    if (buffers && offsets) {
+        for (NSUInteger i = 0; i < range.length; ++i) {
+            planBRecordFragmentBuffer(self, buffers[i], offsets[i], range.location + i);
+        }
+    }
     if (buffers && offsets && vvP06EncoderPtr().load(std::memory_order_relaxed) == encPtr) {
         for (NSUInteger i = 0; i < range.length; ++i) {
             NSUInteger slot = range.location + i;
@@ -5680,6 +6052,7 @@ void mrx_setFragmentBuffersRange(id self, SEL _cmd, const id<MTLBuffer> __unsafe
 }
 
 void mrx_setFragmentBufferOffset(id self, SEL _cmd, NSUInteger offset, NSUInteger index) {
+    planBRecordFragmentBufferOffset(self, offset, index);
     uintptr_t encPtr = reinterpret_cast<uintptr_t>((__bridge void *)self);
     if (index <= 3 && vvP06EncoderPtr().load(std::memory_order_relaxed) == encPtr) {
         id<MTLBuffer> cached = nil;
@@ -5711,6 +6084,7 @@ void mrx_setFragmentBufferOffset(id self, SEL _cmd, NSUInteger offset, NSUIntege
 }
 
 void mrx_setFragmentBytes(id self, SEL _cmd, const void *bytes, NSUInteger length, NSUInteger index) {
+    planBRecordFragmentBytes(self, bytes, length, index);
     uintptr_t encPtr = reinterpret_cast<uintptr_t>((__bridge void *)self);
     if (bytes && index <= 3 && vvP06EncoderPtr().load(std::memory_order_relaxed) == encPtr) {
         inspectVVUniformBytes(true, true, static_cast<uint32_t>(index), bytes, static_cast<size_t>(length), 0, static_cast<uint64_t>(length));
@@ -5854,6 +6228,7 @@ static void vvInspectFragmentTexture(id self, id<MTLTexture> texture, NSUInteger
 }
 
 void mrx_setFragmentTexture(id self, SEL _cmd, id<MTLTexture> texture, NSUInteger index) {
+    planBRecordFragmentTexture(self, texture, index);
     vvInspectFragmentTexture(self, texture, index);
     trackFragmentTexture(self, texture, index);
     IMP orig = getOrigImp(self, _cmd);
@@ -5861,6 +6236,11 @@ void mrx_setFragmentTexture(id self, SEL _cmd, id<MTLTexture> texture, NSUIntege
 }
 
 void mrx_setFragmentTexturesRange(id self, SEL _cmd, const id<MTLTexture> __unsafe_unretained *textures, NSRange range) {
+    if (textures) {
+        for (NSUInteger i = 0; i < range.length; ++i) {
+            planBRecordFragmentTexture(self, textures[i], range.location + i);
+        }
+    }
     if (textures && (vvLightingActive().load(std::memory_order_relaxed) ||
                      vvP38EncoderPtr().load(std::memory_order_relaxed) == reinterpret_cast<uintptr_t>((__bridge void *)self))) {
         for (NSUInteger i = 0; i < range.length; ++i) {
@@ -5953,7 +6333,9 @@ void mrx_drawIndexed(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger count, MT
     }
     if (vvShouldSkipDraw(self)) return;
     IMP orig = getOrigImp(self, _cmd);
-    if (orig) reinterpret_cast<void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id<MTLBuffer>, NSUInteger)>(orig)(self, _cmd, t, count, it, ib, off);
+    if (!orig) return;
+    if (planBMaybeHookIndexedDraw(self, _cmd, t, count, it, ib, off, orig)) return;
+    reinterpret_cast<void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id<MTLBuffer>, NSUInteger)>(orig)(self, _cmd, t, count, it, ib, off);
 }
 
 void mrx_drawIndexedInst(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger count, MTLIndexType it, id<MTLBuffer> ib, NSUInteger off, NSUInteger ic) {
@@ -5985,6 +6367,7 @@ void mrx_drawIndexedInstBase(id self, SEL _cmd, MTLPrimitiveType t, NSUInteger c
 }
 
 void mrx_endEncoding(id self, SEL _cmd) {
+    planBClearEncoder(self);
     clearPendingPass3IfMatch(self);
     {
         uintptr_t p = reinterpret_cast<uintptr_t>((__bridge void *)self);
@@ -7186,14 +7569,18 @@ id<MTLRenderPipelineState> mrx_newRenderPipelineState(id self, SEL _cmd, MTLRend
     recordGeomVertexDescriptor(desc);
     IMP orig = getOrigImp(self, _cmd);
     if (!orig) return nil;
-    return reinterpret_cast<id<MTLRenderPipelineState> (*)(id, SEL, MTLRenderPipelineDescriptor *, NSError *__autoreleasing *)>(orig)(self, _cmd, desc, error);
+    id<MTLRenderPipelineState> pso = reinterpret_cast<id<MTLRenderPipelineState> (*)(id, SEL, MTLRenderPipelineDescriptor *, NSError *__autoreleasing *)>(orig)(self, _cmd, desc, error);
+    if (pso) planBRecordPipelineDescriptor(desc, pso, (id<MTLDevice>)self);
+    return pso;
 }
 
 id<MTLRenderPipelineState> mrx_newRenderPipelineStateOpts(id self, SEL _cmd, MTLRenderPipelineDescriptor *desc, MTLPipelineOption opts, MTLAutoreleasedRenderPipelineReflection *reflection, NSError *__autoreleasing *error) {
     recordGeomVertexDescriptor(desc);
     IMP orig = getOrigImp(self, _cmd);
     if (!orig) return nil;
-    return reinterpret_cast<id<MTLRenderPipelineState> (*)(id, SEL, MTLRenderPipelineDescriptor *, MTLPipelineOption, MTLAutoreleasedRenderPipelineReflection *, NSError *__autoreleasing *)>(orig)(self, _cmd, desc, opts, reflection, error);
+    id<MTLRenderPipelineState> pso = reinterpret_cast<id<MTLRenderPipelineState> (*)(id, SEL, MTLRenderPipelineDescriptor *, MTLPipelineOption, MTLAutoreleasedRenderPipelineReflection *, NSError *__autoreleasing *)>(orig)(self, _cmd, desc, opts, reflection, error);
+    if (pso) planBRecordPipelineDescriptor(desc, pso, (id<MTLDevice>)self);
+    return pso;
 }
 
 void registerDeviceClass(id<MTLDevice> device) {
@@ -7301,6 +7688,62 @@ static id<MTLDevice> getActiveMetalDevice(void) {
     return g_res ? g_res.device : nil;
 }
 
+
+@interface MRTXPlanBToggleTarget : NSObject
+@property (nonatomic, weak) UIButton *button;
+- (void)onTap;
+@end
+
+@implementation MRTXPlanBToggleTarget
+- (void)onTap {
+    int next = (planBModeAtomic().load(std::memory_order_relaxed) + 1) & 3;
+    planBModeAtomic().store(next, std::memory_order_relaxed);
+    [[NSUserDefaults standardUserDefaults] setInteger:next forKey:@"com.metalrtx.planBMode"];
+    NSArray<NSString *> *names = @[@"Off", @"Albedo", @"Normals", @"SunLit"];
+    NSString *title = [NSString stringWithFormat:@"Plan B: %@", names[(NSUInteger)next]];
+    [self.button setTitle:title forState:UIControlStateNormal];
+}
+@end
+
+static void installPlanBHudToggle(void) {
+    static MRTXPlanBToggleTarget *target = nil;
+    static UIButton *button = nil;
+    static int attempts = 0;
+    if (button) return;
+    UIWindow *keyWindow = nil;
+    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        if (w.isKeyWindow) { keyWindow = w; break; }
+    }
+    if (!keyWindow) keyWindow = UIApplication.sharedApplication.windows.firstObject;
+    if (!keyWindow) {
+        if (attempts++ < 15) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                installPlanBHudToggle();
+            });
+        }
+        return;
+    }
+    int mode = planBModeAtomic().load(std::memory_order_relaxed);
+    NSArray<NSString *> *names = @[@"Off", @"Albedo", @"Normals", @"SunLit"];
+    target = [[MRTXPlanBToggleTarget alloc] init];
+    button = [UIButton buttonWithType:UIButtonTypeSystem];
+    [button setTitle:[NSString stringWithFormat:@"Plan B: %@", names[(NSUInteger)mode]] forState:UIControlStateNormal];
+    button.titleLabel.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold];
+    button.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.78];
+    button.layer.cornerRadius = 8.0;
+    button.translatesAutoresizingMaskIntoConstraints = NO;
+    target.button = button;
+    [button addTarget:target action:@selector(onTap) forControlEvents:UIControlEventTouchUpInside];
+    [keyWindow addSubview:button];
+    UILayoutGuide *safe = keyWindow.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [button.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:8.0],
+        [button.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-8.0],
+        [button.heightAnchor constraintEqualToConstant:28.0],
+        [button.widthAnchor constraintGreaterThanOrEqualToConstant:118.0]
+    ]];
+}
+
 extern "C" void MetalRTXRequestFrameDump(void) {
     manualCaptureRequested().store(true, std::memory_order_release);
     manualProbeRequested().store(true, std::memory_order_release);
@@ -7333,6 +7776,9 @@ static void MetalRTXInit(void) {
             MRTXSessionLogReset(banner);
 
             MetalRTXMenuLoadSettings();
+            int storedPlanBMode = (int)[[NSUserDefaults standardUserDefaults] integerForKey:@"com.metalrtx.planBMode"];
+            if (storedPlanBMode < 0 || storedPlanBMode > 3) storedPlanBMode = 0;
+            planBModeAtomic().store(storedPlanBMode, std::memory_order_relaxed);
             registerCAMetalLayer();
 
             // Bootstrap Documents/MetalRTX/packs/ and auto-install reference pack off the dyld constructor thread.
@@ -7355,6 +7801,9 @@ static void MetalRTXInit(void) {
             NSLog(@"[MetalRTX v0.8.0] initialized (fishhook rc=%d)", rc);
 
             MetalRTXMenuInstallWithRetry(15, MetalRTXRequestFrameDump, getActiveMetalDevice);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                installPlanBHudToggle();
+            });
         }
     });
 }
