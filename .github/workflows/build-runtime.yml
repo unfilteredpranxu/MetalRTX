@@ -190,7 +190,7 @@ jobs:
             COUNT=$((COUNT + 1))
             airfile="${mfile%.metal}.air"
             echo "Compiling [$COUNT]: $mfile"
-            xcrun -sdk iphoneos metal -std=ios-metal2.4 -Werror -c "$mfile" -o "$airfile"
+            xcrun -sdk iphoneos metal -std=ios-metal2.4 -Werror -Wno-unused-function -c "$mfile" -o "$airfile"
           done < <(find build/ci_metal_gate/out -name "*.metal" -print0 | sort -z)
 
           if [ "$COUNT" -lt 12 ]; then

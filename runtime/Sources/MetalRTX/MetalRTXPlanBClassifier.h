@@ -1,0 +1,45 @@
+// MetalRTXPlanBClassifier.h — pure C++17 Plan B draw classifier (no Obj-C/Metal imports).
+#ifndef METALRTX_PLANB_CLASSIFIER_H
+#define METALRTX_PLANB_CLASSIFIER_H
+
+#include <stdint.h>
+
+struct PlanBDrawSignature {
+    uint32_t colorAttachmentCount;
+    bool hasDepth;
+    uint64_t vb0Length;
+    uint64_t vb0Offset;
+    uint64_t fb0Length;
+    uint64_t fb0Offset;
+    bool sameRingBuffer;
+    bool hasFt0_16x16;
+    bool hasFt1_1024x1024;
+    uint32_t indexCount;
+};
+
+enum PlanBMatchResult {
+    PLANB_MATCH_RENDER_CHUNK = 0,
+    PLANB_SKIP_VV_MODE,
+    PLANB_SKIP_NO_DEPTH,
+    PLANB_SKIP_TEXTURE_MISMATCH,
+    PLANB_SKIP_BUFFER_MISMATCH,
+    PLANB_SKIP_EMPTY_DRAW
+};
+
+static inline PlanBMatchResult classifyPlanBDraw(const PlanBDrawSignature& s) {
+    if (s.indexCount == 0) return PLANB_SKIP_EMPTY_DRAW;
+    if (s.colorAttachmentCount >= 2) return PLANB_SKIP_VV_MODE;
+    if (s.colorAttachmentCount != 1 || !s.hasDepth) return PLANB_SKIP_NO_DEPTH;
+    if (!s.hasFt0_16x16 || !s.hasFt1_1024x1024) return PLANB_SKIP_TEXTURE_MISMATCH;
+    // Works with Bedrock 4 MB ring buffers (length == 4194304) and standalone buffers.
+    if (s.vb0Length < 992 || s.fb0Length < 960) return PLANB_SKIP_BUFFER_MISMATCH;
+    if (s.sameRingBuffer) {
+        if (s.fb0Offset <= s.vb0Offset) return PLANB_SKIP_BUFFER_MISMATCH;
+        const uint64_t delta = s.fb0Offset - s.vb0Offset;
+        // Live Standard dump delta is 992 bytes; accept [960, 1280].
+        if (delta < 960 || delta > 1280) return PLANB_SKIP_BUFFER_MISMATCH;
+    }
+    return PLANB_MATCH_RENDER_CHUNK;
+}
+
+#endif /* METALRTX_PLANB_CLASSIFIER_H */

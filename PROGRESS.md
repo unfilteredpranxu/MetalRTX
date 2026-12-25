@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Phase 1C — Sodium/Iris Settings HUD Redesign (DONE ✅)
-- **Last updated:** 2026-12-25 (Prompt 035)
+- **Active phase:** Phase 1D — Plan B Runtime Reliability & Diagnostics (DONE ✅)
+- **Last updated:** 2026-12-25 (Prompt 037)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -479,6 +479,18 @@
 - [x] Added strict `hitTest:withEvent:` passthrough on `MRTXOverlayRootView`: closed menu returns `nil` everywhere except inside the floating `MRTX` pill button; open menu hits panel, pill, and full-screen backdrop only.
 - [x] Added dimming backdrop view with tap-to-close; `backdrop.hidden = YES` and `backdrop.userInteractionEnabled = NO` whenever closed, and kept overlay out of `makeKeyAndVisible`/key-window stealing.
 - [x] Verification PASS: static Obj-C++ UI audit PASS (`hitTest_passthrough=true`, `backdrop_closed_gating=true`, `makeKeyAndVisible=0`, all selectors defined, balanced delimiters), `python3 -m unittest discover -s studio/tests -v` **22/22 OK**.
+
+### Prompt 037 — Phase 1D: Plan B Runtime Reliability, Diagnostics & CI Metal Fix
+
+- [x] Added pure C++17 `runtime/Sources/MetalRTX/MetalRTXPlanBClassifier.h` (`PlanBDrawSignature`, `PlanBMatchResult`, `classifyPlanBDraw`) with zero Obj-C/Metal imports; handles empty draws, VV MRT detection, depth-less HUD draws, texture-size mismatches, and 4 MB ring-buffer/standalone buffer checks (live Standard delta 992 within [960, 1280]).
+- [x] Wired `classifyPlanBDraw(...)` into `planBMaybeHookIndexedDraw` and cached descriptor colorAttachmentCount/hasDepth; added exported live diagnostics counters `gPlanBLastFrameHookedDraws`, `gPlanBTotalPsoCached`, `gPlanBPsoCompileStatus` (`0/1/-1`), and `gPlanBDetectedVV` via `MetalRTXPlanBGetDiagnostics` / `MetalRTXPlanBGetMode`.
+- [x] Enforced strict mutual exclusion when Plan B mode is 1/2/3: bypasses world offscreen redirect, `MRTX_SynthGBufferPrePass`, `MRTX_VVGBufferBridge`, `MRTX_Pack_*` / `MRTX_PackFinalPresent`, built-in post-process, `executePostProcessOnCommandBuffer`, `executePackOnCommandBuffer`, and legacy VV post-process/pass-skipping. Guarded legacy VV depth copies too.
+- [x] Hooked all 4 `MTLDevice` render pipeline creation methods including `newRenderPipelineStateWithDescriptor:completionHandler:` and `newRenderPipelineStateWithDescriptor:options:completionHandler:`; added `[PLAN_B]`, `[PLAN_B_PSO]`, and `[PLAN_B_COMPILE]` session-log + NSLog lines (120-frame throttle plus immediate on mode change/compile error/PSO build).
+- [x] Added live 1-line Plan B diagnostic label in the Plan B menu section (0.25s timer while open, invalidated when hidden): VV warning, Standard Mode OFF, or `Standard | Hooked: %u draws | PSO: %s | Cache: %u`; preserved `hitTest:withEvent:` passthrough and zero placeholder controls.
+- [x] Added `runtime/tests/test_planb_classifier.cpp` covering Standard RenderChunk, VV MRT, depth-less HUD, sky/entity texture mismatch, wrong ring-buffer delta, empty draw, and standalone buffers.
+- [x] Fixed `verify-studio-metal` CI: added `-Wno-unused-function` to `xcrun -sdk iphoneos metal -std=ios-metal2.4 -Werror` so `static inline` helpers in generated `.metal` files do not fail `-Werror`.
+- [x] Verification PASS: C++17 classifier test PASS, ABI struct check PASS (`PP=48, Frame=368, Ext=592, Synth=64, Shadow=256`), `22/22` unit tests OK, static Obj-C++ audit PASS.
+- [x] Handoff log `docs/agent_logs/2026-12-25_037_deepseek-v4.1-flash-free_planb_reliability_diagnostics.md`.
 
 ## Exact Next Step
 

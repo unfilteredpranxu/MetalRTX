@@ -19,6 +19,7 @@
 #import "MetalRTXMenu.h"
 #import "MRTXPackManager.h"
 #import "MetalRTXShaders.h"
+#import "MetalRTXPlanBClassifier.h"
 #include "Vendor/fishhook.h"
 
 #import <CoreGraphics/CoreGraphics.h>
@@ -132,6 +133,13 @@
 @end
 
 namespace {
+
+// Forward declaration for Plan B strict mutual exclusion (defined in Plan B block below).
+std::atomic<int> &planBModeAtomic();
+static inline bool planBModeActive() {
+    const int m = planBModeAtomic().load(std::memory_order_relaxed);
+    return m >= 1 && m <= 3;
+}
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -2281,6 +2289,7 @@ void encodeSynthGBuffer(id<MTLCommandBuffer> cmdBuf,
                         id<MTLTexture> outLightmap,
                         id<MTLTexture> outNormal,
                         id<MTLTexture> outMaterial) {
+    if (planBModeActive()) return;
     MRTXRenderResources *res = g_res;
     if (!cmdBuf || !res || !res.synthGBufferPSO || !res.worldColor || !res.worldDepth || !res.opaqueDepthTex) return;
     if (!outScene || !res.synthDiscardTex) return;
@@ -2329,6 +2338,7 @@ void encodeVVGBufferBridge(id<MTLCommandBuffer> cmdBuf,
                            id<MTLTexture> outLightmap,
                            id<MTLTexture> outNormal,
                            id<MTLTexture> outMaterial) {
+    if (planBModeActive()) return;
     MRTXRenderResources *res = g_res;
     if (!cmdBuf || !res || !res.vvGbufBridgePSO || !res.vvGbufC1 || !res.vvGbufC2 || !res.vvOpaqueDepthTex) return;
     if (!outScene || !res.synthDiscardTex) return;
@@ -3486,6 +3496,7 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                                 id<MTLTexture> realDrawableColor,
                                 const ActiveWorldFrame &frame,
                                 MRTXCompiledPack *pack) {
+    if (planBModeActive()) return NO;
     MRTXRenderResources *res = g_res;
     if (!cmdBuf || !realDrawableColor || !res || !pack || !pack.ready) return NO;
 
@@ -4185,6 +4196,7 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
 void executePostProcessOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                                        id<MTLTexture> realDrawableColor,
                                        const ActiveWorldFrame &frame) {
+    if (planBModeActive()) return;
     MRTXRenderResources *res = g_res;
     if (!cmdBuf || !realDrawableColor || !res || !res.pipelinesReady || res.compileFailed) return;
 
@@ -4682,6 +4694,8 @@ struct PlanBPSODescCache {
     MTLColorWriteMask writeMask[kPlanBMaxColorAttachments] = {};
     uint32_t vertexAttrCount = 0;
     bool isRenderChunk4Attr = false;
+    uint32_t colorAttachmentCount = 0;
+    bool hasDepth = false;
 };
 
 struct PlanBEncoderState {
@@ -4721,13 +4735,28 @@ std::unordered_map<uintptr_t, PlanBEncoderState> &planBEncoders() {
 }
 std::atomic<int> &planBModeAtomic() { static auto *v = new std::atomic<int>(0); return *v; }
 
-extern "C" void MetalRTXSetPlanBMode(int mode) {
-    if (mode < 0 || mode > 3) mode = 0;
-    planBModeAtomic().store(mode, std::memory_order_relaxed);
-}
 std::atomic<uint64_t> &planBHookedDraws() { static auto *v = new std::atomic<uint64_t>(0); return *v; }
 std::atomic<uint64_t> &planBSkippedDraws() { static auto *v = new std::atomic<uint64_t>(0); return *v; }
 std::atomic<uint32_t> &planBLastTelemetryFrame() { static auto *v = new std::atomic<uint32_t>(0xFFFFFFFFu); return *v; }
+std::atomic<int> &planBLastTelemetryMode() { static auto *v = new std::atomic<int>(-999); return *v; }
+std::atomic<uint32_t> &planBLastFrameHookedDraws() { static auto *v = new std::atomic<uint32_t>(0); return *v; }
+std::atomic<uint32_t> &planBLiveFrameHookedDraws() { static auto *v = new std::atomic<uint32_t>(0); return *v; }
+std::atomic<uint32_t> &planBTotalPsoCached() { static auto *v = new std::atomic<uint32_t>(0); return *v; }
+std::atomic<int32_t> &planBPsoCompileStatus() { static auto *v = new std::atomic<int32_t>(0); return *v; }
+std::atomic<bool> &planBDetectedVVAtomic() { static auto *v = new std::atomic<bool>(false); return *v; }
+std::atomic<bool> &planBLastFrameDetectedVVAtomic() { static auto *v = new std::atomic<bool>(false); return *v; }
+extern "C" void MetalRTXSetPlanBMode(int mode) {
+    if (mode < 0 || mode > 3) mode = 0;
+    const int prev = planBModeAtomic().exchange(mode, std::memory_order_relaxed);
+    planBLastTelemetryFrame().store(0xFFFFFFFFu, std::memory_order_relaxed);
+    planBLastTelemetryMode().store(-999, std::memory_order_relaxed);
+    planBLiveFrameHookedDraws().store(0, std::memory_order_relaxed);
+    planBDetectedVVAtomic().store(false, std::memory_order_relaxed);
+    planBLastFrameDetectedVVAtomic().store(false, std::memory_order_relaxed);
+    NSString *line = [NSString stringWithFormat:@"[PLAN_B] mode=%d (changed from %d)", mode, prev];
+    NSLog(@"%@", line);
+    MRTXSessionLogAppend(line);
+}
 
 void planBRecordPipeline(id enc, id<MTLRenderPipelineState> state) {
     std::lock_guard<std::recursive_mutex> lock(planBState().mutex);
@@ -4832,12 +4861,19 @@ void planBRecordPipelineDescriptor(MTLRenderPipelineDescriptor *desc, id<MTLRend
     }
     c.vertexAttrCount = attrCount;
     c.isRenderChunk4Attr = (c.vertexDescriptor != nil && attrCount == 4);
+    uint32_t colorCount = 0;
+    for (NSUInteger i = 0; i < kPlanBMaxColorAttachments; ++i) {
+        if (c.colorFormats[i] != MTLPixelFormatInvalid) ++colorCount;
+    }
+    c.colorAttachmentCount = colorCount;
+    c.hasDepth = (desc.depthAttachmentPixelFormat != MTLPixelFormatInvalid);
     uintptr_t key = reinterpret_cast<uintptr_t>((__bridge const void *)pso);
     std::lock_guard<std::recursive_mutex> lock(planBState().mutex);
     if (device && !planBState().device) planBState().device = device;
     planBState().descs[key] = c;
     planBState().psoCache.erase(key);
     planBState().psoFailed.erase(key);
+    planBTotalPsoCached().store(static_cast<uint32_t>(planBState().psoCache.size()), std::memory_order_relaxed);
 }
 
 id<MTLRenderPipelineState> planBGetOrBuildPSO(id<MTLRenderPipelineState> origPSO) {
@@ -4867,7 +4903,10 @@ id<MTLRenderPipelineState> planBGetOrBuildPSO(id<MTLRenderPipelineState> origPSO
         st.library = [st.device newLibraryWithSource:src options:opts error:&err];
         if (!st.library) {
             st.libraryFailed = true;
-            NSLog(@"[PLAN_B] MSL compile failed: %@", err.localizedDescription ?: @"unknown");
+            planBPsoCompileStatus().store(-1, std::memory_order_relaxed);
+            NSString *line = [NSString stringWithFormat:@"[PLAN_B_COMPILE] MSL compile failed: %@", err.localizedDescription ?: @"unknown"];
+            NSLog(@"%@", line);
+            MRTXSessionLogAppend(line);
             st.psoFailed.insert(key);
             return nil;
         }
@@ -4875,7 +4914,10 @@ id<MTLRenderPipelineState> planBGetOrBuildPSO(id<MTLRenderPipelineState> origPSO
         st.fs = [st.library newFunctionWithName:@"planb_renderchunk_fs"];
         if (!st.vs || !st.fs) {
             st.libraryFailed = true;
-            NSLog(@"[PLAN_B] Missing planb_renderchunk_vs/planb_renderchunk_fs entry points");
+            planBPsoCompileStatus().store(-1, std::memory_order_relaxed);
+            NSString *line = @"[PLAN_B_COMPILE] Missing planb_renderchunk_vs/planb_renderchunk_fs entry points";
+            NSLog(@"%@", line);
+            MRTXSessionLogAppend(line);
             st.psoFailed.insert(key);
             return nil;
         }
@@ -4904,11 +4946,22 @@ id<MTLRenderPipelineState> planBGetOrBuildPSO(id<MTLRenderPipelineState> origPSO
     NSError *err = nil;
     id<MTLRenderPipelineState> bp = [st.device newRenderPipelineStateWithDescriptor:pd error:&err];
     if (!bp) {
-        NSLog(@"[PLAN_B] PSO build failed: %@", err.localizedDescription ?: @"unknown");
+        planBPsoCompileStatus().store(-1, std::memory_order_relaxed);
+        NSString *line = [NSString stringWithFormat:@"[PLAN_B_COMPILE] PSO build failed: %@", err.localizedDescription ?: @"unknown"];
+        NSLog(@"%@", line);
+        MRTXSessionLogAppend(line);
         st.psoFailed.insert(key);
         return nil;
     }
     st.psoCache[key] = bp;
+    const uint32_t cacheCount = static_cast<uint32_t>(st.psoCache.size());
+    planBTotalPsoCached().store(cacheCount, std::memory_order_relaxed);
+    planBPsoCompileStatus().store(1, std::memory_order_relaxed);
+    {
+        NSString *line = [NSString stringWithFormat:@"[PLAN_B_PSO] built RenderChunk PSO cache=%u status=1", cacheCount];
+        NSLog(@"%@", line);
+        MRTXSessionLogAppend(line);
+    }
     return bp;
 }
 
@@ -4943,9 +4996,11 @@ void planBResolveSunDir(const PlanBEncoderState &snap, float out[4]) {
 void planBMaybeEmitTelemetry(int mode, const float sunDir[4]) {
     uint32_t fc = frameCounter().load(std::memory_order_relaxed);
     uint32_t last = planBLastTelemetryFrame().load(std::memory_order_relaxed);
-    bool due = (last == 0xFFFFFFFFu) || (fc >= last + 120u);
+    const int lastMode = planBLastTelemetryMode().load(std::memory_order_relaxed);
+    bool due = (last == 0xFFFFFFFFu) || (lastMode != mode) || (fc >= last + 120u);
     if (!due) return;
     if (!planBLastTelemetryFrame().compare_exchange_strong(last, fc)) return;
+    planBLastTelemetryMode().store(mode, std::memory_order_relaxed);
     size_t cacheSize = 0;
     {
         std::lock_guard<std::recursive_mutex> lock(planBState().mutex);
@@ -4953,16 +5008,25 @@ void planBMaybeEmitTelemetry(int mode, const float sunDir[4]) {
     }
     uint64_t hooked = planBHookedDraws().load(std::memory_order_relaxed);
     uint64_t skipped = planBSkippedDraws().load(std::memory_order_relaxed);
-    char line[256];
+    uint32_t frameHooked = planBLastFrameHookedDraws().load(std::memory_order_relaxed);
+    uint32_t psoCached = planBTotalPsoCached().load(std::memory_order_relaxed);
+    int32_t psoStatus = planBPsoCompileStatus().load(std::memory_order_relaxed);
+    char line[320];
     std::snprintf(line, sizeof(line),
-                  "[PLAN_B] mode=%d hookedDraws=%llu skippedDraws=%llu psoCacheSize=%zu sunDir=(%.3f,%.3f,%.3f)",
+                  "[PLAN_B] mode=%d hookedDraws=%llu frameHooked=%u skippedDraws=%llu psoCacheSize=%zu psoCached=%u psoStatus=%d sunDir=(%.3f,%.3f,%.3f)",
                   mode,
                   (unsigned long long)hooked,
+                  frameHooked,
                   (unsigned long long)skipped,
                   cacheSize,
+                  psoCached,
+                  (int)psoStatus,
                   sunDir[0], sunDir[1], sunDir[2]);
     NSString *msg = [NSString stringWithUTF8String:line];
-    if (msg) MRTXSessionLogAppend(msg);
+    if (msg) {
+        NSLog(@"%@", msg);
+        MRTXSessionLogAppend(msg);
+    }
 }
 
 bool planBMaybeHookIndexedDraw(id enc, SEL _cmd, MTLPrimitiveType t, NSUInteger count, MTLIndexType it,
@@ -4982,14 +5046,30 @@ bool planBMaybeHookIndexedDraw(id enc, SEL _cmd, MTLPrimitiveType t, NSUInteger 
     }
     id<MTLRenderPipelineState> origPSO = snap.pso;
     if (!origPSO) return skipDraw();
-    if (snap.vb0Length < 992) return skipDraw();
-    if (snap.fragTex0W != 16 || snap.fragTex0H != 16) return skipDraw();
-    if (snap.fragTex1W < 256 || snap.fragTex1H < 256) return skipDraw();
+    PlanBPSODescCache cachedDesc{};
+    bool descFound = false;
     {
         std::lock_guard<std::recursive_mutex> lock(planBState().mutex);
         auto dit = planBState().descs.find(reinterpret_cast<uintptr_t>((__bridge const void *)origPSO));
-        if (dit == planBState().descs.end() || !dit->second.isRenderChunk4Attr) return skipDraw();
+        if (dit != planBState().descs.end() && dit->second.isRenderChunk4Attr) {
+            cachedDesc = dit->second;
+            descFound = true;
+        }
     }
+    if (!descFound) return skipDraw();
+    PlanBDrawSignature sig{};
+    sig.colorAttachmentCount = cachedDesc.colorAttachmentCount;
+    sig.hasDepth = cachedDesc.hasDepth;
+    sig.vb0Length = snap.vb0Length;
+    sig.vb0Offset = static_cast<uint64_t>(snap.vb0Offset);
+    sig.fb0Length = snap.fragBuf0Length;
+    sig.fb0Offset = static_cast<uint64_t>(snap.fragBuf0Offset);
+    sig.sameRingBuffer = (!snap.fragBuf0IsBytes && snap.vb0 != nil && snap.fragBuf0 != nil &&
+                          (__bridge const void *)snap.vb0 == (__bridge const void *)snap.fragBuf0);
+    sig.hasFt0_16x16 = (snap.fragTex0W == 16 && snap.fragTex0H == 16);
+    sig.hasFt1_1024x1024 = (snap.fragTex1W == 1024 && snap.fragTex1H == 1024);
+    sig.indexCount = static_cast<uint32_t>(std::min<NSUInteger>(count, 0xFFFFFFFFu));
+    if (classifyPlanBDraw(sig) != PLANB_MATCH_RENDER_CHUNK) return skipDraw();
     id<MTLRenderPipelineState> planBPso = planBGetOrBuildPSO(origPSO);
     if (!planBPso) return skipDraw();
 
@@ -5017,8 +5097,26 @@ bool planBMaybeHookIndexedDraw(id enc, SEL _cmd, MTLPrimitiveType t, NSUInteger 
         [enc setFragmentBuffer:nil offset:0 atIndex:0];
     }
     planBHookedDraws().fetch_add(1, std::memory_order_relaxed);
+    planBLiveFrameHookedDraws().fetch_add(1, std::memory_order_relaxed);
     planBMaybeEmitTelemetry(mode, du.sunDirWorld);
     return true;
+}
+
+extern "C" void MetalRTXPlanBGetDiagnostics(uint32_t *lastFrameHookedDraws,
+                                             uint32_t *totalPsoCached,
+                                             int32_t *psoCompileStatus,
+                                             bool *detectedVV) {
+    if (lastFrameHookedDraws) *lastFrameHookedDraws = planBLastFrameHookedDraws().load(std::memory_order_relaxed);
+    if (totalPsoCached) *totalPsoCached = planBTotalPsoCached().load(std::memory_order_relaxed);
+    if (psoCompileStatus) *psoCompileStatus = planBPsoCompileStatus().load(std::memory_order_relaxed);
+    if (detectedVV) {
+        *detectedVV = planBDetectedVVAtomic().load(std::memory_order_relaxed) ||
+                      planBLastFrameDetectedVVAtomic().load(std::memory_order_relaxed);
+    }
+}
+
+extern "C" int MetalRTXPlanBGetMode(void) {
+    return planBModeAtomic().load(std::memory_order_relaxed);
 }
 // PLAN_B_PHASE1B_END
 
@@ -6598,6 +6696,7 @@ static void vvMaybeRunOnP71End(id enc) {
     }
 
     MetalRTXSettingsSnapshot settings = MetalRTXMenuGetSettings();
+    if (planBModeActive()) return;
     if (!settings.shadersEnabled) return;
 
     @try {
@@ -6860,6 +6959,12 @@ static void vvMaybeRunOnP71End(id enc) {
 
 void onFrameBoundaryPresent() {
     MetalRTXMenuNotifyFramePresented();
+    {
+        const uint32_t frameHooked = planBLiveFrameHookedDraws().exchange(0, std::memory_order_relaxed);
+        planBLastFrameHookedDraws().store(frameHooked, std::memory_order_relaxed);
+        const bool wasVV = planBDetectedVVAtomic().exchange(false, std::memory_order_relaxed);
+        planBLastFrameDetectedVVAtomic().store(wasVV, std::memory_order_relaxed);
+    }
     flushOrArmPassGraphOnPresent();
     flushOrArmVVProbeOnPresent();
     {
@@ -7019,6 +7124,7 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
                 MTLRenderPassColorAttachmentDescriptor *ca = descriptor.colorAttachments[i];
                 if (ca && ca.texture) cCount++;
             }
+            if (cCount >= 2) planBDetectedVVAtomic().store(true, std::memory_order_relaxed);
             MTLRenderPassColorAttachmentDescriptor *ca1 = descriptor.colorAttachments[1];
             MTLRenderPassColorAttachmentDescriptor *ca2 = descriptor.colorAttachments[2];
             id<MTLTexture> copyOpaqueSrc = nil;
@@ -7051,7 +7157,7 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
             MRTXCompiledPack *vvActivePack = (vvSnap.skipRedundantVVPasses && vvSnap.shadersEnabled && vvSnap.vvDebugView == 0)
                 ? [[MRTXPackManager shared] currentCompiledPack]
                 : nil;
-            const bool canSkipNow = (vvSnap.skipRedundantVVPasses && vvSnap.shadersEnabled && vvSnap.vvDebugView == 0 &&
+            const bool canSkipNow = (!planBModeActive() && vvSnap.skipRedundantVVPasses && vvSnap.shadersEnabled && vvSnap.vvDebugView == 0 &&
                                      isJavaPackReadyForVVSkip(vvActivePack) && g_res && g_res.vvGbufBridgePSO != nil);
             {
                 std::lock_guard<std::mutex> lock(vvLiveMutex());
@@ -7147,7 +7253,7 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
                     }
                 }
             }
-            if ((copyOpaqueSrc || copyPostWaterSrc) && g_res && g_res.depthCopyPSO) {
+            if (!planBModeActive() && (copyOpaqueSrc || copyPostWaterSrc) && g_res && g_res.depthCopyPSO) {
                 metalrtx::PostProcessUniforms dummy{};
                 if (copyOpaqueSrc) {
                     if (!g_res.vvOpaqueDepthTex || g_res.vvOpaqueDepthTex.width != copyOpaqueSrc.width ||
@@ -7220,7 +7326,7 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
                 wf.origColorPtr = nullptr;
                 wf.origDepthPtr = nullptr;
 
-                if (settings.shadersEnabled && ensurePostProcessPipelines(cmdBuf.device, colorTex.pixelFormat)) {
+                if (!planBModeActive() && settings.shadersEnabled && ensurePostProcessPipelines(cmdBuf.device, colorTex.pixelFormat)) {
                     NSUInteger fw = colorTex.width;
                     NSUInteger fh = colorTex.height;
                     float scale = settings.renderScale;
@@ -7588,6 +7694,32 @@ id<MTLRenderPipelineState> mrx_newRenderPipelineStateOpts(id self, SEL _cmd, MTL
     return pso;
 }
 
+void mrx_newRenderPipelineStateCompletion(id self, SEL _cmd, MTLRenderPipelineDescriptor *desc,
+                                          void (^completionHandler)(id<MTLRenderPipelineState>, NSError *)) {
+    recordGeomVertexDescriptor(desc);
+    IMP orig = getOrigImp(self, _cmd);
+    if (!orig) return;
+    void (^wrapped)(id<MTLRenderPipelineState>, NSError *) = [^(id<MTLRenderPipelineState> pso, NSError *err) {
+        if (pso) planBRecordPipelineDescriptor(desc, pso, (id<MTLDevice>)self);
+        if (completionHandler) completionHandler(pso, err);
+    } copy];
+    reinterpret_cast<void (*)(id, SEL, MTLRenderPipelineDescriptor *, void (^)(id<MTLRenderPipelineState>, NSError *))>(orig)(self, _cmd, desc, wrapped);
+}
+
+void mrx_newRenderPipelineStateOptsCompletion(id self, SEL _cmd, MTLRenderPipelineDescriptor *desc,
+                                              MTLPipelineOption opts,
+                                              void (^completionHandler)(id<MTLRenderPipelineState>, id<MTLRenderPipelineReflection>, NSError *)) {
+    recordGeomVertexDescriptor(desc);
+    IMP orig = getOrigImp(self, _cmd);
+    if (!orig) return;
+    void (^wrapped)(id<MTLRenderPipelineState>, id<MTLRenderPipelineReflection>, NSError *) =
+        [^(id<MTLRenderPipelineState> pso, id<MTLRenderPipelineReflection> reflection, NSError *err) {
+            if (pso) planBRecordPipelineDescriptor(desc, pso, (id<MTLDevice>)self);
+            if (completionHandler) completionHandler(pso, reflection, err);
+        } copy];
+    reinterpret_cast<void (*)(id, SEL, MTLRenderPipelineDescriptor *, MTLPipelineOption, void (^)(id<MTLRenderPipelineState>, id<MTLRenderPipelineReflection>, NSError *))>(orig)(self, _cmd, desc, opts, wrapped);
+}
+
 void registerDeviceClass(id<MTLDevice> device) {
     if (!device) return;
     captureDeviceMetadata(device);
@@ -7603,6 +7735,8 @@ void registerDeviceClass(id<MTLDevice> device) {
     swizzleInstanceMethod(cls, @selector(newCommandQueueWithMaxCommandBufferCount:), reinterpret_cast<IMP>(mrx_newCommandQueueMax));
     swizzleInstanceMethod(cls, @selector(newRenderPipelineStateWithDescriptor:error:), reinterpret_cast<IMP>(mrx_newRenderPipelineState));
     swizzleInstanceMethod(cls, @selector(newRenderPipelineStateWithDescriptor:options:reflection:error:), reinterpret_cast<IMP>(mrx_newRenderPipelineStateOpts));
+    swizzleInstanceMethod(cls, @selector(newRenderPipelineStateWithDescriptor:completionHandler:), reinterpret_cast<IMP>(mrx_newRenderPipelineStateCompletion));
+    swizzleInstanceMethod(cls, @selector(newRenderPipelineStateWithDescriptor:options:completionHandler:), reinterpret_cast<IMP>(mrx_newRenderPipelineStateOptsCompletion));
     NSLog(@"[MetalRTX] Swizzled MTLDevice class: %s", class_getName(cls));
 }
 

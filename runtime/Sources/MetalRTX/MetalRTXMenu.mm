@@ -10,6 +10,11 @@
 #import <os/lock.h>
 
 extern "C" void MetalRTXSetPlanBMode(int mode);
+extern "C" int MetalRTXPlanBGetMode(void);
+extern "C" void MetalRTXPlanBGetDiagnostics(uint32_t *lastFrameHookedDraws,
+                                             uint32_t *totalPsoCached,
+                                             int32_t *psoCompileStatus,
+                                             bool *detectedVV);
 
 static NSString *const kMRTXVersionBanner = @"MetalRTX v0.8.0";
 static NSString *const kMRTXVersionBadge  = @"v0.8.0";
@@ -350,6 +355,8 @@ typedef NS_ENUM(NSInteger, MRTXControlKind) {
 
 @property (nonatomic, weak) UIView *panelView;
 @property (nonatomic, weak) UIView *backdropView;
+@property (nonatomic, weak) UILabel *planBDiagLabel;
+@property (nonatomic, strong) NSTimer *planBDiagTimer;
 @property (nonatomic, weak) NSLayoutConstraint *panelWidthConstraint;
 @property (nonatomic, weak) NSLayoutConstraint *panelHeightConstraint;
 @property (nonatomic, weak) UITextField *searchField;
@@ -380,6 +387,9 @@ typedef NS_ENUM(NSInteger, MRTXControlKind) {
 - (void)installIntoWindow:(UIWindow *)window;
 - (void)updateFPS:(double)fps;
 - (void)setDumpStatus:(NSString *)status;
+- (void)refreshPlanBDiagnostics;
+- (void)startPlanBDiagTimer;
+- (void)stopPlanBDiagTimer;
 @end
 
 @implementation MetalRTXMenuController
@@ -746,6 +756,7 @@ typedef NS_ENUM(NSInteger, MRTXControlKind) {
     self.rightScrollView = nil;
     self.rightHeaderLabel = nil;
     self.dumpButton = nil;
+    self.planBDiagLabel = nil;
 
     CGFloat scale = self.uiScale;
     CGFloat s = self.uiScale;
@@ -1325,6 +1336,51 @@ typedef NS_ENUM(NSInteger, MRTXControlKind) {
     [self refreshRightPanel];
 }
 
+- (void)refreshPlanBDiagnostics {
+    UILabel *lbl = self.planBDiagLabel;
+    if (!lbl) return;
+    uint32_t lastFrame = 0;
+    uint32_t cached = 0;
+    int32_t psoStatus = 0;
+    bool detectedVV = false;
+    MetalRTXPlanBGetDiagnostics(&lastFrame, &cached, &psoStatus, &detectedVV);
+    const int mode = MetalRTXPlanBGetMode();
+    if (detectedVV) {
+        lbl.text = @"VV ON — Turn OFF Vibrant Visuals for Plan B";
+        lbl.textColor = mrtxRed();
+    } else if (mode == 0) {
+        lbl.text = @"Standard Mode — Plan B OFF";
+        lbl.textColor = mrtxMuted();
+    } else {
+        const char *pso = (psoStatus == 1) ? "OK" : ((psoStatus < 0) ? "ERR" : "UNBUILT");
+        lbl.text = [NSString stringWithFormat:@"Standard | Hooked: %u draws | PSO: %s | Cache: %u",
+                                              lastFrame, pso, cached];
+        lbl.textColor = (psoStatus == 1) ? mrtxGreen() : mrtxAmber();
+    }
+}
+
+- (void)onPlanBDiagTimer:(NSTimer *)timer {
+    (void)timer;
+    [self refreshPlanBDiagnostics];
+}
+
+- (void)startPlanBDiagTimer {
+    [self stopPlanBDiagTimer];
+    NSTimer *timer = [NSTimer timerWithTimeInterval:0.25
+                                             target:self
+                                           selector:@selector(onPlanBDiagTimer:)
+                                           userInfo:nil
+                                            repeats:YES];
+    self.planBDiagTimer = timer;
+    [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+    [self refreshPlanBDiagnostics];
+}
+
+- (void)stopPlanBDiagTimer {
+    [self.planBDiagTimer invalidate];
+    self.planBDiagTimer = nil;
+}
+
 - (void)addSearchSectionHeader:(NSString *)title toStack:(UIStackView *)stack {
     UIView *wrap = [[UIView alloc] init];
     wrap.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1365,10 +1421,30 @@ typedef NS_ENUM(NSInteger, MRTXControlKind) {
             [stack addArrangedSubview:[self makeBoolRowWithTitle:@"Vignette + Sharpen" key:@"vignetteSharpen" on:st.vignetteSharpen]];
     } else if ([key isEqualToString:@"planb"]) {
         if (match(@"Plan B Mode")) {
-            NSInteger mode = MAX(0, MIN(3, (NSInteger)[[NSUserDefaults standardUserDefaults] integerForKey:kKeyPlanBMode]));
+            NSInteger mode = MAX(0, MIN(3, (NSInteger)MetalRTXPlanBGetMode()));
             [stack addArrangedSubview:[self makeEnumRowWithTitle:@"Plan B Mode" key:@"planBMode"
                                                         choices:@[@"Off", @"Albedo", @"Normals", @"SunLit"]
                                                    currentIndex:mode]];
+            UILabel *diag = [self makeLabel:@"Standard Mode — Plan B OFF"
+                                       size:MAX(9.0, 10.5 * self.uiScale)
+                                     weight:UIFontWeightSemibold
+                                      color:mrtxMuted()];
+            diag.numberOfLines = 1;
+            diag.adjustsFontSizeToFitWidth = YES;
+            diag.minimumScaleFactor = 0.68;
+            diag.lineBreakMode = NSLineBreakByTruncatingTail;
+            UIView *wrap = [[UIView alloc] init];
+            wrap.translatesAutoresizingMaskIntoConstraints = NO;
+            [wrap addSubview:diag];
+            [NSLayoutConstraint activateConstraints:@[
+                [wrap.heightAnchor constraintGreaterThanOrEqualToConstant:MAX(28.0, round(self.rowHeight * 0.85))],
+                [diag.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:12.0],
+                [diag.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-10.0],
+                [diag.centerYAnchor constraintEqualToAnchor:wrap.centerYAnchor]
+            ]];
+            self.planBDiagLabel = diag;
+            [stack addArrangedSubview:wrap];
+            [self refreshPlanBDiagnostics];
         }
     } else if ([key isEqualToString:@"quality"]) {
         if (match(@"Render Scale")) {
@@ -1516,7 +1592,7 @@ typedef NS_ENUM(NSInteger, MRTXControlKind) {
 #pragma mark - Actions
 
 - (NSInteger)currentPlanBModeValue {
-    NSInteger m = [[NSUserDefaults standardUserDefaults] integerForKey:kKeyPlanBMode];
+    NSInteger m = (NSInteger)MetalRTXPlanBGetMode();
     if (m < 0 || m > 3) m = 0;
     return m;
 }
@@ -1579,6 +1655,7 @@ typedef NS_ENUM(NSInteger, MRTXControlKind) {
         } else if ([key isEqualToString:@"planBMode"]) {
             [[NSUserDefaults standardUserDefaults] setInteger:next forKey:kKeyPlanBMode];
             MetalRTXSetPlanBMode((int)next);
+            [self refreshPlanBDiagnostics];
         } else if ([key isEqualToString:@"renderScale"]) {
             float sc = (next == 0) ? 1.00f : ((next == 1) ? 0.75f : 0.65f);
             mutateSettings(^{ g_settings.renderScale = sc; });
@@ -1774,8 +1851,10 @@ typedef NS_ENUM(NSInteger, MRTXControlKind) {
         [self applyMetricConstraints];
         [self clampPillPosition];
         [self rebuildPanelContent];
-    } else if (self.searchField) {
-        [self.searchField resignFirstResponder];
+        [self startPlanBDiagTimer];
+    } else {
+        if (self.searchField) [self.searchField resignFirstResponder];
+        [self stopPlanBDiagTimer];
     }
 }
 
@@ -1789,6 +1868,7 @@ typedef NS_ENUM(NSInteger, MRTXControlKind) {
         backdrop.userInteractionEnabled = NO;
     }
     if (self.searchField) [self.searchField resignFirstResponder];
+    [self stopPlanBDiagTimer];
 }
 
 - (void)syncPackRecommendedExposure:(float)expVal softTonemap:(BOOL)tm {
@@ -1986,6 +2066,11 @@ typedef NS_ENUM(NSInteger, MRTXControlKind) {
     [self reloadPackStatusSnapshot];
     [self clampPillPosition];
     NSLog(@"[%@] installed Sodium/Iris-style settings UI", kMRTXVersionBanner);
+}
+
+- (void)dealloc {
+    [_planBDiagTimer invalidate];
+    _planBDiagTimer = nil;
 }
 
 @end
