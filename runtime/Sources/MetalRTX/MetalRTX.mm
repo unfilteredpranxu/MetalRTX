@@ -771,6 +771,7 @@ std::atomic<bool> &isCapturingFrame() { static auto *v = new std::atomic<bool>(f
 std::atomic<int> &captureState() { static auto *v = new std::atomic<int>(0); return *v; }
 std::atomic<bool> &manualCaptureRequested() { static auto *v = new std::atomic<bool>(false); return *v; }
 std::atomic<bool> &manualProbeRequested() { static auto *v = new std::atomic<bool>(false); return *v; }
+std::atomic<const char *> &snapshotReasonAtomic() { static auto *v = new std::atomic<const char *>(nullptr); return *v; }
 std::atomic<bool> &hasScaledEncoders() { static auto *v = new std::atomic<bool>(false); return *v; }
 std::atomic<double> &drawableWidth() { static auto *v = new std::atomic<double>(0.0); return *v; }
 std::atomic<double> &drawableHeight() { static auto *v = new std::atomic<double>(0.0); return *v; }
@@ -980,6 +981,7 @@ bool isSRGBPixelFormat(MTLPixelFormat fmt) {
 void writeErrorLogAsync(NSString *message) {
     NSString *copy = [message copy] ?: @"Unknown error";
     NSLog(@"[MetalRTX] ERROR: %@", copy);
+    MRTXFullReportError(@"runtime", copy);
     MRTXPackManagerLogDebug([NSString stringWithFormat:@"runtime_error %@", copy]);
     if (!g_ioQueue) return;
     dispatch_async(g_ioQueue, ^{
@@ -1274,6 +1276,7 @@ BOOL ensurePostProcessPipelines(id<MTLDevice> device, MTLPixelFormat outputColor
                 writeErrorLogAsync([NSString stringWithFormat:@"MSL library compile failed: %@", libErr.localizedDescription ?: @"unknown"]);
                 return NO;
             }
+            MRTXFullReportAppend(@"[STARTUP] kPostProcessMSL compile: OK\n");
         }
 
         id<MTLFunction> vs = [res.shaderLibrary newFunctionWithName:@"mrtx_fullscreen_vs"];
@@ -1539,6 +1542,27 @@ BOOL ensurePostProcessPipelines(id<MTLDevice> device, MTLPixelFormat outputColor
         }
 
         res.pipelinesReady = YES;
+        MRTXFullReportAppend([NSString stringWithFormat:
+            @"[STARTUP] Core PSOs (fmt=%@): bloomExtract=%@ kawaseDown=%@ kawaseUp=%@ composite=%@ copy=%@ rgba16fCopy=%@ depthCopy=%@ normalWater=%@ ssShadow=%@ synthGBuf=%@ planBDepthMerge=%@ vvBridge=%@ vvDebug=%@ gbufDebug=%@ probe=%@ depthProbe=%@ texDepthProbe=%@ metalFXScaler=%@\n",
+            pixelFormatName(outputColorFormat),
+            res.bloomExtractPSO ? @"OK" : @"NIL",
+            res.kawaseDownPSO ? @"OK" : @"NIL",
+            res.kawaseUpPSO ? @"OK" : @"NIL",
+            res.compositePSO ? @"OK" : @"NIL",
+            res.quadCopyPSO ? @"OK" : @"NIL",
+            res.rgba16fCopyPSO ? @"OK" : @"NIL",
+            res.depthCopyPSO ? @"OK" : @"NIL",
+            res.normalWaterPSO ? @"OK" : @"NIL",
+            res.ssShadowPSO ? @"OK" : @"NIL",
+            res.synthGBufferPSO ? @"OK" : @"NIL",
+            res.planBDepthMergePSO ? @"OK" : @"NIL",
+            res.vvGbufBridgePSO ? @"OK" : @"NIL",
+            res.vvDebugViewPSO ? @"OK" : @"NIL",
+            res.gbufDebugViewPSO ? @"OK" : @"NIL",
+            res.probePSO ? @"OK" : @"NIL",
+            res.depthProbePSO ? @"OK" : @"NIL",
+            res.texDepthProbePSO ? @"OK" : @"NIL",
+            res.spatialScaler ? @"OK" : @"NIL"]);
 
         if (addedToArchive && res.binaryArchive && archiveURL && g_ioQueue) {
             id<MTLBinaryArchive> arch = res.binaryArchive;
@@ -3657,6 +3681,133 @@ static NSString *deviceModelString(void) {
     return @"unknown";
 }
 
+static void attachProbeReadbackHandler(id<MTLCommandBuffer> cmdBuf,
+                                       id<MTLBuffer> probeBuf,
+                                       id<MTLBuffer> depthProbeBuf,
+                                       NSArray<NSDictionary *> *probeMeta,
+                                       NSString *probeHeader,
+                                       NSString *probePackLabel,
+                                       NSString *probeProfileLabel,
+                                       float gainSnapshot,
+                                       bool tmSnapshot,
+                                       bool isNativeSnap) {
+    if (!cmdBuf || !probeBuf || probeMeta.count == 0) return;
+    id<MTLBuffer> capturedBuf = probeBuf;
+    id<MTLBuffer> capturedDepthBuf = depthProbeBuf;
+    NSArray<NSDictionary *> *capturedMeta = [probeMeta copy];
+    NSString *capturedHeader = [probeHeader copy] ?: @"";
+    NSString *capturedPack = [probePackLabel copy] ?: @"?";
+    NSString *capturedProfile = [probeProfileLabel copy] ?: @"Default";
+    [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        dispatch_queue_t q = g_ioQueue;
+        if (!q) return;
+        MTLCommandBufferStatus st = cb.status;
+        dispatch_async(q, ^{
+            @autoreleasepool {
+                if (st == MTLCommandBufferStatusError) {
+                    MRTXFullReportError(@"gpu_probe", [NSString stringWithFormat:@"[PROBE %@/%@] GPU command buffer error!", capturedPack, capturedProfile]);
+                    MRTXSessionLogAppend([NSString stringWithFormat:@"[PROBE %@/%@] GPU command buffer error!", capturedPack, capturedProfile]);
+                    return;
+                }
+                NSMutableString *out = [NSMutableString stringWithString:capturedHeader];
+                if (capturedDepthBuf && capturedDepthBuf.contents) {
+                    const float *dp = static_cast<const float *>(capturedDepthBuf.contents);
+                    [out appendFormat:@"[DEPTH_PROBE %@/%@] WorldDepth(min=%.5f max=%.5f avg=%.5f sky=%.1f%% terr=%.1f%% zero=%.1f%%) OpaqueDepth(min=%.5f max=%.5f avg=%.5f sky=%.1f%% terr=%.1f%% zero=%.1f%%)\n",
+                                      capturedPack, capturedProfile,
+                                      dp[0], dp[1], dp[2], dp[3], dp[4], dp[5],
+                                      dp[8], dp[9], dp[10], dp[11], dp[12], dp[13]];
+                }
+                const float *samples = static_cast<const float *>(capturedBuf.contents);
+                if (samples) {
+                    for (NSDictionary *m in capturedMeta) {
+                        uint32_t idx = [m[@"idx"] unsignedIntValue];
+                        NSString *pid = m[@"passId"];
+                        NSString *tgt = m[@"target"];
+                        NSUInteger w = [m[@"w"] unsignedIntegerValue];
+                        NSUInteger h = [m[@"h"] unsignedIntegerValue];
+                        NSString *fmt = m[@"fmt"] ?: @"?";
+                        const float *p = samples + (idx * 7u * 4u);
+                        const float avgR = p[0], avgG = p[1], avgB = p[2], avgA = p[3];
+                        const float minR = p[4], minG = p[5], minB = p[6], minA = p[7];
+                        const float maxR = p[8], maxG = p[9], maxB = p[10], maxA = p[11];
+                        const float skyR = p[12], skyG = p[13], skyB = p[14], skyCnt = p[15];
+                        const float terrR = p[16], terrG = p[17], terrB = p[18], terrCnt = p[19];
+                        const int nanCnt = (int)p[20], infCnt = (int)p[21], negCnt = (int)p[22];
+                        const float qTL = p[24], qTR = p[25], qBL = p[26], qBR = p[27];
+
+                        const float minRGB = std::min(minR, std::min(minG, minB));
+                        const float maxRGB = std::max(maxR, std::max(maxG, maxB));
+                        const float skyMax = std::max(skyR, std::max(skyG, skyB));
+                        const float terrMax = std::max(terrR, std::max(terrG, terrB));
+                        const float qMax = std::max(std::max(qTL, qTR), std::max(qBL, qBR));
+                        const float qMin = std::min(std::min(qTL, qTR), std::min(qBL, qBR));
+                        const float avgLum = 0.2126f * avgR + 0.7152f * avgG + 0.0722f * avgB;
+
+                        NSMutableArray<NSString *> *flags = [NSMutableArray array];
+                        if (nanCnt > 0) [flags addObject:@"HAS_NAN"];
+                        if (infCnt > 0) [flags addObject:@"HAS_INF"];
+                        if (maxRGB < 0.002f) [flags addObject:@"ALL_BLACK"];
+                        else {
+                            if (terrCnt > 4.0f && terrMax < 0.002f) [flags addObject:@"TERRAIN_BLACK"];
+                            if (skyCnt > 4.0f && skyMax < 0.002f) [flags addObject:@"SKY_BLACK"];
+                        }
+                        if (![pid isEqualToString:@"ss_shadow"] && ((minRGB > 0.99f && maxRGB > 0.995f) || avgLum > 0.98f)) [flags addObject:@"BLOWN_OUT"];
+                        if (qMax > 0.05f && qMin < 0.002f) [flags addObject:@"QUAD_ANOMALY"];
+                        if (maxA < 0.002f) [flags addObject:@"ALPHA_ZERO"];
+                        if (flags.count == 0) [flags addObject:@"OK"];
+
+                        [out appendFormat:@"[PROBE %@/%@] PASS %u %@ %@ (%lux%lu,%@) avgRGBA=(%.4f,%.4f,%.4f,%.4f) minRGB=%.4f maxRGB=%.4f minA=%.3f maxA=%.3f skyRGB=(%.3f,%.3f,%.3f) terrRGB=(%.3f,%.3f,%.3f) quadLuma=(%.3f,%.3f,%.3f,%.3f) nan=%d inf=%d neg=%d [FLAG: %@]\n",
+                                          capturedPack, capturedProfile, idx, pid, tgt,
+                                          (unsigned long)w, (unsigned long)h, fmt,
+                                          avgR, avgG, avgB, avgA, minRGB, maxRGB, minA, maxA,
+                                          skyR, skyG, skyB, terrR, terrG, terrB,
+                                          qTL, qTR, qBL, qBR,
+                                          nanCnt, infCnt, negCnt,
+                                          [flags componentsJoinedByString:@"|"]];
+
+                        if ([pid isEqualToString:@"vv_gbuffer_bridge"]) {
+                            if ([tgt hasPrefix:@"o0:"]) {
+                                [out appendFormat:@"[VV_BRIDGE_STATS %@/%@] unlitAlbedo %@ avg=(%.4f,%.4f,%.4f) minRGB=%.4f maxRGB=%.4f sky=(%.3f,%.3f,%.3f) terr=(%.3f,%.3f,%.3f)\n",
+                                                  capturedPack, capturedProfile, tgt,
+                                                  avgR, avgG, avgB, minRGB, maxRGB,
+                                                  skyR, skyG, skyB, terrR, terrG, terrB];
+                            } else if ([tgt hasPrefix:@"o1:"]) {
+                                [out appendFormat:@"[VV_BRIDGE_STATS %@/%@] lightmap(bl,sl,emissive) %@ avg=(%.4f,%.4f,%.4f) minRGB=%.4f maxRGB=%.4f sky=(%.3f,%.3f,%.3f) terr=(%.3f,%.3f,%.3f)\n",
+                                                  capturedPack, capturedProfile, tgt,
+                                                  avgR, avgG, avgB, minRGB, maxRGB,
+                                                  skyR, skyG, skyB, terrR, terrG, terrB];
+                            } else if ([tgt hasPrefix:@"o2:"]) {
+                                [out appendFormat:@"[VV_BRIDGE_STATS %@/%@] normals %@ avg=(%.4f,%.4f,%.4f) minRGB=%.4f maxRGB=%.4f terr=(%.3f,%.3f,%.3f)\n",
+                                                  capturedPack, capturedProfile, tgt,
+                                                  avgR, avgG, avgB, minRGB, maxRGB,
+                                                  terrR, terrG, terrB];
+                            } else if ([tgt hasPrefix:@"o3:"]) {
+                                [out appendFormat:@"[VV_BRIDGE_STATS %@/%@] material(smooth,metal/wSL,matId) %@ avg=(%.4f,%.4f,%.4f) minRGB=%.4f maxRGB=%.4f terr=(%.3f,%.3f,%.3f)\n",
+                                                  capturedPack, capturedProfile, tgt,
+                                                  avgR, avgG, avgB, minRGB, maxRGB,
+                                                  terrR, terrG, terrB];
+                            }
+                        }
+
+                        if ([pid isEqualToString:@"final"]) {
+                            float pAvgR = isNativeSnap ? std::clamp(avgR, 0.0f, 1.0f) : mrtxPostCopyChannel(avgR, maxRGB, gainSnapshot, tmSnapshot);
+                            float pAvgG = isNativeSnap ? std::clamp(avgG, 0.0f, 1.0f) : mrtxPostCopyChannel(avgG, maxRGB, gainSnapshot, tmSnapshot);
+                            float pAvgB = isNativeSnap ? std::clamp(avgB, 0.0f, 1.0f) : mrtxPostCopyChannel(avgB, maxRGB, gainSnapshot, tmSnapshot);
+                            float pMin  = isNativeSnap ? std::clamp(minRGB, 0.0f, 1.0f) : mrtxPostCopyChannel(minRGB, maxRGB, gainSnapshot, tmSnapshot);
+                            float pMax  = isNativeSnap ? std::clamp(maxRGB, 0.0f, 1.0f) : mrtxPostCopyChannel(maxRGB, maxRGB, gainSnapshot, tmSnapshot);
+                            [out appendFormat:@"[POST_COPY %@/%@] gain=%.2f softTM=%d preRGB=(%.4f..%.4f, avg=%.4f,%.4f,%.4f) -> screenRGB=(%.4f..%.4f, avg=%.4f,%.4f,%.4f)\n",
+                                              capturedPack, capturedProfile, gainSnapshot, tmSnapshot ? 1 : 0,
+                                              minRGB, maxRGB, avgR, avgG, avgB,
+                                              pMin, pMax, pAvgR, pAvgG, pAvgB];
+                        }
+                    }
+                }
+                MRTXSessionLogAppend(out);
+            }
+        });
+    }];
+}
+
 BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                                 id<MTLTexture> realDrawableColor,
                                 const ActiveWorldFrame &frame,
@@ -3697,6 +3848,8 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
 
     // Decide whether to run the automatic 1-frame deep GPU pixel readback probe.
     const BOOL manualNow = manualProbeRequested().exchange(false, std::memory_order_acq_rel);
+    const char *snapReasonRaw = snapshotReasonAtomic().exchange(nullptr, std::memory_order_acq_rel);
+    const char *snapReason = snapReasonRaw ? snapReasonRaw : (manualNow ? "manual_dump" : "pack_load");
     const BOOL runProbe = (res.probePSO != nil &&
                            (manualNow || (pack.compileToken != 0 && pack.compileToken != g_lastProbedCompileToken)));
     id<MTLBuffer> probeBuf = nil;
@@ -3803,6 +3956,9 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
     BOOL planBDepthSynced = NO;
     BOOL didUniversalReplay = NO;
     uint32_t univWrittenMask = 0;
+    uint32_t snapUnivTerrain = 0;
+    uint32_t snapUnivCutout = 0;
+    uint32_t snapUnivWater = 0;
 
     if (useUniversalGBuffer) {
         if (pack.lastDimensionId != frame.settings.dimensionOverride) {
@@ -3812,11 +3968,19 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
         }
         uint32_t univTerrainCount = 0;
         uint32_t univWaterCount = 0;
+        if (runProbe) {
+            for (const PlanBRecordedDraw &d : planBDraws) {
+                if (!d.vb0 || !d.vb1 || !d.indexBuffer || !d.tex1 || d.indexCount == 0) continue;
+                if (d.passKind == 1u) ++snapUnivCutout;
+            }
+        }
         didUniversalReplay = encodeUniversalGBufferReplay(cmdBuf, pack, fu, eu, shu,
                                                           planBDraws, activeColortex, pingFlip,
                                                           &univWrittenMask,
                                                           &univTerrainCount, &univWaterCount,
                                                           &planBDepthSynced);
+        snapUnivTerrain = univTerrainCount;
+        snapUnivWater = univWaterCount;
         planBDraws.clear();
         univMaybeEmitGBufTelemetry(didUniversalReplay ? true : false,
                                    univTerrainCount, univWaterCount,
@@ -3990,7 +4154,24 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
         const float liveFovDeg = (eu.gbufferProjection[5] > 0.05f)
             ? (2.0f * std::atan(1.0f / eu.gbufferProjection[5]) * (180.0f / 3.14159265358979323846f))
             : 0.0f;
-        [probeHeader appendFormat:@"\n[%@] [UNIFORMS_FULL %@/%@] frame=%u res=(%.0f,%.0f) drawableRes=(%lux%lu) renderScale=%.2f metalFX=%d fastMath=%d ssShadows=%d vvBridge=%d vvShadows=%d vvShadowMatLive=%d shadowSrc=%s@0x%x vvCamLive=%d vvCamStale=%u vvExpGain=%.2f vvSkipOn=%d skippedP=%u skippedD=%u waterPreserved=%u passes=(p06=%u,p07=%u,p08=%u,p42=%u,p43=%u) dim=%d packExp=%.2f softTM=%d worldTime=%.0f sunAngle=%.4f sunPos=(%.2f,%.2f,%.2f) upPos=(%.2f,%.2f,%.2f) camPos=(%.1f,%.1f,%.1f) eyeB=(%.0f,%.0f) rain=%.2f wet=%.2f projDiag=(%.3f,%.3f,%.3f,%.3f) fov=%.1f projSrc=%s@0x%x projFallback=%d mvDet=%.3f mvSrc=%s mvFallback=%d persistMask=0x%04x gbufContract=(scene=%ld,norm=%ld,lm=%ld,mat=%ld)\n",
+        [probeHeader appendFormat:@"\n[%@] [SNAPSHOT reason=%s] pack=%@ profile=%@ shadersEnabled=%d planBMode=%d gbufDebugView=%d metalFX=%d renderScale=%.2f drawableRes=(%lux%lu) scaledRes=(%lux%lu) hookedDraws=%llu frameHooked=%u skippedDraws=%llu skippedNoTex=%u univReplay=%d terrain=%u(cutout=%u) water=%u depthSync=%d\n",
+                                  [NSDate date], snapReason,
+                                  probePackLabel, probeProfileLabel,
+                                  frame.settings.shadersEnabled ? 1 : 0,
+                                  planBModeAtomic().load(std::memory_order_relaxed),
+                                  frame.settings.gbufDebugView,
+                                  frame.settings.useMetalFXSpatial ? 1 : 0,
+                                  frame.settings.renderScale,
+                                  (unsigned long)realDrawableColor.width, (unsigned long)realDrawableColor.height,
+                                  (unsigned long)res.worldColor.width, (unsigned long)res.worldColor.height,
+                                  (unsigned long long)planBHookedDraws().load(std::memory_order_relaxed),
+                                  planBLastFrameHookedDraws().load(std::memory_order_relaxed),
+                                  (unsigned long long)planBSkippedDraws().load(std::memory_order_relaxed),
+                                  planBSkippedNoTex,
+                                  didUniversalReplay ? 1 : 0,
+                                  snapUnivTerrain, snapUnivCutout, snapUnivWater,
+                                  planBDepthSynced ? 1 : 0];
+        [probeHeader appendFormat:@"[%@] [UNIFORMS_FULL %@/%@] frame=%u res=(%.0f,%.0f) drawableRes=(%lux%lu) renderScale=%.2f metalFX=%d fastMath=%d ssShadows=%d vvBridge=%d vvShadows=%d vvShadowMatLive=%d shadowSrc=%s@0x%x vvCamLive=%d vvCamStale=%u vvExpGain=%.2f vvSkipOn=%d skippedP=%u skippedD=%u waterPreserved=%u passes=(p06=%u,p07=%u,p08=%u,p42=%u,p43=%u) dim=%d packExp=%.2f softTM=%d worldTime=%.0f sunAngle=%.4f sunPos=(%.2f,%.2f,%.2f) upPos=(%.2f,%.2f,%.2f) camPos=(%.1f,%.1f,%.1f) eyeB=(%.0f,%.0f) rain=%.2f wet=%.2f projDiag=(%.3f,%.3f,%.3f,%.3f) fov=%.1f projSrc=%s@0x%x projFallback=%d mvDet=%.3f mvSrc=%s mvFallback=%d persistMask=0x%04x gbufContract=(scene=%ld,norm=%ld,lm=%ld,mat=%ld)\n",
                                   [NSDate date], probePackLabel, probeProfileLabel,
                                   eu.frameCounter,
                                   fu.resolution[0], fu.resolution[1],
@@ -4056,6 +4237,11 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
             encodeFullscreenPass(cmdBuf, dbgTarget, res.gbufDebugViewPSO,
                                  dbgColorTex ?: res.shadowWhiteTex, dbgDepthTex, nil,
                                  res.linearSampler, res.nearestSampler, dbgU, @"MRTX_GBufDebugView");
+            if (probeBuf && probeMeta && (dbgTarget.usage & MTLTextureUsageShaderRead) != 0) {
+                encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta,
+                                      dbgTarget, dbgDepthTex ?: probeDepthTex,
+                                      @"gbuf_debug", [NSString stringWithFormat:@"mode=%d", gbufDbgMode]);
+            }
             if (useMetalFX) {
 #if MRTX_HAS_METALFX_HEADERS
                 if (@available(iOS 16.0, *)) {
@@ -4089,6 +4275,11 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                     }
                 }
 #endif
+            }
+            if (probeBuf && probeMeta.count > 0) {
+                attachProbeReadbackHandler(cmdBuf, probeBuf, depthProbeBuf, probeMeta,
+                                           probeHeader, probePackLabel, probeProfileLabel,
+                                           1.0f, false, true);
             }
             return YES;
         }
@@ -4357,122 +4548,12 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
             [probeHeader appendFormat:@"  [NOTE] drawable is RenderTarget-only (%lux%lu); [POST_COPY] computed from finalSourceTex.\n",
                                       (unsigned long)realDrawableColor.width, (unsigned long)realDrawableColor.height];
         }
-        id<MTLBuffer> capturedBuf = probeBuf;
-        id<MTLBuffer> capturedDepthBuf = depthProbeBuf;
-        NSArray<NSDictionary *> *capturedMeta = [probeMeta copy];
-        NSString *capturedHeader = [probeHeader copy] ?: @"";
-        NSString *capturedPack = [probePackLabel copy];
-        NSString *capturedProfile = [probeProfileLabel copy];
         const float gainSnapshot = isNativePack ? 1.0f : frame.settings.packExposureGain;
         const bool tmSnapshot = (!isNativePack && frame.settings.packSoftTonemap);
         const bool isNativeSnap = isNativePack ? true : false;
-        [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-            dispatch_queue_t q = g_ioQueue;
-            if (!q) return;
-            MTLCommandBufferStatus st = cb.status;
-            dispatch_async(q, ^{
-                @autoreleasepool {
-                    if (st == MTLCommandBufferStatusError) {
-                        MRTXSessionLogAppend([NSString stringWithFormat:@"[PROBE %@/%@] GPU command buffer error!", capturedPack, capturedProfile]);
-                        return;
-                    }
-                    NSMutableString *out = [NSMutableString stringWithString:capturedHeader];
-                    if (capturedDepthBuf && capturedDepthBuf.contents) {
-                        const float *dp = static_cast<const float *>(capturedDepthBuf.contents);
-                        [out appendFormat:@"[DEPTH_PROBE %@/%@] WorldDepth(min=%.5f max=%.5f avg=%.5f sky=%.1f%% terr=%.1f%% zero=%.1f%%) OpaqueDepth(min=%.5f max=%.5f avg=%.5f sky=%.1f%% terr=%.1f%% zero=%.1f%%)\n",
-                                          capturedPack, capturedProfile,
-                                          dp[0], dp[1], dp[2], dp[3], dp[4], dp[5],
-                                          dp[8], dp[9], dp[10], dp[11], dp[12], dp[13]];
-                    }
-                    const float *samples = static_cast<const float *>(capturedBuf.contents);
-                    if (samples) {
-                        for (NSDictionary *m in capturedMeta) {
-                            uint32_t idx = [m[@"idx"] unsignedIntValue];
-                            NSString *pid = m[@"passId"];
-                            NSString *tgt = m[@"target"];
-                            NSUInteger w = [m[@"w"] unsignedIntegerValue];
-                            NSUInteger h = [m[@"h"] unsignedIntegerValue];
-                            NSString *fmt = m[@"fmt"] ?: @"?";
-                            const float *p = samples + (idx * 7u * 4u);
-                            const float avgR = p[0], avgG = p[1], avgB = p[2], avgA = p[3];
-                            const float minR = p[4], minG = p[5], minB = p[6], minA = p[7];
-                            const float maxR = p[8], maxG = p[9], maxB = p[10], maxA = p[11];
-                            const float skyR = p[12], skyG = p[13], skyB = p[14], skyCnt = p[15];
-                            const float terrR = p[16], terrG = p[17], terrB = p[18], terrCnt = p[19];
-                            const int nanCnt = (int)p[20], infCnt = (int)p[21], negCnt = (int)p[22];
-                            const float qTL = p[24], qTR = p[25], qBL = p[26], qBR = p[27];
-
-                            const float minRGB = std::min(minR, std::min(minG, minB));
-                            const float maxRGB = std::max(maxR, std::max(maxG, maxB));
-                            const float skyMax = std::max(skyR, std::max(skyG, skyB));
-                            const float terrMax = std::max(terrR, std::max(terrG, terrB));
-                            const float qMax = std::max(std::max(qTL, qTR), std::max(qBL, qBR));
-                            const float qMin = std::min(std::min(qTL, qTR), std::min(qBL, qBR));
-                            const float avgLum = 0.2126f * avgR + 0.7152f * avgG + 0.0722f * avgB;
-
-                            NSMutableArray<NSString *> *flags = [NSMutableArray array];
-                            if (nanCnt > 0) [flags addObject:@"HAS_NAN"];
-                            if (infCnt > 0) [flags addObject:@"HAS_INF"];
-                            if (maxRGB < 0.002f) [flags addObject:@"ALL_BLACK"];
-                            else {
-                                if (terrCnt > 4.0f && terrMax < 0.002f) [flags addObject:@"TERRAIN_BLACK"];
-                                if (skyCnt > 4.0f && skyMax < 0.002f) [flags addObject:@"SKY_BLACK"];
-                            }
-                            if (![pid isEqualToString:@"ss_shadow"] && ((minRGB > 0.99f && maxRGB > 0.995f) || avgLum > 0.98f)) [flags addObject:@"BLOWN_OUT"];
-                            if (qMax > 0.05f && qMin < 0.002f) [flags addObject:@"QUAD_ANOMALY"];
-                            if (maxA < 0.002f) [flags addObject:@"ALPHA_ZERO"];
-                            if (flags.count == 0) [flags addObject:@"OK"];
-
-                            [out appendFormat:@"[PROBE %@/%@] PASS %u %@ %@ (%lux%lu,%@) avgRGBA=(%.4f,%.4f,%.4f,%.4f) minRGB=%.4f maxRGB=%.4f minA=%.3f maxA=%.3f skyRGB=(%.3f,%.3f,%.3f) terrRGB=(%.3f,%.3f,%.3f) quadLuma=(%.3f,%.3f,%.3f,%.3f) nan=%d inf=%d neg=%d [FLAG: %@]\n",
-                                              capturedPack, capturedProfile, idx, pid, tgt,
-                                              (unsigned long)w, (unsigned long)h, fmt,
-                                              avgR, avgG, avgB, avgA, minRGB, maxRGB, minA, maxA,
-                                              skyR, skyG, skyB, terrR, terrG, terrB,
-                                              qTL, qTR, qBL, qBR,
-                                              nanCnt, infCnt, negCnt,
-                                              [flags componentsJoinedByString:@"|"]];
-
-                            if ([pid isEqualToString:@"vv_gbuffer_bridge"]) {
-                                if ([tgt hasPrefix:@"o0:"]) {
-                                    [out appendFormat:@"[VV_BRIDGE_STATS %@/%@] unlitAlbedo %@ avg=(%.4f,%.4f,%.4f) minRGB=%.4f maxRGB=%.4f sky=(%.3f,%.3f,%.3f) terr=(%.3f,%.3f,%.3f)\n",
-                                                      capturedPack, capturedProfile, tgt,
-                                                      avgR, avgG, avgB, minRGB, maxRGB,
-                                                      skyR, skyG, skyB, terrR, terrG, terrB];
-                                } else if ([tgt hasPrefix:@"o1:"]) {
-                                    [out appendFormat:@"[VV_BRIDGE_STATS %@/%@] lightmap(bl,sl,emissive) %@ avg=(%.4f,%.4f,%.4f) minRGB=%.4f maxRGB=%.4f sky=(%.3f,%.3f,%.3f) terr=(%.3f,%.3f,%.3f)\n",
-                                                      capturedPack, capturedProfile, tgt,
-                                                      avgR, avgG, avgB, minRGB, maxRGB,
-                                                      skyR, skyG, skyB, terrR, terrG, terrB];
-                                } else if ([tgt hasPrefix:@"o2:"]) {
-                                    [out appendFormat:@"[VV_BRIDGE_STATS %@/%@] normals %@ avg=(%.4f,%.4f,%.4f) minRGB=%.4f maxRGB=%.4f terr=(%.3f,%.3f,%.3f)\n",
-                                                      capturedPack, capturedProfile, tgt,
-                                                      avgR, avgG, avgB, minRGB, maxRGB,
-                                                      terrR, terrG, terrB];
-                                } else if ([tgt hasPrefix:@"o3:"]) {
-                                    [out appendFormat:@"[VV_BRIDGE_STATS %@/%@] material(smooth,metal/wSL,matId) %@ avg=(%.4f,%.4f,%.4f) minRGB=%.4f maxRGB=%.4f terr=(%.3f,%.3f,%.3f)\n",
-                                                      capturedPack, capturedProfile, tgt,
-                                                      avgR, avgG, avgB, minRGB, maxRGB,
-                                                      terrR, terrG, terrB];
-                                }
-                            }
-
-                            if ([pid isEqualToString:@"final"]) {
-                                float pAvgR = isNativeSnap ? std::clamp(avgR, 0.0f, 1.0f) : mrtxPostCopyChannel(avgR, maxRGB, gainSnapshot, tmSnapshot);
-                                float pAvgG = isNativeSnap ? std::clamp(avgG, 0.0f, 1.0f) : mrtxPostCopyChannel(avgG, maxRGB, gainSnapshot, tmSnapshot);
-                                float pAvgB = isNativeSnap ? std::clamp(avgB, 0.0f, 1.0f) : mrtxPostCopyChannel(avgB, maxRGB, gainSnapshot, tmSnapshot);
-                                float pMin  = isNativeSnap ? std::clamp(minRGB, 0.0f, 1.0f) : mrtxPostCopyChannel(minRGB, maxRGB, gainSnapshot, tmSnapshot);
-                                float pMax  = isNativeSnap ? std::clamp(maxRGB, 0.0f, 1.0f) : mrtxPostCopyChannel(maxRGB, maxRGB, gainSnapshot, tmSnapshot);
-                                [out appendFormat:@"[POST_COPY %@/%@] gain=%.2f softTM=%d preRGB=(%.4f..%.4f, avg=%.4f,%.4f,%.4f) -> screenRGB=(%.4f..%.4f, avg=%.4f,%.4f,%.4f)\n",
-                                                  capturedPack, capturedProfile, gainSnapshot, tmSnapshot ? 1 : 0,
-                                                  minRGB, maxRGB, avgR, avgG, avgB,
-                                                  pMin, pMax, pAvgR, pAvgG, pAvgB];
-                            }
-                        }
-                    }
-                    MRTXSessionLogAppend(out);
-                }
-            });
-        }];
+        attachProbeReadbackHandler(cmdBuf, probeBuf, depthProbeBuf, probeMeta,
+                                   probeHeader, probePackLabel, probeProfileLabel,
+                                   gainSnapshot, tmSnapshot, isNativeSnap);
     }
 
     return YES;
@@ -9568,7 +9649,13 @@ static id<MTLDevice> getActiveMetalDevice(void) {
 }
 
 
+extern "C" void MetalRTXNotifySettingsChanged(const char *reason) {
+    snapshotReasonAtomic().store(reason ? reason : "settings_changed", std::memory_order_release);
+    manualProbeRequested().store(true, std::memory_order_release);
+}
+
 extern "C" void MetalRTXRequestFrameDump(void) {
+    snapshotReasonAtomic().store("manual_dump", std::memory_order_release);
     manualCaptureRequested().store(true, std::memory_order_release);
     manualProbeRequested().store(true, std::memory_order_release);
     vvProbeArmed().store(true, std::memory_order_release);

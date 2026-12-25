@@ -17,6 +17,15 @@ void MRTXSessionLogReset(NSString *banner);
 /// Thread-safe continuous append to <AppSandbox>/Documents/metalrtx_session_log.txt.
 void MRTXSessionLogAppend(NSString *text);
 
+/// Truncates <AppSandbox>/Documents/MetalRTX/metalrtx_full_report.txt fresh on launch and writes banner.
+void MRTXFullReportReset(NSString *banner);
+
+/// Thread-safe append to <AppSandbox>/Documents/MetalRTX/metalrtx_full_report.txt (capped at ~2 MB).
+void MRTXFullReportAppend(NSString *text);
+
+/// Thread-safe prominent inline [ERROR] banner in <AppSandbox>/Documents/MetalRTX/metalrtx_full_report.txt.
+void MRTXFullReportError(NSString *source, NSString *message);
+
 #ifdef __cplusplus
 }
 #endif

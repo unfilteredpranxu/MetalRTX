@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Gate 1 — BSL Golden Target: MRT Reconciliation + On-Device G-Buffer Debug View (DONE — pushed `universal-gbuffers` + CI fix)
-- **Last updated:** 2026-12-25 (Prompt 055)
+- **Active phase:** Gate 1B — `depth2d::sample()` Fix + CI MSL Check + Unified `metalrtx_full_report.txt` Logger (DONE — pushed on `universal-gbuffers`)
+- **Last updated:** 2026-12-25 (Prompt 056)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -685,6 +685,15 @@
 - [x] Replaced `info.isUniversalPack` (property lives on `MRTXCompiledPack`, not `MRTXPackInfo`) with in-scope `BOOL isUniversalPack` (already used at lines 2914 and 3016) in `runtime/Sources/MetalRTX/MRTXPackManager.mm:3053`.
 - [x] Verified `git diff --check` clean and zero remaining `info.isUniversalPack` references.
 - [x] Handoff log `docs/agent_logs/2026-12-25_055_gemini-helium-high_fix_isuniversalpack_log.md`.
+
+### Prompt 056 — Gate 1B: `depth2d::sample().r` Fix + CI MSL Check + Unified `metalrtx_full_report.txt` Logger
+
+- [x] Removed `.r` on scalar `worldDepth.sample(nearSamp, uvC)` in `mrtx_gbuf_debug_view_frag` (`MetalRTXShaders.h:997`); audited all 5 `depth2d` variables (`depthTex`, `depthTex0`, `planBDepthTex`, `worldDepth`, `worldDepthTex`) and `studio/converter/` — zero remaining swizzles on `depth2d::sample()`.
+- [x] Added `Compile-check kPostProcessMSL with Apple xcrun metal` step in `.github/workflows/build-runtime.yml` before `Build MetalRTX.dylib (arm64, iOS 16+)`.
+- [x] Added unified `Documents/MetalRTX/metalrtx_full_report.txt` logger (`MRTXFullReportReset/Append/Error` in `MRTXPackManager.h/.mm`, 2 MB rotation, `os_unfair_lock`, mirroring session/debug/pack/runtime errors with inline `[ERROR]` banners; existing logs preserved).
+- [x] Logged `[STARTUP] kPostProcessMSL compile: OK` + core PSO health table, expanded `[PACK]` breakdown with `Geometry/Shadow Passes` (`vs`, `fs`, `mrt`, `formats`, `fc63`, `outputs`, `status`), added `MetalRTXNotifySettingsChanged(const char *reason)` on toggle/pack/profile changes (`MetalRTXMenu.h/.mm`), added `[SNAPSHOT reason=...]` block, and factored `attachProbeReadbackHandler(...)` so `gbufDebugView != 0` early-return frames also probe `gbuf_debug`.
+- [x] Verification PASS: `kPostProcessMSL` extracted (46626 bytes) + zero `depth2d::sample()` swizzles, `ABI OK: PP=48 Frame=368 Ext=592 Synth=64 Shadow=256`, `PLANB_CLASSIFIER_TESTS_PASS` (×2), `PLANB_MATH_TESTS_PASS` (×2), 8/8 `runtime/Sources/MetalRTX/` files balanced + zero `id<MTLRenderPipelineReflection>` + zero unqualified `id<...> *`, CI YAML valid, `python3 -m unittest discover -s studio/tests -v` (`Ran 32 tests in 98.733s — OK`), `git diff --check` clean.
+- [x] Handoff log `docs/agent_logs/2026-12-25_056_gemini-helium-high_gate1b_depth_msl_ci_and_unified_logger.md`.
 
 ## Exact Next Step
 

@@ -814,7 +814,73 @@ fragment float4 cinema_composite_fs(
 
 static os_unfair_lock g_debugLogLock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock g_sessionLogLock = OS_UNFAIR_LOCK_INIT;
+static os_unfair_lock g_fullReportLock = OS_UNFAIR_LOCK_INIT;
 static uint64_t g_compiledPackSeq = 0;
+
+static NSString *fullReportPath(void) {
+    NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    if (!docs.firstObject) return nil;
+    NSString *dir = [docs.firstObject stringByAppendingPathComponent:@"MetalRTX"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return [dir stringByAppendingPathComponent:@"metalrtx_full_report.txt"];
+}
+
+extern "C" void MRTXFullReportReset(NSString *banner) {
+    os_unfair_lock_lock(&g_fullReportLock);
+    NSString *path = fullReportPath();
+    if (path) {
+        NSString *payload = [NSString stringWithFormat:@"%@\n", banner ?: @"=== MetalRTX Full Report ==="];
+        [payload writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+    os_unfair_lock_unlock(&g_fullReportLock);
+}
+
+extern "C" void MRTXFullReportAppend(NSString *text) {
+    if (!text.length) return;
+    os_unfair_lock_lock(&g_fullReportLock);
+    NSString *path = fullReportPath();
+    if (path) {
+        NSString *line = [text hasSuffix:@"\n"] ? text : [text stringByAppendingString:@"\n"];
+        NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if (![fm fileExistsAtPath:path]) {
+            [data writeToFile:path atomically:YES];
+        } else {
+            NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
+            unsigned long long fsz = [attrs[NSFileSize] unsignedLongLongValue];
+            // Cap unified report at ~2 MB so long sessions stay lightweight on device.
+            if (fsz > (2ULL * 1024ULL * 1024ULL)) {
+                NSData *tailNote = [@"[FULL REPORT ROTATED >2MB]\n" dataUsingEncoding:NSUTF8StringEncoding];
+                NSMutableData *buf = [NSMutableData dataWithData:tailNote];
+                if (data) [buf appendData:data];
+                [buf writeToFile:path atomically:YES];
+            } else if (data) {
+                NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+                if (fh) {
+                    @try {
+                        [fh seekToEndOfFile];
+                        [fh writeData:data];
+                    } @catch (NSException *ex) {
+                        // Ignore transient IO failures.
+                    } @finally {
+                        [fh closeFile];
+                    }
+                }
+            }
+        }
+    }
+    os_unfair_lock_unlock(&g_fullReportLock);
+}
+
+extern "C" void MRTXFullReportError(NSString *source, NSString *message) {
+    NSString *safeSrc = source.length ? source : @"runtime";
+    NSString *safeMsg = message.length ? message : @"Unknown error";
+    NSString *banner = [NSString stringWithFormat:
+        @"\n[ERROR] [%@] [%@]\n  %@\n",
+        [NSDate date], safeSrc,
+        [safeMsg stringByReplacingOccurrencesOfString:@"\n" withString:@"\n  "]];
+    MRTXFullReportAppend(banner);
+}
 
 static NSString *sessionLogPath(void) {
     NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
@@ -830,6 +896,7 @@ extern "C" void MRTXSessionLogReset(NSString *banner) {
         [payload writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
     }
     os_unfair_lock_unlock(&g_sessionLogLock);
+    MRTXFullReportReset(banner);
 }
 
 extern "C" void MRTXSessionLogAppend(NSString *text) {
@@ -867,6 +934,7 @@ extern "C" void MRTXSessionLogAppend(NSString *text) {
         }
     }
     os_unfair_lock_unlock(&g_sessionLogLock);
+    MRTXFullReportAppend(text);
 }
 
 static NSString *packsRootDir(void) {
@@ -902,6 +970,7 @@ extern "C" void MRTXPackManagerLogDebug(NSString *line) {
         [[existing stringByAppendingString:entry] writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
     }
     os_unfair_lock_unlock(&g_debugLogLock);
+    MRTXFullReportAppend([NSString stringWithFormat:@"[DEBUG] %@", line]);
 }
 
 static uint64_t fnv1aBytes(const void *data, size_t len, uint64_t seed = 14695981039346656037ULL) {
@@ -932,6 +1001,7 @@ static void writePackErrorLog(NSString *packId, NSString *msg) {
     NSString *oneLine = [[safeMsg stringByReplacingOccurrencesOfString:@"\n" withString:@" "]
                          stringByReplacingOccurrencesOfString:@"\r" withString:@" "];
     if (oneLine.length > 220) oneLine = [oneLine substringToIndex:220];
+    MRTXFullReportError([NSString stringWithFormat:@"pack:%@", packId ?: @"?"], safeMsg);
     MRTXPackManagerLogDebug([NSString stringWithFormat:@"pack_compile_error id=%@ err=%@", packId ?: @"?", oneLine]);
 }
 
@@ -3036,10 +3106,12 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
 
                     NSMutableString *blk = [NSMutableString string];
                     [blk appendString:@"\n============================================================\n"];
-                    [blk appendFormat:@"[%@] [PACK] id=%@ name=%@ version=%@ profile=%@ type=%@ target=%@ token=%llu\n",
+                    [blk appendFormat:@"[%@] [PACK] id=%@ name=%@ version=%@ profile=%@ type=%@ target=%@ fmtV=%ld univ=%d token=%llu\n",
                                       [NSDate date], info.packId, info.name ?: info.packId,
                                       info.version ?: @"?", profLabel, info.packType ?: @"?",
                                       info.runtimeTarget ?: @"v0.6",
+                                      (long)compiled.formatVersion,
+                                      isUniversalPack ? 1 : 0,
                                       (unsigned long long)compiled.compileToken];
                     MRTXGBufferContract *gcLog = info.gbufferContract;
                     [blk appendFormat:@"  fastMath=%d poolMask=0x%04x seedMask=0x%04x mipMask=0x%04x persistent (clear=false)=0x%04x [%@] synth=%d mrtPasses=%lu skipped=%lu hasFinal=%d compileMs=%.1f\n",
@@ -3070,14 +3142,39 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                     } else {
                         [blk appendString:@"    (none)\n"];
                     }
+                    [blk appendFormat:@"  Geometry/Shadow Passes (%lu):\n", (unsigned long)compiledGeometryPasses.count];
+                    if (compiledGeometryPasses.count > 0) {
+                        for (NSUInteger gi = 0; gi < compiledGeometryPasses.count; ++gi) {
+                            MRTXCompiledPass *gp = compiledGeometryPasses[gi];
+                            NSMutableArray<NSString *> *gFmts = [NSMutableArray array];
+                            for (NSUInteger ti = 0; ti < gp.mrtColorSlots.count; ++ti) {
+                                NSInteger ci = (ti < gp.outputTargets.count) ? parseColortexIndex(gp.outputTargets[ti]) : -1;
+                                MTLPixelFormat gf = (ci >= 0 && ci < 16) ? packColortexFormats[ci] : gp.outputPixelFormat;
+                                [gFmts addObject:pixelFormatLogName(gf)];
+                            }
+                            BOOL isCutoutSpec = (gp.hasAlphaTest && [gp.name isEqualToString:@"gbuffers_terrain_cutout"]);
+                            [blk appendFormat:@"    [G%lu] %@ vs=%@ fs=%@ mrt=%lu formats=[%@] fc63=%d outputs=[%@] status=%@\n",
+                                              (unsigned long)gi, gp.name ?: @"?",
+                                              gp.vertexFunctionName ?: @"?", gp.fragmentFunction ?: @"?",
+                                              (unsigned long)gp.mrtColorSlots.count,
+                                              gFmts.count ? [gFmts componentsJoinedByString:@", "] : @"depth_only",
+                                              isCutoutSpec ? 1 : 0,
+                                              [gp.outputTargets componentsJoinedByString:@", "],
+                                              gp.pipelineState ? @"OK" : @"NIL"];
+                        }
+                    } else {
+                        [blk appendString:@"    (none)\n"];
+                    }
                     [blk appendFormat:@"  Passes (%lu):\n", (unsigned long)compiledPasses.count];
                     for (NSUInteger pi = 0; pi < compiledPasses.count; ++pi) {
                         MRTXCompiledPass *cp = compiledPasses[pi];
-                        [blk appendFormat:@"    [%lu] %@ fn=%@ mrt=%d scale=%.2f isFinal=%d inputs=[%@] outputs=[%@]\n",
+                        [blk appendFormat:@"    [%lu] %@ fn=%@ mrt=%d(%lu) scale=%.2f isFinal=%d inputs=[%@] outputs=[%@] status=%@\n",
                                           (unsigned long)pi, cp.name, cp.fragmentFunction,
-                                          cp.isMRT ? 1 : 0, cp.scale, cp.isFinal ? 1 : 0,
+                                          cp.isMRT ? 1 : 0, (unsigned long)cp.mrtColorSlots.count,
+                                          cp.scale, cp.isFinal ? 1 : 0,
                                           [cp.inputNames componentsJoinedByString:@", "],
-                                          [cp.outputTargets componentsJoinedByString:@", "]];
+                                          [cp.outputTargets componentsJoinedByString:@", "],
+                                          cp.pipelineState ? @"OK" : @"NIL"];
                     }
                     MRTXSessionLogAppend(blk);
 

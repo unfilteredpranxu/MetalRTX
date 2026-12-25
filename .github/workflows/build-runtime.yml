@@ -16,6 +16,20 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Compile-check kPostProcessMSL with Apple xcrun metal
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          python3 - <<'PY'
+          src = open("runtime/Sources/MetalRTX/MetalRTXShaders.h", encoding="utf-8").read()
+          tag = 'static const char *const kPostProcessMSL = R"MSL('
+          start = src.index(tag) + len(tag)
+          end = src.index(')MSL";', start)
+          open("build/kPostProcessMSL_check.metal", "w", encoding="utf-8").write(src[start:end])
+          PY
+          xcrun --sdk iphoneos metal -std=ios-metal2.4 -Wall -Wno-unused-function -c \
+            build/kPostProcessMSL_check.metal -o build/kPostProcessMSL_check.air
+
       - name: Build MetalRTX.dylib (arm64, iOS 16+)
         run: |
           set -euo pipefail

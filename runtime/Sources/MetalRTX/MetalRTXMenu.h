@@ -55,6 +55,9 @@ void MetalRTXMenuNotifyFramePresented(void);
 /// Update the Dump Frame button status text inside the panel.
 void MetalRTXMenuSetDumpStatus(NSString *status);
 
+/// Arm a unified report snapshot whenever a mode/toggle/pack/profile changes (reason must be static C string).
+void MetalRTXNotifySettingsChanged(const char *reason);
+
 #ifdef __cplusplus
 }
 #endif

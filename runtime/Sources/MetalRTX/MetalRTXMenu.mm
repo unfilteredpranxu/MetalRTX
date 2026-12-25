@@ -1635,6 +1635,8 @@ typedef NS_ENUM(NSInteger, MRTXControlKind) {
         else if ([key isEqualToString:@"skipRedundantVVPasses"]) g_settings.skipRedundantVVPasses = on;
         else if ([key isEqualToString:@"packSoftTonemap"]) g_settings.packSoftTonemap = on;
     });
+    if ([key isEqualToString:@"shadersEnabled"]) MetalRTXNotifySettingsChanged("shadersEnabled");
+    else if ([key isEqualToString:@"useMetalFXSpatial"]) MetalRTXNotifySettingsChanged("metalFX");
 }
 
 - (void)relayoutForGuiScaleChange {
@@ -1671,10 +1673,12 @@ typedef NS_ENUM(NSInteger, MRTXControlKind) {
         } else if ([key isEqualToString:@"planBMode"]) {
             [[NSUserDefaults standardUserDefaults] setInteger:next forKey:kKeyPlanBMode];
             MetalRTXSetPlanBMode((int)next);
+            MetalRTXNotifySettingsChanged("planBMode");
             [self refreshPlanBDiagnostics];
         } else if ([key isEqualToString:@"renderScale"]) {
             float sc = (next == 0) ? 1.00f : ((next == 1) ? 0.75f : 0.65f);
             mutateSettings(^{ g_settings.renderScale = sc; });
+            MetalRTXNotifySettingsChanged("renderScale");
         } else if ([key isEqualToString:@"weatherOverride"]) {
             int v = (int)next;
             mutateSettings(^{ g_settings.weatherOverride = v; });
@@ -1687,6 +1691,7 @@ typedef NS_ENUM(NSInteger, MRTXControlKind) {
         } else if ([key isEqualToString:@"gbufDebugView"]) {
             int v = (int)next;
             mutateSettings(^{ g_settings.gbufDebugView = v; });
+            MetalRTXNotifySettingsChanged("gbufDebugView");
         } else if ([key isEqualToString:@"dimensionOverride"]) {
             int v = (int)next;
             mutateSettings(^{ g_settings.dimensionOverride = v; });
@@ -1699,6 +1704,7 @@ typedef NS_ENUM(NSInteger, MRTXControlKind) {
         b.currentIndex = next;
         if (b.valueLabel) b.valueLabel.text = b.choices[(NSUInteger)next];
         [[MRTXPackManager shared] selectPackWithId:pid device:[self currentDevice]];
+        MetalRTXNotifySettingsChanged("activePack");
         [self reloadPackStatusSnapshot];
         [self rebuildNavList];
         [self refreshRightPanel];
@@ -1710,6 +1716,7 @@ typedef NS_ENUM(NSInteger, MRTXControlKind) {
         b.currentIndex = next;
         if (b.valueLabel) b.valueLabel.text = shortProfileLabel(prof);
         [[MRTXPackManager shared] selectProfileNamed:prof device:[self currentDevice]];
+        MetalRTXNotifySettingsChanged("profile");
         [self reloadPackStatusSnapshot];
         [self rebuildNavList];
         [self refreshRightPanel];
