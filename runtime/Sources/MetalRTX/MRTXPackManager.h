@@ -84,6 +84,11 @@ void MRTXSessionLogAppend(NSString *text);
 
 @interface MRTXCompiledPass : NSObject
 @property (nonatomic, strong) NSString *name;
+@property (nonatomic, strong) NSString *stage;              // "shadow" | "gbuffers" | "deferred" | "composite" | "final"
+@property (nonatomic, strong) NSString *sourceProgram;      // resolved fallback source program name
+@property (nonatomic, strong) NSString *vertexFunctionName; // "mrtx_fullscreen_vs" or "mrtx_<pass>_vs"
+@property (nonatomic, strong) NSString *vertexLayout;       // "fullscreen" | "renderchunk" | "actor" | "sky"
+@property (nonatomic, strong) NSArray<NSString *> *vertexInputSlots; // manifest vertex_inputs (e.g. ["noisetex"])
 @property (nonatomic, strong) NSString *fragmentFunction;
 @property (nonatomic, assign) float scale;
 @property (nonatomic, strong) NSArray<NSString *> *inputNames;
@@ -91,21 +96,53 @@ void MRTXSessionLogAppend(NSString *text);
 @property (nonatomic, strong) NSArray<NSString *> *outputTargets;
 @property (nonatomic, strong) NSArray<NSNumber *> *mrtColorSlots;
 @property (nonatomic, assign) BOOL isMRT;
+@property (nonatomic, assign) BOOL isVoidFragment;          // true for depth-only geometry passes (0 color attachments)
 @property (nonatomic, assign) MTLPixelFormat outputPixelFormat;
 @property (nonatomic, assign) BOOL isFinal;
+@property (nonatomic, assign) BOOL blendEnabled;
+@property (nonatomic, assign) MTLBlendFactor blendSrcRGB;
+@property (nonatomic, assign) MTLBlendFactor blendDstRGB;
+@property (nonatomic, assign) MTLBlendFactor blendSrcAlpha;
+@property (nonatomic, assign) MTLBlendFactor blendDstAlpha;
+@property (nonatomic, assign) BOOL hasAlphaTest;
+@property (nonatomic, assign) float alphaTestRef;
+@property (nonatomic, assign) BOOL depthWriteEnabled;
+@property (nonatomic, assign) MTLCullMode cullMode;
+@property (nonatomic, assign) uint32_t flipBuffersMask;     // bits 0..15 for colortex0..colortex15
 @property (nonatomic, strong) id<MTLRenderPipelineState> pipelineState;
 @property (nonatomic, strong) id<MTLTexture> renderTargetTex;
 @end
 
-@interface MRTXCompiledPack : NSObject
+@interface MRTXCompiledPack : NSObject {
+@public
+    MTLPixelFormat colortexFormats[16];
+    MTLClearColor colortexClearColors[16];
+}
 @property (nonatomic, strong) MRTXPackInfo *info;
-@property (nonatomic, strong) NSArray<MRTXCompiledPass *> *passes;
+@property (nonatomic, assign) NSInteger formatVersion;
+@property (nonatomic, assign) BOOL isUniversalPack;
+@property (nonatomic, assign) BOOL hasCompiledGBuffers;
+@property (nonatomic, strong) NSArray<MRTXCompiledPass *> *passes;          // fullscreen passes only (deferred*/composite*/final)
+@property (nonatomic, strong) NSArray<MRTXCompiledPass *> *geometryPasses;  // compiled shadow + gbuffers_* passes
+@property (nonatomic, strong) MRTXCompiledPass *gbuffersTerrainPass;
+@property (nonatomic, strong) MRTXCompiledPass *gbuffersTerrainCutoutPass;
+@property (nonatomic, strong) MRTXCompiledPass *gbuffersWaterPass;
+@property (nonatomic, strong) MRTXCompiledPass *gbuffersEntitiesPass;
+@property (nonatomic, strong) MRTXCompiledPass *gbuffersSkyBasicPass;
+@property (nonatomic, strong) MRTXCompiledPass *shadowPass;
 @property (nonatomic, assign) uint32_t referencedColortexMask; // bits 0..15 for colortex0..colortex15
 @property (nonatomic, assign) uint32_t seedColorMask;          // bits 0..15 read before any active pass writes them
 @property (nonatomic, assign) uint32_t mipmappedColortexMask;  // bits 0..15 sampled with explicit mip level()
+@property (nonatomic, assign) uint32_t colortexMipmapsMask;    // bits 0..15 declared mipmap=true in manifest.json
+@property (nonatomic, assign) uint32_t colortexClearMask;      // bits 0..15 cleared each frame (1=clear, 0=keep)
 @property (nonatomic, assign) uint32_t persistentColortexMask; // bits 0..15 marked clear=false (temporal/history buffers)
 @property (nonatomic, assign) uint32_t persistentClearedMask;  // bits 0..15 already initialized once
 @property (nonatomic, assign) uint16_t persistentPingFlipMask; // persisted ping-pong read side per slot 0..15
+@property (nonatomic, assign) NSUInteger shadowResolution;
+@property (nonatomic, assign) float shadowDistance;
+@property (nonatomic, assign) float sunPathRotation;
+@property (nonatomic, assign) BOOL shadowHardwareFiltering0;
+@property (nonatomic, assign) BOOL shadowHardwareFiltering1;
 @property (nonatomic, assign) int lastDimensionId;             // resets persistent history when dimension changes
 @property (nonatomic, assign) uint64_t compileToken;           // monotonic id triggering 1-frame GPU probe
 @property (nonatomic, assign) BOOL needsSynthGBuffer;
@@ -124,6 +161,8 @@ void MRTXSessionLogAppend(NSString *text);
 @property (nonatomic, assign) NSUInteger baseW;
 @property (nonatomic, assign) NSUInteger baseH;
 @property (nonatomic, assign) BOOL ready;
+- (MTLPixelFormat)colortexFormatAtSlot:(NSInteger)slot;
+- (MTLClearColor)colortexClearColorAtSlot:(NSInteger)slot;
 @end
 
 typedef void (^MRTXPackStatusBlock)(NSString *status, BOOL isCompiling, BOOL hasError);

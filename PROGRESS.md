@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Universal G-Buffers — Milestone M3 (Offline 4-pack real-shader universal sweep) (DONE — committed locally on `universal-gbuffers`, not pushed)
-- **Last updated:** 2026-12-25 (Prompt 050)
+- **Active phase:** Universal G-Buffers — Milestone M4 (`MRTXPackManager` universal v2 loader, exact `colortex` formats & geometry PSOs) (DONE — committed locally on `universal-gbuffers`, not pushed)
+- **Last updated:** 2026-12-25 (Prompt 051)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -634,9 +634,20 @@
 - [x] Verification PASS: `python3 -m unittest discover -s studio/tests -v` (`Ran 30 tests in 52.161s — OK`), `git diff --check` clean, `git diff 22e21ff -- runtime/` = 0 lines, zero untracked/staged files under `shaders/`.
 - [x] Handoff log `docs/agent_logs/2026-12-25_050_gemini-helium-xhigh_universal_gbuffers_m3_4pack_sweep.md`.
 
+### Prompt 051 — Universal G-Buffers Milestone M4 (`MRTXPackManager` Universal v2 Loader & Geometry PSOs)
+
+- [x] Upgraded `runtime/Sources/MetalRTX/MRTXPackManager.h` and `MRTXPackManager.mm` strictly (`MetalRTX.mm` untouched, 6 locked public uniform struct ABIs untouched, zero `id<MTLRenderPipelineReflection>`):
+  - [x] Mapped all 13 `colortex_formats` strings (`r8`, `rg8`, `rgba8`, `rgba8_snorm`, `bgra8`, `r16f`, `rg16f`, `rgba16f`, `r32f`, `rg32f`, `rgba32f`, `rgb10_a2`, `r11f_g11f_b10f`) to exact `MTLPixelFormat` values (fallback & legacy `format_version == 1` remain `MTLPixelFormatRGBA16Float`).
+  - [x] Added `colortexFormats[16]`, `colortexClearColors[16]`, `colortexClearMask`, `colortexMipmapsMask`, `shadowResolution`, `shadowDistance`, `sunPathRotation`, `shadowHardwareFiltering0/1`, `formatVersion`, `isUniversalPack`, `hasCompiledGBuffers`, `geometryPasses`, and quick-lookup pointers (`gbuffersTerrainPass`, `gbuffersTerrainCutoutPass`, `gbuffersWaterPass`, `gbuffersEntitiesPass`, `gbuffersSkyBasicPass`, `shadowPass`) on `MRTXCompiledPack` (plus `colortexFormatAtSlot:`/`colortexClearColorAtSlot:` helpers).
+  - [x] Added universal pass properties on `MRTXCompiledPass` (`stage`, `sourceProgram`, `vertexFunctionName`, `vertexLayout`, `vertexInputSlots`, `isVoidFragment`, `blendEnabled`, `blendSrcRGB`, `blendDstRGB`, `blendSrcAlpha`, `blendDstAlpha`, `hasAlphaTest`, `alphaTestRef`, `depthWriteEnabled`, `cullMode`, `flipBuffersMask`).
+  - [x] Updated `ensureTargetsForCompiledPack` to allocate `colortexPingA/B[0..15]` using each slot's exact `colortexFormats[i]` and recreate targets whenever resolution or any slot's `pixelFormat` changes (skipping mipmaps on non-filterable 32F formats).
+  - [x] Matched non-final `format_version == 2` PSO color attachment formats byte-for-byte against `colortexFormats[N]` (keeping `format_version == 1` on `RGBA16Float` and converted `final` on `RGBA16Float`).
+  - [x] Kept `compiled.passes` strictly fullscreen (`deferred*`/`composite*`/`final`) so `MetalRTX.mm` cannot accidentally execute `gbuffers_*`/`shadow` as fullscreen passes; compiled geometry PSOs into `compiled.geometryPasses` using the verified Bedrock 26.70 `RenderChunk` `MTLVertexDescriptor` (stride `20`, `bufferIndex=1`, attrs `0..3`), `Depth32Float`, per-buffer blend overrides (guarded against 32F formats), `fragment void` 0-color-attachment support, `MTLBinaryArchive` caching, and `[MetalRTX] Universal GBuffer PSO:` logging.
+- [x] Verification PASS: ABI check (`PP=48 Frame=368 Ext=592 Synth=64 Shadow=256 PlanB=64 PlanBGBuf=32`), `test_planb_classifier` & `test_planb_math` (`g++` & `clang++ -std=c++17 -Wall -Wextra -Werror`), ObjC++ brace/paren/bracket balance + ARC prefix + helper compile-order (9/9) + zero `id<MTLRenderPipelineReflection>` + zero file-scope `std::` globals + 33/33 header properties + 4-pack manifest/MSL dry-run, `python3 -m unittest discover -s studio/tests -v` (`Ran 30 tests in 41.107s — OK`), `git diff --check` clean.
+- [x] Handoff log `docs/agent_logs/2026-12-25_051_gemini-helium-xhigh_universal_gbuffers_m4_pack_manager.md`.
+
 ## Exact Next Step
 
-**Milestone M4 — Runtime Universal G-Buffer Loader & Replay (`runtime/`, on `universal-gbuffers`):**
-1. Extend `MRTXPackManager.{h,mm}` to load `format_version == 2` manifests (`colortex_formats`, `colortex_clear`, `colortex_clear_colors`, `colortex_mipmaps`, `shadow`, per-pass `stage`, `vertex_function`, `vertex_layout`, `vertex_inputs`, `blend`, `alpha_test`, `depth_write`, `cull`, `flip_buffers`).
-2. Allocate real per-pack `colortex` pixel formats + ping-pong flip buffers (without breaking the 6 locked public uniform struct ABIs and zero `id<MTLRenderPipelineReflection>`).
-3. Bind compiled `gbuffers_*` vertex+fragment PSOs to Plan B RenderChunk replay passes (starting with `MakeUp-UltraFast-9.6b_universal` → `BSL` → `Complementary` → `SEUS-Renewed`).
+**Milestone M5 — Runtime Draw Execution (`MetalRTX.mm`, on `universal-gbuffers`):**
+1. Wire Plan B RenderChunk replay (`P03` Opaque, `P04` AlphaTest, `P10` Water) to bind compiled `pack.gbuffersTerrainPass` / `gbuffersWaterPass` PSOs from `pack.geometryPasses`, binding `buffer(0)` (`_Global`), `buffer(1)` (vertex stream), `buffer(2/3/4)` (`fu`/`eu`/`shu`), `texture(0/1)` (`lightmap`/`gtexture`), and vertex inputs (`vertexInputSlots`), writing directly into `colortexPingA/B[N]` matching `colortexFormats[N]`.
+2. Respect `colortexClearMask`, `colortexClearColors`, `flipBuffersMask`, `blendEnabled`, `depthWriteEnabled`, and `cullMode`, and push/build via macOS CI to validate Apple Metal MSL compilation on `MakeUp-UltraFast-9.6b_universal` → `BSL` → `Complementary` → `SEUS-Renewed`.
