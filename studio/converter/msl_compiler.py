@@ -907,14 +907,91 @@ def _run_glsl_to_msl_raw(
         return raw_msl_path.read_text(encoding="utf-8"), spv_raw_bytes, spv_opt_bytes, spirv_opt_used
 
 
-def _normalize_geometry_vertex_msl(raw_msl: str, safe_name: str, vert_name: str) -> str:
-    """Rename main0 -> vert_name and isolate main0_in/main0_out structs while preserving attributes & buffer slots."""
+def _normalize_geometry_vertex_msl(
+    raw_msl: str,
+    safe_name: str,
+    vert_name: str,
+    vert_patch: VertexPatchResult | None = None,
+) -> str:
+    """Rename main0 -> vert_name and isolate main0_in/main0_out structs while preserving attributes, buffer slots & vertex samplers."""
     vin_struct = f"{safe_name}_vert_in"
     vout_struct = f"{safe_name}_vert_out"
     code = _strip_msl_boilerplate(raw_msl)
     code = re.sub(r"\bmain0_in\b", vin_struct, code)
     code = re.sub(r"\bmain0_out\b", vout_struct, code)
-    # Enforce exact Bedrock/MRTX vertex buffer slot annotations.
+
+    vtex_lookup: dict[str, tuple[int, bool]] = {}
+    if vert_patch is not None:
+        vtex_lookup = {
+            f"_mrtx_vtex_{canon}": (idx, vert_patch.input_is_depth_any[idx])
+            for idx, canon in enumerate(vert_patch.input_logical_names)
+        }
+
+    vert_re = re.compile(rf"\bvertex\s+{re.escape(vout_struct)}\s+main0\s*\((.*?)\)\s*\{{", re.DOTALL)
+    vm = vert_re.search(code)
+    if vm:
+        body_open = vm.end() - 1
+        body_close = _find_matching_brace(code, body_open)
+        if body_close != -1:
+            raw_params = vm.group(1)
+            body = code[body_open + 1 : body_close]
+            params = [p.strip() for p in raw_params.split(",") if p.strip()]
+            new_params: list[str] = []
+            sampler_rewrites: dict[str, str] = {}
+            need_lin = False
+            need_near = False
+            for p in params:
+                if "MRTXRenderChunkVGlobal" in p:
+                    pm = re.search(r"MRTXRenderChunkVGlobal&\s+([A-Za-z_][A-Za-z0-9_]*)", p)
+                    new_params.append(f"constant MRTXRenderChunkVGlobal& {pm.group(1) if pm else '_mrtx_rc'} [[buffer({VERT_BEDROCK_GLOBAL_BUFFER_SLOT})]]")
+                    continue
+                if "MRTXFrameUniforms" in p:
+                    pm = re.search(r"MRTXFrameUniforms&\s+([A-Za-z_][A-Za-z0-9_]*)", p)
+                    new_params.append(f"constant MRTXFrameUniforms& {pm.group(1) if pm else 'mrtx_u'} [[buffer({VERT_FRAME_UNIFORMS_BUFFER_SLOT})]]")
+                    continue
+                if "MRTXExtendedUniforms" in p:
+                    pm = re.search(r"MRTXExtendedUniforms&\s+([A-Za-z_][A-Za-z0-9_]*)", p)
+                    new_params.append(f"constant MRTXExtendedUniforms& {pm.group(1) if pm else 'mrtx_eu'} [[buffer({VERT_EXTENDED_UNIFORMS_BUFFER_SLOT})]]")
+                    continue
+                if "MRTXShadowUniforms" in p:
+                    pm = re.search(r"MRTXShadowUniforms&\s+([A-Za-z_][A-Za-z0-9_]*)", p)
+                    new_params.append(f"constant MRTXShadowUniforms& {pm.group(1) if pm else 'mrtx_shu'} [[buffer({VERT_SHADOW_UNIFORMS_BUFFER_SLOT})]]")
+                    continue
+                if "texture2d<" in p:
+                    tm = re.search(r"texture2d<float>\s+([A-Za-z_][A-Za-z0-9_]*)", p)
+                    tvar = tm.group(1) if tm else None
+                    if tvar and tvar in vtex_lookup:
+                        slot, _is_d = vtex_lookup[tvar]
+                        new_params.append(f"texture2d<float> {tvar} [[texture({slot})]]")
+                        continue
+                if "sampler " in p:
+                    sm = re.search(r"sampler\s+([A-Za-z_][A-Za-z0-9_]*)", p)
+                    svar = sm.group(1) if sm else None
+                    if svar and svar.endswith("Smplr"):
+                        base_tex = svar[: -len("Smplr")]
+                        meta = vtex_lookup.get(base_tex)
+                        if meta and meta[1]:
+                            sampler_rewrites[svar] = "_mrtx_vnear_samp"
+                            need_near = True
+                        else:
+                            sampler_rewrites[svar] = "_mrtx_vlin_samp"
+                            need_lin = True
+                        continue
+                new_params.append(p)
+            if need_lin:
+                new_params.append(f"sampler _mrtx_vlin_samp [[sampler({LINEAR_SAMPLER_SLOT})]]")
+            if need_near:
+                new_params.append(f"sampler _mrtx_vnear_samp [[sampler({NEAREST_SAMPLER_SLOT})]]")
+            for old_s, new_s in sampler_rewrites.items():
+                body = re.sub(rf"\b{re.escape(old_s)}\b", new_s, body)
+            head = code[: vm.start()]
+            tail = code[body_close + 1 :]
+            new_vert = f"vertex {vout_struct} {vert_name}(\n    " + ",\n    ".join(new_params) + f"\n) {{{body}}}"
+            code = head + new_vert + tail
+            code = _rewrite_safe_math(code)
+            return code.strip()
+
+    # Fallback path if vertex signature didn't match exact regex above.
     code = re.sub(
         r"constant\s+MRTXRenderChunkVGlobal&\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\[buffer\(\d+\)\]\]",
         rf"constant MRTXRenderChunkVGlobal& \1 [[buffer({VERT_BEDROCK_GLOBAL_BUFFER_SLOT})]]",
@@ -954,7 +1031,7 @@ def _normalize_geometry_fragment_msl(
     code = re.sub(r"\bmain0_in\b", fin_struct, code)
     code = re.sub(r"\bmain0_out\b", fout_struct, code)
 
-    frag_re = re.compile(rf"\bfragment\s+({re.escape(fout_struct)}|float4)\s+main0\s*\((.*?)\)\s*\{{", re.DOTALL)
+    frag_re = re.compile(rf"\bfragment\s+({re.escape(fout_struct)}|float4|void)\s+main0\s*\((.*?)\)\s*\{{", re.DOTALL)
     m = frag_re.search(code)
     if not m:
         raise CompileError(f"Geometry pass '{patch.pass_name}': could not locate fragment entry point 'main0'.")
@@ -1129,7 +1206,7 @@ def compile_geometry_pair_to_msl(
         patch_for_samplers=frag_patch, warnings=warnings, repairs_applied=repairs_applied, repair_notes=repair_notes,
     )
 
-    vs_msl = _normalize_geometry_vertex_msl(raw_vs_msl, safe_name, vert_name)
+    vs_msl = _normalize_geometry_vertex_msl(raw_vs_msl, safe_name, vert_name, vert_patch=vert_patch)
     fs_msl, is_mrt, mrt_color_slots, depth0_vars = _normalize_geometry_fragment_msl(
         raw_fs_msl, safe_name, frag_name, frag_patch, warnings
     )

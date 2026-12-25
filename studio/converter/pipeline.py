@@ -133,6 +133,7 @@ def sanitize_pack_id(
     target_suffix: str | None = None,
 ) -> str:
     cleaned = re.sub(r"\.zip$", "", raw_name, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+\(\d+\)$", "", cleaned).strip()
     if preserve_version:
         cleaned = re.sub(r"[^A-Za-z0-9._\-]+", "_", cleaned).strip("._-")
     else:
@@ -144,6 +145,15 @@ def sanitize_pack_id(
         if sfx and not base.lower().endswith(f"_{sfx.lower()}"):
             base = f"{base}_{sfx}"
     return base
+
+
+_COMPUTE_ERR_RE = re.compile(
+    r"\b(?:imageLoad|imageStore|imageAtomic\w*|image2D|image3D|uimage2D|iimage2D|uimage3D|iimage3D|std430|atomicCounter\w*)\b"
+)
+
+
+def _is_active_compute_error(err_text: str) -> bool:
+    return bool(_COMPUTE_ERR_RE.search(err_text))
 
 
 def _infer_pass_stage(pass_name: str, is_final: bool) -> str:
@@ -379,11 +389,13 @@ def convert_pack(
                 )
             except CompileError as exc:
                 err_text = str(exc)
-                any_failed = True
+                is_compute_err = _is_active_compute_error(err_text)
+                if not is_compute_err:
+                    any_failed = True
                 pass_reports.append(
                     PassReport(
                         name=dp.name,
-                        status="failed",
+                        status="deferred_v05_compute" if is_compute_err else "failed",
                         source_file=dp.rel_path,
                         source_glsl_version=patch.source_version,
                         includes=list(dict.fromkeys(vsh_exp.included_files + exp.included_files)),
@@ -394,9 +406,10 @@ def convert_pack(
                         pixel_format=pixel_format,
                         scale=1.0,
                         is_final=False,
-                        compatibility_tags=pass_tags,
+                        compatibility_tags=list(dict.fromkeys(pass_tags + (["deferred_v05_compute"] if is_compute_err else []))),
                         warnings=pass_warnings,
-                        error=err_text,
+                        error=None if is_compute_err else err_text,
+                        reason=err_text if is_compute_err else None,
                     )
                 )
                 continue
@@ -406,6 +419,8 @@ def convert_pack(
             p_meta = _build_pass_pipeline_meta(dp.name, False, config)
             p_meta["vertex_function"] = compiled.vertex_function
             p_meta["source_program"] = dp.source_program or dp.name
+            if vpatch.input_manifest_names:
+                p_meta["vertex_inputs"] = list(vpatch.input_manifest_names)
             manifest_passes.append(
                 {
                     "name": dp.name,
@@ -529,6 +544,11 @@ def convert_pack(
                 st = "skipped_by_profile"
                 rsn = f"Skipped by profile (#error): {last_line}"
                 err_val = None
+            elif _is_active_compute_error(err_text):
+                st = "deferred_v05_compute"
+                rsn = f"Active compute/storage construct requires MetalRTX v0.5: {last_line}"
+                err_val = None
+                pass_tags.append("deferred_v05_compute")
             elif enable_auto_repair:
                 # After max deterministic repair iterations, isolate cleanly as deferred_v06
                 # so no broken .metal file is ever shipped inside the .mclpack.

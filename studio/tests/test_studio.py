@@ -1614,6 +1614,236 @@ class EndToEndConversionTests(unittest.TestCase):
         self.assertAlmostEqual(0.5 * ((-near + near) / near), 0.0, places=6)
         self.assertAlmostEqual(0.5 * ((far + far) / far), 1.0, places=6)
 
+    def test_m3_matrix_varyings_shared_ifdef_vertex_sampler_and_frag_matrices(self) -> None:
+        from studio.converter.pipeline import sanitize_pack_id
+
+        self.assertEqual(
+            sanitize_pack_id("ComplementaryReimagined_r5.10.1 (1)", preserve_version=True, target_suffix="universal"),
+            "ComplementaryReimagined_r5.10.1_universal",
+        )
+        self.assertEqual(
+            sanitize_pack_id("SEUS-Renewed-v1.0.1 (2)", preserve_version=True, target_suffix="universal"),
+            "SEUS-Renewed-v1.0.1_universal",
+        )
+
+        pack_root = self.tmpdir / "SynthM3_r1.2.3 (1)"
+        (pack_root / "shaders").mkdir(parents=True)
+        (pack_root / "shaders" / "shaders.properties").write_text(
+            "colortex0Format=RGBA16F\n"
+            "colortex16Format=RGBA8\n",
+            encoding="utf-8",
+        )
+        # gbuffers_terrain: tests mat3 varying slot stride, shared #ifdef multi-main + FSH `in` not shadowing
+        # VSH `out spriteBounds`, unknown `attribute int blockEntityId`, active vertex `noisetex` helper call,
+        # declaration-bearing `#ifdef`, macro RHS uniform/option rewriting, `#define nightVision` protection,
+        # `#ifdef`-guarded uimage3D/imageStore, and geometry fragment `gl_ModelViewMatrix`.
+        (pack_root / "shaders" / "gbuffers_terrain.vsh").write_text(
+            "#version 120\n"
+            "#define WATER_NORMAL 1\n"
+            "#define USE_VOXEL_IMG 0\n"
+            "#define ATM_ALT 64.0 // [32.0 64.0 128.0]\n"
+            "#define ATM_FLAG 1\n"
+            "attribute int blockEntityId;\n"
+            "uniform sampler2D noisetex;\n"
+            "uniform float frameTimeCounter;\n"
+            "#define MY_TIME frameTimeCounter\n"
+            "#define SHIFT_ALT (ATM_ALT * 0.001)\n"
+            "varying mat3 tbnMat;\n"
+            "varying vec2 afterMat;\n"
+            "varying vec4 spriteBounds;\n"
+            "varying vec2 texCoord;\n"
+            "#if 0\n"
+            "in vec4 spriteBounds;\n"
+            "void main() { gl_Position = vec4(0.0); }\n"
+            "#endif\n"
+            "vec4 sampleNoise(in sampler2D tex, in vec2 uv) { return texture2D(tex, uv); }\n"
+            "void main() {\n"
+            "    float n = sampleNoise(noisetex, gl_MultiTexCoord0.xy + vec2(MY_TIME * 0.01, SHIFT_ALT)).r;\n"
+            "    float nWrap = texture2D(noisetex, gl_MultiTexCoord0.xy * 2.0).g;\n"
+            "    texCoord = gl_MultiTexCoord0.xy + vec2(float(blockEntityId) * 0.0 + (n + nWrap) * 0.01);\n"
+            "    tbnMat = mat3(1.0);\n"
+            "    afterMat = texCoord;\n"
+            "    spriteBounds = vec4(0.0, 0.0, 1.0, 1.0);\n"
+            "    gl_Position = ftransform();\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "gbuffers_terrain.fsh").write_text(
+            "#version 120\n"
+            "/* DRAWBUFFERS:0 */\n"
+            "#define WATER_NORMAL 1\n"
+            "#define USE_VOXEL_IMG 0\n"
+            "uniform sampler2D texture;\n"
+            "uniform sampler2D lightmap;\n"
+            "uniform float nightVision;\n"
+            "uniform float screenBrightness;\n"
+            "uniform float frameTimeCounter;\n"
+            "#define MY_TIME frameTimeCounter\n"
+            "varying mat3 tbnMat;\n"
+            "varying vec2 afterMat;\n"
+            "varying vec4 spriteBounds;\n"
+            "varying vec2 texCoord;\n"
+            "#if USE_VOXEL_IMG == 1\n"
+            "layout(rgba16f) uniform uimage3D voxelImg;\n"
+            "void writeVox() { imageStore(voxelImg, ivec3(0), uvec4(1)); }\n"
+            "#endif\n"
+            "void main() {\n"
+            "    float nightVisionWithAddedSupport = screenBrightness > 1.0 ? 1.0 : nightVision;\n"
+            "    #define nightVision nightVisionWithAddedSupport\n"
+            "#ifdef WATER_NORMAL\n"
+            "    vec3 waterNormalBase = vec3(0.0, 0.0, 1.0);\n"
+            "#endif\n"
+            "    vec4 mv = gl_ModelViewMatrix * vec4(afterMat, 0.0, 1.0);\n"
+            "    vec3 c = texture2D(texture, texCoord).rgb * texture2D(lightmap, afterMat).rg.xxx;\n"
+            "    c += tbnMat[0] * (0.001 * MY_TIME) + waterNormalBase * 0.01 + spriteBounds.xyz * 0.01;\n"
+            "    gl_FragData[0] = vec4(c + vec3(nightVision * 0.01 + mv.x * 0.001), 1.0);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        # gbuffers_clouds: tests fragment void main0() normalization (no outputs written).
+        (pack_root / "shaders" / "gbuffers_clouds.vsh").write_text(
+            "#version 330 core\n"
+            "in vec3 vaPosition;\n"
+            "uniform mat4 modelViewMatrix;\n"
+            "uniform mat4 projectionMatrix;\n"
+            "void main() { gl_Position = projectionMatrix * modelViewMatrix * vec4(vaPosition, 1.0); }\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "gbuffers_clouds.fsh").write_text(
+            "#version 330 core\n"
+            "void main() { }\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "composite.fsh").write_text(
+            "#version 330 core\n"
+            "/* RENDERTARGETS: 0 */\n"
+            "uniform sampler2D colortex0;\n"
+            "in vec2 texcoord;\n"
+            "void main() { gl_FragData[0] = texture(colortex0, texcoord); }\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "final.fsh").write_text(
+            "#version 330 core\n"
+            "uniform sampler2D colortex0;\n"
+            "in vec2 texcoord;\n"
+            "void main() { gl_FragColor = texture(colortex0, texcoord); }\n",
+            encoding="utf-8",
+        )
+
+        res = convert_pack(pack_root, self.tmpdir / "out_m3", runtime_target="universal")
+        self.assertTrue(res.success, f"M3 regression pack failed: {res.validation.errors} / {res.report['passes']}")
+        self.assertEqual(res.manifest["id"], "SynthM3_r1.2.3_universal")
+        self.assertNotIn("colortex16", res.manifest["colortex_formats"])
+
+        by_name = {p["name"]: p for p in res.manifest["passes"]}
+        terr = by_name["gbuffers_terrain"]
+        self.assertEqual(terr.get("vertex_inputs"), ["noisetex"])
+
+        terr_msl = (Path(res.output_dir) / "shaders" / "gbuffers_terrain.metal").read_text(encoding="utf-8")
+        vm = re.search(r"\bvertex\s+\w+\s+mrtx_gbuffers_terrain_vs\s*\((.*?)\)\s*\{", terr_msl, re.DOTALL)
+        self.assertIsNotNone(vm)
+        self.assertIn("[[texture(0)]]", vm.group(1))
+        self.assertIn("[[sampler(0)]]", vm.group(1))
+        self.assertNotIn("[[buffer(1)]]", vm.group(1))
+        self.assertIn("fract(", terr_msl)
+        self.assertIn("mrtx_eu.nightVision", terr_msl)
+        self.assertNotIn("nightVisionWithAddedSupport", terr_msl.split("// --- Fragment Stage ---", 1)[1].split("return", 1)[0].replace("float nightVisionWithAddedSupport", ""))
+
+        clouds_msl = (Path(res.output_dir) / "shaders" / "gbuffers_clouds.metal").read_text(encoding="utf-8")
+        self.assertIn("fragment void mrtx_gbuffers_clouds_fs(", clouds_msl)
+
+    def test_m3_vsh_lifter_sampler_and_active_compute_deferral(self) -> None:
+        pack_root = self.tmpdir / "SynthM3Comp_v1.0"
+        (pack_root / "shaders").mkdir(parents=True)
+        (pack_root / "shaders" / "composite.vsh").write_text(
+            "#version 120\n"
+            "uniform sampler2D gaux3;\n"
+            "varying vec2 texcoord;\n"
+            "varying float exposure;\n"
+            "void main() {\n"
+            "    texcoord = gl_MultiTexCoord0.xy;\n"
+            "    exposure = max(texture2D(gaux3, vec2(0.5)).r, 0.25);\n"
+            "    gl_Position = ftransform();\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "composite.fsh").write_text(
+            "#version 120\n"
+            "/* DRAWBUFFERS:0 */\n"
+            "uniform sampler2D colortex0;\n"
+            "varying vec2 texcoord;\n"
+            "varying float exposure;\n"
+            "void main() {\n"
+            "    gl_FragData[0] = vec4(texture2D(colortex0, texcoord).rgb * exposure, 1.0);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "composite1.fsh").write_text(
+            "#version 450\n"
+            "/* RENDERTARGETS: 0 */\n"
+            "layout(rgba16f) uniform uimage3D voxelImg;\n"
+            "uniform sampler2D colortex0;\n"
+            "in vec2 texcoord;\n"
+            "void main() {\n"
+            "    imageStore(voxelImg, ivec3(0), uvec4(1));\n"
+            "    gl_FragData[0] = texture(colortex0, texcoord);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (pack_root / "shaders" / "final.fsh").write_text(
+            "#version 120\n"
+            "uniform sampler2D colortex0;\n"
+            "varying vec2 texcoord;\n"
+            "void main() { gl_FragColor = texture2D(colortex0, texcoord); }\n",
+            encoding="utf-8",
+        )
+
+        res = convert_pack(pack_root, self.tmpdir / "out_m3_comp", runtime_target="universal")
+        self.assertTrue(res.success, f"M3 vsh_lifter/compute test failed: {res.validation.errors} / {res.report['passes']}")
+        by_name = {p["name"]: p for p in res.manifest["passes"]}
+        self.assertIn("colortex6", by_name["composite"]["inputs"])
+        rep_by_name = {p["name"]: p for p in res.report["passes"]}
+        self.assertEqual(rep_by_name["composite1"]["status"], "deferred_v05_compute")
+
+    def test_m3_validator_vertex_buffer2_not_shadow_uniforms(self) -> None:
+        from studio.converter.validator import _validate_uniforms_struct
+        from studio.converter.contract import (
+            MRTX_EXTENDED_UNIFORMS_MSL,
+            MRTX_FRAME_UNIFORMS_MSL,
+            MRTX_SHADOW_UNIFORMS_MSL,
+        )
+
+        # Vertex shader referencing MRTXFrameUniforms at [[buffer(2)]] must NOT require MRTXShadowUniforms.
+        src_ok = (
+            MRTX_FRAME_UNIFORMS_MSL
+            + "\nvertex float4 vs(constant MRTXFrameUniforms& mrtx_u [[buffer(2)]]) { return float4(0); }\n"
+        )
+        errs_ok: list[str] = []
+        _validate_uniforms_struct(src_ok, "test.metal", errs_ok)
+        self.assertEqual(errs_ok, [])
+
+        # Missing MRTXShadowUniforms definition when MRTXShadowUniforms& IS referenced must fail.
+        src_bad = (
+            MRTX_FRAME_UNIFORMS_MSL
+            + "\nfragment float4 fs(constant MRTXShadowUniforms& mrtx_shu [[buffer(2)]]) { return float4(0); }\n"
+        )
+        errs_bad: list[str] = []
+        _validate_uniforms_struct(src_bad, "test.metal", errs_bad)
+        self.assertTrue(any("MRTXShadowUniforms" in e for e in errs_bad))
+
+        # Sanity: full structs pass cleanly.
+        src_full = (
+            MRTX_FRAME_UNIFORMS_MSL
+            + "\n"
+            + MRTX_EXTENDED_UNIFORMS_MSL
+            + "\n"
+            + MRTX_SHADOW_UNIFORMS_MSL
+            + "\nfragment float4 fs(constant MRTXExtendedUniforms& e [[buffer(1)]], constant MRTXShadowUniforms& s [[buffer(2)]]) { return float4(0); }\n"
+        )
+        errs_full: list[str] = []
+        _validate_uniforms_struct(src_full, "test.metal", errs_full)
+        self.assertEqual(errs_full, [])
+
 
 class WebServerTests(unittest.TestCase):
     def setUp(self) -> None:

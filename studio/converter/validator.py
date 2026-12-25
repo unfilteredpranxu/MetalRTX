@@ -212,7 +212,7 @@ def _validate_uniforms_struct(clean_src: str, file_label: str, errors: list[str]
         EXTENDED_UNIFORMS_STRUCT_FIELDS,
         file_label,
         errors,
-        required=(f"[[buffer({EXTENDED_UNIFORMS_BUFFER_SLOT})]]" in clean_src),
+        required=bool(re.search(r"\bMRTXExtendedUniforms\s*&", clean_src)),
     )
     _validate_named_struct(
         clean_src,
@@ -220,7 +220,7 @@ def _validate_uniforms_struct(clean_src: str, file_label: str, errors: list[str]
         SHADOW_UNIFORMS_STRUCT_FIELDS,
         file_label,
         errors,
-        required=(f"[[buffer({SHADOW_UNIFORMS_BUFFER_SLOT})]]" in clean_src),
+        required=bool(re.search(r"\bMRTXShadowUniforms\s*&", clean_src)),
     )
 
 

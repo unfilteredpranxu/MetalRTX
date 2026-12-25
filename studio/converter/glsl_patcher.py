@@ -239,8 +239,138 @@ class VertexPatchResult:
     uses_extended_uniforms: bool = False
     uses_shadow_uniforms: bool = False
     uses_gl_projection: bool = False
+    input_logical_names: list[str] = field(default_factory=list)
+    input_manifest_names: list[str] = field(default_factory=list)
+    input_is_depth_any: list[bool] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+
+
+def _varying_location_slots(glsl_type: str) -> int:
+    """Return number of Vulkan GLSL 450 attribute/varying location slots occupied by a type."""
+    if glsl_type in ("mat2", "mat2x2", "mat2x3", "mat2x4"):
+        return 2
+    if glsl_type in ("mat3", "mat3x2", "mat3x3", "mat3x4"):
+        return 3
+    if glsl_type in ("mat4", "mat4x2", "mat4x3", "mat4x4"):
+        return 4
+    return 1
+
+
+def _rewrite_macro_rhs_symbols(code: str, mapping: dict[str, str]) -> tuple[str, set[str]]:
+    """Rewrite identifiers inside non-conditional `#define MACRO <rhs>` lines when mapped symbols are stripped."""
+    if not mapping:
+        return code, set()
+    used: set[str] = set()
+    keys_sorted = sorted(mapping.keys(), key=len, reverse=True)
+    pat = re.compile(r"(?<![.\w])(" + "|".join(re.escape(k) for k in keys_sorted) + r")\b(?!\s*\()")
+    def_re = re.compile(r"^([ \t]*#[ \t]*define[ \t]+)([A-Za-z_][A-Za-z0-9_]*)(\([^)]*\))?([ \t]+)(.+)$")
+    out_lines: list[str] = []
+    for line in code.split("\n"):
+        dm = def_re.match(line)
+        if not dm:
+            out_lines.append(line)
+            continue
+        macro_name = dm.group(2)
+        if macro_name in mapping:
+            out_lines.append(line)
+            continue
+        rhs = dm.group(5)
+        def _repl(m: re.Match[str]) -> str:
+            nm = m.group(1)
+            used.add(nm)
+            return mapping[nm]
+        rhs_new = _sub_outside_comments_and_strings(rhs, pat, _repl, skip_preprocessor=False)
+        out_lines.append(f"{dm.group(1)}{macro_name}{dm.group(3) or ''}{dm.group(4)}{rhs_new}")
+    return "\n".join(out_lines), used
+
+
+def _neutralize_ubo_field_macros(code: str, mapping: dict[str, str]) -> str:
+    """Comment out object-like `#define <name> ...` lines that would clobber `mrtx_{u,eu,shu}.<name>` fields.
+
+    In GLSL, object-like macros expand even after `.`, so a pack pattern like
+    `#define nightVision nightVisionWithAddedSupport` corrupts `mrtx_eu.nightVision` into
+    `mrtx_eu.nightVisionWithAddedSupport`.
+    """
+    if not mapping:
+        return code
+    ubo_fields: set[str] = set()
+    for expr in mapping.values():
+        for m in re.finditer(r"\bmrtx_(?:u|eu|shu)\.([A-Za-z_][A-Za-z0-9_]*)\b", expr):
+            ubo_fields.add(m.group(1))
+    if not ubo_fields:
+        return code
+    def_re = re.compile(r"^([ \t]*#[ \t]*define[ \t]+)([A-Za-z_][A-Za-z0-9_]*)(?![A-Za-z0-9_(])(.*)$")
+    out_lines: list[str] = []
+    for line in code.split("\n"):
+        dm = def_re.match(line)
+        if dm and dm.group(2) in ubo_fields and re.search(rf"\bmrtx_(?:u|eu|shu)\.{re.escape(dm.group(2))}\b", code):
+            out_lines.append(f"// [MRTX protected UBO field] {line.strip()}")
+            continue
+        out_lines.append(line)
+    return "\n".join(out_lines)
+
+
+_COND_VAR_DECL_RE = re.compile(
+    rf"^[ \t]*(?:const[ \t]+|lowp[ \t]+|mediump[ \t]+|highp[ \t]+)?{_GLSL_TYPE_KW}[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*(?:=|;|\[)",
+)
+
+
+def _find_decl_bearing_option_macros(lines: list[str], option_names: set[str]) -> set[str]:
+    """Identify option macros whose #ifdef/#ifndef/#if defined blocks declare globals or locals used after #endif."""
+    if not option_names:
+        return set()
+    flagged: set[str] = set()
+    ifdef_re = re.compile(r"^[ \t]*#[ \t]*(?:ifdef|ifndef)[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b")
+    if_def_re = re.compile(
+        r"^[ \t]*#[ \t]*if[ \t]+!?[ \t]*defined[ \t]*\(?\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)?[ \t]*(?://.*)?$"
+    )
+    # Stack entries: (opt_sym_or_none, start_brace_depth, decl_names_in_block, start_line_idx)
+    stack: list[tuple[str | None, int, set[str], int]] = []
+    closed_blocks: list[tuple[str, set[str], int]] = []  # (opt_sym, decl_names, endif_line_idx)
+    brace_d = 0
+    for idx, line in enumerate(lines):
+        m1 = ifdef_re.match(line)
+        m2 = if_def_re.match(line)
+        if m1 or m2:
+            sym = (m1 or m2).group(1)
+            stack.append((sym if sym in option_names else None, brace_d, set(), idx))
+            continue
+        if re.match(r"^[ \t]*#[ \t]*if\b", line):
+            stack.append((None, brace_d, set(), idx))
+            continue
+        if re.match(r"^[ \t]*#[ \t]*endif\b", line):
+            if stack:
+                sym, start_bd, decls, _start_idx = stack.pop()
+                if sym is not None and decls:
+                    if start_bd == 0:
+                        flagged.add(sym)
+                    else:
+                        closed_blocks.append((sym, decls, idx))
+            continue
+        if re.match(r"^[ \t]*#[ \t]*(?:else|elif)\b", line):
+            continue
+        if line.lstrip().startswith("#"):
+            continue
+        co = _strip_comments_keep_newlines(line)
+        if stack:
+            dm = _COND_VAR_DECL_RE.match(co)
+            if dm:
+                vname = dm.group(1)
+                for _sym, start_bd, decls, _sidx in stack:
+                    if brace_d == start_bd:
+                        decls.add(vname)
+        brace_d = max(0, brace_d + co.count("{") - co.count("}"))
+
+    if closed_blocks:
+        stripped_lines = [_strip_comments_keep_newlines(ln) for ln in lines]
+        for sym, decls, endif_idx in closed_blocks:
+            if sym in flagged:
+                continue
+            after_text = "\n".join(stripped_lines[endif_idx + 1 :])
+            if any(re.search(rf"(?<![.\w]){re.escape(vn)}\b", after_text) for vn in decls):
+                flagged.add(sym)
+    return flagged
 
 
 def _merge_qualifiers(q1: str, q2: str) -> str:
@@ -317,7 +447,7 @@ def link_varying_interface(vsh_expanded: str, fsh_expanded: str) -> VaryingLinkR
         else:
             qual = vq
         linked.append(LinkedVarying(next_loc, qual, vt, vname))
-        next_loc += 1
+        next_loc += _varying_location_slots(vt)
 
     for fname in sorted(fsh_vars.keys()):
         if fname not in vsh_vars:
@@ -375,6 +505,8 @@ def patch_vertex_pass(
     is_shadow = pass_stage == "shadow"
 
     custom_attr_types: dict[str, str] = {}
+    declared_vert_samplers: dict[str, str] = {}
+    declared_vert_custom_samplers: set[str] = set()
     declared_uniform_names: set[str] = set()
     custom_uniform_fallbacks: list[tuple[str, str, str]] = []
     seen_option_defs: set[str] = set()
@@ -382,6 +514,7 @@ def patch_vertex_pass(
     top_level_option_macros: set[str] = set()
 
     body_lines = raw_src.split("\n")
+    top_level_option_macros.update(_find_decl_bearing_option_macros(body_lines, set(option_by_glsl.keys())))
     brace_d = 0
     for ln in body_lines:
         st = ln.strip()
@@ -392,6 +525,20 @@ def patch_vertex_pass(
         else:
             co = _strip_comments_keep_newlines(ln)
             brace_d = max(0, brace_d + co.count("{") - co.count("}"))
+
+    # Also keep option macros referenced in macro RHS lines that themselves feed #if directives.
+    _macro_def_re = re.compile(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]+(.+)$")
+    _if_syms: set[str] = set()
+    for ln in body_lines:
+        st = ln.strip()
+        if st.startswith("#") and re.match(r"^#[ \t]*(?:if|elif)\b", st):
+            _if_syms.update(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", st))
+    for ln in body_lines:
+        md = _macro_def_re.match(ln)
+        if md and md.group(1) in _if_syms:
+            for opt_name in option_by_glsl:
+                if re.search(rf"\b{re.escape(opt_name)}\b", md.group(2)):
+                    top_level_option_macros.add(opt_name)
 
     cleaned_lines: list[str] = []
     brace_d = 0
@@ -432,19 +579,20 @@ def patch_vertex_pass(
             continue
 
         if brace_d == 0 and not line.lstrip().startswith("#"):
-            # Strip Iris/OptiFine vertex attribute / in declarations (we bind Bedrock a_color0/a_position/a_texcoord0/a_texcoord1).
+            # Strip ALL top-level attribute / in declarations (bridging Iris/OptiFine inputs and
+            # defaulting unknown pack attributes like blockEntityId to typed const zero).
             im = _VERT_IN_DECL_RE.match(line)
             if im:
                 atype = im.group(1)
-                names = [n.strip().split("=")[0].strip() for n in im.group(2).split(",")]
-                handled = []
+                names = [
+                    re.sub(r"\[[^\]]*\]", "", n.strip().split("=")[0].strip())
+                    for n in im.group(2).split(",")
+                ]
+                names = [n for n in names if n]
                 for nm in names:
-                    if nm in _IRIS_VERT_INPUT_NAMES:
-                        custom_attr_types[nm] = atype
-                        handled.append(nm)
-                if handled and len(handled) == len(names):
-                    cleaned_lines.append(f"// [MRTX vertex input bridged] {line.strip()}")
-                    continue
+                    custom_attr_types[nm] = atype
+                cleaned_lines.append(f"// [MRTX vertex input bridged] {line.strip()}")
+                continue
 
             # Strip out / varying declarations (re-emitted cleanly via varying_link with matched locations).
             om = _VERT_OUT_DECL_RE.match(line)
@@ -465,7 +613,14 @@ def patch_vertex_pass(
                 ]
                 names = [n for n in names if n]
                 if _SAMPLER_TYPE_RE.match(utype):
-                    cleaned_lines.append(f"// [MRTX vertex sampler unused] {line.strip()}")
+                    for uname in names:
+                        if uname in _GEOM_SAMPLER_ALIASES:
+                            declared_vert_samplers[uname] = _GEOM_SAMPLER_ALIASES[uname]
+                        elif uname in ALL_KNOWN_SAMPLERS or uname in BUFFER_ALIASES:
+                            declared_vert_samplers[uname] = BUFFER_ALIASES.get(uname, uname)
+                        else:
+                            declared_vert_custom_samplers.add(uname)
+                    cleaned_lines.append(f"// [MRTX vertex sampler bridged] {line.strip()}")
                     continue
                 unmapped: list[str] = []
                 for uname in names:
@@ -489,6 +644,8 @@ def patch_vertex_pass(
     }
     cleaned_lines, converted_bool_opts = _convert_statement_level_ifdefs(cleaned_lines, const_bool_options, warnings)
     body = "\n".join(cleaned_lines)
+    body, uses_shadow2d_cmp = _rewrite_compat_samplers(body)
+    body = _rename_reserved_sampler_params(body)
 
     # Detect whether pack uses GL-convention projection matrices for gl_Position.
     scan0 = _strip_comments_keep_newlines(body)
@@ -532,6 +689,7 @@ def patch_vertex_pass(
                         enum_tag_defines.append(f"#define {eval_str} {eidx}")
             option_expr_map[glsl_name] = spec_name
     body, _ = _replace_identifier_map(body, option_expr_map)
+    body, _ = _rewrite_macro_rhs_symbols(body, option_expr_map)
 
     # Rewrite gl_TexCoord[i] -> linked _mrtx_gl_TexCoord_i.
     for ti in varying_link.texcoord_indices:
@@ -608,18 +766,31 @@ def patch_vertex_pass(
         need_rigid_inv = True
     uses_clip_vertex = "gl_ClipVertex" in used_vert_syms
 
-    # Rewrite declared Iris/OptiFine built-in uniforms (mrtx_eu / mrtx_shu / mrtx_u).
+    # Rewrite declared Iris/OptiFine built-in uniforms (mrtx_eu / mrtx_shu / mrtx_u), including macro RHS.
     uniform_expr_map = {k: IRIS_UNIFORM_MAP_V08[k].expr for k in declared_uniform_names if k in IRIS_UNIFORM_MAP_V08}
     body, _ = _replace_uniform_identifiers_safe(body, uniform_expr_map)
+    body, _ = _rewrite_macro_rhs_symbols(body, uniform_expr_map)
+    body = _neutralize_ubo_field_macros(body, uniform_expr_map)
 
-    # Emit typed defaults for pack-declared custom vertex attributes (mc_Entity, mc_midTexCoord, at_tangent, at_midBlock).
+    # Emit typed defaults for custom vertex attributes (mc_Entity, mc_midTexCoord, at_tangent,
+    # at_midBlock, blockEntityId, etc.) stripped above. Never shadow linked out varyings
+    # (e.g. shared #ifdef VERTEX_SHADER out / #ifdef FRAGMENT_SHADER in declarations).
+    linked_varying_names = {lv.name for lv in varying_link.internal_varyings} | {lv.name for lv in varying_link.linked}
     attr_fallback_decls: list[str] = []
-    for aname in ("mc_Entity", "mc_midTexCoord", "at_tangent", "at_midBlock"):
-        if aname in custom_attr_types or re.search(rf"\b{re.escape(aname)}\b", _strip_comments_keep_newlines(body)):
-            atype = custom_attr_types.get(aname, "vec4" if aname in ("mc_Entity", "at_tangent") else "vec2")
-            if aname == "at_midBlock" and aname not in custom_attr_types:
-                atype = "vec4"
-            attr_fallback_decls.append(f"const {atype} {aname} = {_zero_for_attr_type(atype, aname)};")
+    seen_attr_fb: set[str] = set()
+    body_attr_scan = _strip_comments_keep_newlines(body)
+    for aname in sorted(set(custom_attr_types.keys()) | {"mc_Entity", "mc_midTexCoord", "at_tangent", "at_midBlock"}):
+        if aname in _IRIS_VERT_INPUT_NAMES and aname not in ("mc_Entity", "mc_midTexCoord", "at_tangent", "at_midBlock"):
+            continue
+        if aname in ("a_color0", "a_position", "a_texcoord0", "a_texcoord1") or aname in seen_attr_fb:
+            continue
+        if aname in linked_varying_names:
+            continue
+        if aname in custom_attr_types or re.search(rf"\b{re.escape(aname)}\b", body_attr_scan):
+            atype = custom_attr_types.get(aname, "vec4" if aname in ("mc_Entity", "at_tangent", "at_midBlock") else "vec2")
+            if atype in _BUILTIN_VARYING_TYPES:
+                seen_attr_fb.add(aname)
+                attr_fallback_decls.append(f"const {atype} {aname} = {_zero_for_attr_type(atype, aname)};")
 
     fallback_globals: list[str] = []
     seen_fb: set[str] = set()
@@ -628,10 +799,10 @@ def patch_vertex_pass(
             seen_fb.add(uname)
             fallback_globals.append(f"const {utype} {uname} = {expr}; // fallback custom vertex uniform")
 
-    # Rename shader's main() -> _mrtx_user_main() so bridge init & Metal [0,1] Z remap run cleanly even with early returns.
+    # Rename ALL shader main() definitions -> _mrtx_user_main() (handles shared #ifdef VSH/#ifdef FSH files).
     main_re = re.compile(r"\bvoid\s+main\s*\(\s*(?:void)?\s*\)\s*\{")
     if main_re.search(body):
-        body = main_re.sub("void _mrtx_user_main() {", body, count=1)
+        body = main_re.sub("void _mrtx_user_main() {", body)
         wrapper_lines = [
             "",
             "void main() {",
@@ -670,6 +841,59 @@ def patch_vertex_pass(
         for cn, (ct, cv) in merged_consts.items()
         if cn not in option_by_glsl and cn not in seen_fb and re.search(rf"(?<![.\w]){re.escape(cn)}\b", scan_c)
     ]
+
+    # Bind referenced vertex-stage samplers (e.g. noisetex for water/cloud/foliage animation).
+    vert_tex_decls: list[str] = []
+    vert_input_logical: list[str] = []
+    vert_input_manifest: list[str] = []
+    vert_input_depth_any: list[bool] = []
+    vert_sampler_map: dict[str, str] = {}
+    vs_scan = _strip_comments_keep_newlines(body)
+    vert_canon_order = [
+        "noisetex",
+        "lightmap",
+        "gtexture",
+        "normals",
+        "specular",
+        *(f"colortex{i}" for i in range(16)),
+        "depthtex0",
+        "depthtex1",
+        "depthtex2",
+        "shadowtex0",
+        "shadowtex1",
+        "shadowcolor0",
+        "shadowcolor1",
+    ]
+    used_vert_orig_to_canon: dict[str, str] = {}
+    for orig, canon in declared_vert_samplers.items():
+        if re.search(rf"(?<![.\w]){re.escape(orig)}\b(?!\s*\()", vs_scan):
+            used_vert_orig_to_canon[orig] = canon
+    used_vert_canons = set(used_vert_orig_to_canon.values())
+    ordered_vert_canons = [c for c in vert_canon_order if c in used_vert_canons]
+    ordered_vert_canons.extend(sorted(c for c in used_vert_canons if c not in ordered_vert_canons))
+    for tex_slot, canon in enumerate(ordered_vert_canons):
+        tex_var = f"_mrtx_vtex_{canon}"
+        vert_tex_decls.append(f"layout(set = 0, binding = {tex_slot}) uniform sampler2D {tex_var};")
+        vert_input_logical.append(canon)
+        vert_input_manifest.append(canon)
+        vert_input_depth_any.append(canon in _DEPTH_SAMPLERS)
+        for orig, oc in used_vert_orig_to_canon.items():
+            if oc == canon:
+                vert_sampler_map[orig] = tex_var
+    for cname in sorted(declared_vert_custom_samplers):
+        if not re.search(rf"(?<![.\w]){re.escape(cname)}\b(?!\s*\()", vs_scan):
+            continue
+        tex_slot = len(vert_input_logical)
+        tex_var = f"_mrtx_vtex_custom_{cname}"
+        vert_tex_decls.append(f"layout(set = 0, binding = {tex_slot}) uniform sampler2D {tex_var};")
+        vert_input_logical.append(f"custom_{cname}")
+        vert_input_manifest.append("colortex0")
+        vert_input_depth_any.append(False)
+        vert_sampler_map[cname] = tex_var
+    if vert_sampler_map:
+        body = _replace_sampler_map(body, vert_sampler_map)
+    if "_mrtx_vtex_noisetex" in body:
+        body, _ = _wrap_noisetex_repeat_coords(body, "_mrtx_vtex_noisetex")
 
     uses_eu = "mrtx_eu." in body
     uses_shu = "mrtx_shu." in body
@@ -732,6 +956,10 @@ def patch_vertex_pass(
         header_parts.append(_MRTX_LIGHTMAP_TEX_MAT_GLSL)
     if need_rigid_inv:
         header_parts.extend(["", _MRTX_RIGID_INV_HELPER_GLSL])
+    if vert_tex_decls:
+        header_parts.extend(["", *vert_tex_decls])
+    if uses_shadow2d_cmp:
+        header_parts.extend(["", _MRTX_SHADOW2D_HELPER_GLSL])
     if uses_ftransform and uses_gl_proj_expr and not is_shadow:
         header_parts.extend([
             "",
@@ -757,6 +985,9 @@ def patch_vertex_pass(
         uses_extended_uniforms=uses_eu,
         uses_shadow_uniforms=uses_shu,
         uses_gl_projection=uses_gl_proj_expr,
+        input_logical_names=vert_input_logical,
+        input_manifest_names=vert_input_manifest,
+        input_is_depth_any=vert_input_depth_any,
         warnings=warnings,
         errors=errors,
     )
@@ -1584,15 +1815,18 @@ def patch_fragment_pass(
         if v.binding == "constant" and v.opt_type == "bool"
     }
 
-    # Check for compute/SSBO/imageStore constructs unsupported in v0.4.4 fragment passes.
-    cs_match = _COMPUTE_STORAGE_RE.search(_strip_comments_keep_newlines(raw_src))
-    if cs_match:
-        is_compute_deferred = True
-        compat_tags.append("deferred_v05_compute")
-        errors.append(
-            f"Unsupported compute/storage construct '{cs_match.group(0)}' "
-            "(imageLoad/imageStore/SSBO requires MetalRTX v0.5 compute support)."
-        )
+    # Check for compute/SSBO/imageStore constructs unsupported in fragment passes.
+    # In 'universal' mode, defer detection to glslangValidator so #ifdef-guarded optional
+    # voxel/imageStore paths (off by default) do not block compiling real shadow/gbuffers passes.
+    if runtime_target != "universal":
+        cs_match = _COMPUTE_STORAGE_RE.search(_strip_comments_keep_newlines(raw_src))
+        if cs_match:
+            is_compute_deferred = True
+            compat_tags.append("deferred_v05_compute")
+            errors.append(
+                f"Unsupported compute/storage construct '{cs_match.group(0)}' "
+                "(imageLoad/imageStore/SSBO requires MetalRTX v0.5 compute support)."
+            )
 
     # Scan preprocessor lines, extensions, declarations, varyings, and option definitions.
     declared_samplers: dict[str, str] = {}  # declared_name -> canonical name
@@ -1627,12 +1861,17 @@ def patch_fragment_pass(
                 f"(values match declared GLSL functions)."
             )
 
-    # Check which option symbols appear in top-level #if/#ifdef BEFORE stripping their #define.
+    # Check which option symbols appear in top-level #if/#ifdef OR guard variable declarations
+    # OR feed macros used in #if/#elif BEFORE stripping their #define.
     body_lines = raw_src.split("\n")
+    top_level_option_macros.update(_find_decl_bearing_option_macros(body_lines, set(option_by_glsl.keys())))
     brace_d = 0
+    _if_syms_frag: set[str] = set()
     for ln in body_lines:
         stripped = ln.strip()
         if stripped.startswith("#") and re.match(r"^#[ \t]*(?:if|ifdef|ifndef|elif)\b", stripped):
+            if re.match(r"^#[ \t]*(?:if|elif)\b", stripped):
+                _if_syms_frag.update(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", stripped))
             if brace_d == 0:
                 for opt_name in option_by_glsl:
                     if re.search(rf"\b{re.escape(opt_name)}\b", stripped):
@@ -1642,6 +1881,13 @@ def patch_fragment_pass(
             brace_d += co.count("{") - co.count("}")
             if brace_d < 0:
                 brace_d = 0
+    _macro_def_re_f = re.compile(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]+(.+)$")
+    for ln in body_lines:
+        md = _macro_def_re_f.match(ln)
+        if md and md.group(1) in _if_syms_frag:
+            for opt_name in option_by_glsl:
+                if re.search(rf"\b{re.escape(opt_name)}\b", md.group(2)):
+                    top_level_option_macros.add(opt_name)
 
     cleaned_lines: list[str] = []
     for line in body_lines:
@@ -1843,6 +2089,13 @@ def patch_fragment_pass(
             for u_extra in lifted_vsh.extra_uniforms:
                 if u_extra in active_uniform_map:
                     declared_uniform_names.add(u_extra)
+            for s_extra in lifted_vsh.extra_samplers:
+                if s_extra in declared_samplers or s_extra in declared_custom_samplers:
+                    continue
+                if s_extra in ALL_KNOWN_SAMPLERS or s_extra in BUFFER_ALIASES:
+                    declared_samplers[s_extra] = BUFFER_ALIASES.get(s_extra, s_extra)
+                else:
+                    declared_custom_samplers.add(s_extra)
             vsh_helper_lowered, vsh_uses_s2d = _rewrite_compat_samplers(lifted_vsh.helper_code)
             if vsh_uses_s2d:
                 uses_shadow2d_cmp = True
@@ -1900,6 +2153,24 @@ def patch_fragment_pass(
             body = _sub_outside_comments_and_strings(
                 body, re.compile(r"\b(?:gl_Normal|vaNormal)\b"), lambda _m: "_mrtx_geom_normal()", skip_preprocessor=True
             )
+        frag_mv = "mrtx_shu.shadowModelView" if pass_stage == "shadow" else "mrtx_eu.gbufferModelView"
+        frag_mv_inv = "mrtx_shu.shadowModelViewInverse" if pass_stage == "shadow" else "mrtx_eu.gbufferModelViewInverse"
+        frag_proj = "mrtx_shu.shadowProjection" if pass_stage == "shadow" else "mrtx_eu.gbufferProjection"
+        frag_proj_inv = "mrtx_shu.shadowProjectionInverse" if pass_stage == "shadow" else "mrtx_eu.gbufferProjectionInverse"
+        frag_mat_map = {
+            "gl_ModelViewMatrix": frag_mv,
+            "gl_ModelViewMatrixInverse": frag_mv_inv,
+            "gl_ProjectionMatrix": frag_proj,
+            "gl_ProjectionMatrixInverse": frag_proj_inv,
+            "gl_ModelViewProjectionMatrix": f"({frag_proj} * {frag_mv})",
+            "gl_NormalMatrix": f"mat3({frag_mv})",
+            "modelViewMatrix": frag_mv,
+            "modelViewMatrixInverse": frag_mv_inv,
+            "projectionMatrix": frag_proj,
+            "projectionMatrixInverse": frag_proj_inv,
+            "normalMatrix": f"mat3({frag_mv})",
+        }
+        body, _ = _replace_uniform_identifiers_safe(body, frag_mat_map)
 
     # Replace legacy GLSL 120 gl_Fog.* built-ins with MRTXFrameUniforms / standard fallbacks.
     if re.search(r"\bgl_Fog\b", _strip_comments_keep_newlines(body)):
@@ -2187,10 +2458,15 @@ def patch_fragment_pass(
                 used_constant_options.append(mo)
 
     body, _ = _replace_identifier_map(body, option_expr_map)
+    body, _ = _rewrite_macro_rhs_symbols(body, option_expr_map)
 
-    # Replace ONLY declared Iris built-in uniforms with MRTX UBO expressions (eu/shu/u).
+    # Replace ONLY declared Iris built-in uniforms with MRTX UBO expressions (eu/shu/u),
+    # including RHS of non-conditional #define macros (e.g. #define FRAME_TIME frameTimeCounter * ...).
     uniform_expr_map = {k: active_uniform_map[k].expr for k in declared_uniform_names if k in active_uniform_map}
     body, used_iris_uniforms = _replace_uniform_identifiers_safe(body, uniform_expr_map)
+    body, used_macro_uniforms = _rewrite_macro_rhs_symbols(body, uniform_expr_map)
+    body = _neutralize_ubo_field_macros(body, uniform_expr_map)
+    used_iris_uniforms |= used_macro_uniforms
     used_fallback_uniforms: list[str] = []
     for uname in sorted(used_iris_uniforms):
         um = active_uniform_map[uname]

@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Universal G-Buffers — Milestone M2 (Iris-first + OptiFine legacy geometry compiler, varying linker, `-S vert`) (DONE — committed locally on `universal-gbuffers`, not pushed)
-- **Last updated:** 2026-12-25 (Prompt 049)
+- **Active phase:** Universal G-Buffers — Milestone M3 (Offline 4-pack real-shader universal sweep) (DONE — committed locally on `universal-gbuffers`, not pushed)
+- **Last updated:** 2026-12-25 (Prompt 050)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -615,8 +615,28 @@
 - [x] Verification PASS: `python3 -m unittest discover -s studio/tests -v` (`Ran 27 tests in 55.167s — OK`), `git diff --check` clean, zero `runtime/` changes.
 - [x] Handoff log `docs/agent_logs/2026-12-25_049_gemini-helium-xhigh_universal_gbuffers_m2_geometry_compiler.md`.
 
+### Prompt 050 — Universal G-Buffers Milestone M3 (Offline 4-Pack Real-Shader Sweep)
+
+- [x] Ran `studio/mclpack_convert.py` / `convert_pack(..., runtime_target="universal")` offline against all 4 real Java packs in `shaders/raw/` into `shaders/prepared/` (zero pack-specific hacks, zero `runtime/` or `shaders/raw/` edits):
+  - `MakeUp-UltraFast-9.6b_universal`: **PASSED**, `val=True (e=0)`, `17/17` converted (`failed=0`, `deferred_v06=0`, `auto_repaired=0`).
+  - `BSL_v10.1.10_universal`: **PASSED**, `val=True (e=0)`, `22/22` converted (`failed=0`, `deferred_v06=0`, `auto_repaired=1`, `deferred_v05_compute=3` `.csh`).
+  - `ComplementaryReimagined_r5.10.1_universal`: **PASSED**, `val=True (e=0)`, `20/20` converted (`failed=0`, `deferred_v06=0`, `auto_repaired=11`, `deferred_v05_compute=3` `.csh`).
+  - `SEUS-Renewed-v1.0.1_universal`: **PASSED**, `val=True (e=0)`, `20/20` converted (`failed=0`, `deferred_v06=0`, `auto_repaired=0`).
+- [x] Generic fixes applied across `studio/converter/` (zero pack-name branches):
+  - `pipeline.py`: strip browser duplicate suffixes (` (1)`) in `sanitize_pack_id()` preserving dotted versions; classify active `glslang` compute/storage errors as `deferred_v05_compute` (`_is_active_compute_error()`).
+  - `properties_parser.py`: skip Voxy/out-of-range buffers (`colortex>=16`, `canon_buf is None`).
+  - `glsl_patcher.py`: `_varying_location_slots()` (`mat2`/`mat3`/`mat4` slot counts), `_rewrite_macro_rhs_symbols()`, `_neutralize_ubo_field_macros()` (protects `mrtx_{u,eu,shu}.<field>` from object-like `#define <field> ...` shadowing), refined `_find_decl_bearing_option_macros()` (preserves `#ifdef` only for global decls or locals referenced after `#endif`, fixing `MiniVibrant` `[[function_constant(0)]]` regression), `#if`-RHS option retention, strip all top-level vertex `attribute`/`in` decls with typed defaults (excluding linked varying names), rename all `void main()` definitions, call `_rewrite_compat_samplers()` / `_rename_reserved_sampler_params()` and bridge vertex `uniform sampler2D` declarations (incl. `fract()` repeat wrap on `noisetex`), defer compute/storage detection to `glslang` in `"universal"` mode, map legacy/Iris matrices (`gl_ModelViewMatrix*`, `gl_ProjectionMatrix*`, `gl_NormalMatrix`, etc.) in geometry fragment passes, and bind `.vsh` samplers propagated by `vsh_lifter.py`.
+  - `vsh_lifter.py`: track `extra_samplers` referenced inside lifted `_mrtx_eval_vsh_varyings()`.
+  - `msl_compiler.py`: normalize vertex texture/sampler slots (`[[texture(N)]]`, `[[sampler(0/1)]]`) and allow `fragment void main0()` geometry passes.
+  - `validator.py`: require `MRTXExtendedUniforms` / `MRTXShadowUniforms` when `MRTXExtendedUniforms&` / `MRTXShadowUniforms&` is referenced (fixes vertex `[[buffer(2)]]` `MRTXFrameUniforms` false positive).
+- [x] Added 3 synthetic regression unit tests in `studio/tests/test_studio.py` (`test_m3_matrix_varyings_shared_ifdef_vertex_sampler_and_frag_matrices`, `test_m3_vsh_lifter_sampler_and_active_compute_deferral`, `test_m3_validator_vertex_buffer2_not_shadow_uniforms`).
+- [x] Audited all 4 prepared packs: zero `FORBIDDEN_GLSL_LEFTOVERS`, `depthtex0` bound exclusively as `depth2d<float>`, zero vertex `[[buffer(1)]]` collisions (`[0, 2, 3, 4]` on MakeUp/BSL/Complementary, `[0, 3, 4]` on SEUS).
+- [x] Verification PASS: `python3 -m unittest discover -s studio/tests -v` (`Ran 30 tests in 52.161s — OK`), `git diff --check` clean, `git diff 22e21ff -- runtime/` = 0 lines, zero untracked/staged files under `shaders/`.
+- [x] Handoff log `docs/agent_logs/2026-12-25_050_gemini-helium-xhigh_universal_gbuffers_m3_4pack_sweep.md`.
+
 ## Exact Next Step
 
-**Milestone M3 — Offline 4-Pack Matrix & Numeric Dry-Run (on `universal-gbuffers`, no `runtime/` changes yet):**
-1. Convert real packs from `shaders/raw/` into `shaders/prepared/` (`runtime_target="universal"`) in bring-up order: `MakeUp-UltraFast-9.6b.zip` → `BSL_v10.1.10.zip` → `ComplementaryReimagined_r5.10.1 (1).zip` → `SEUS-Renewed-v1.0.1 (1).zip`.
-2. Fix any real-pack GLSL/MSL edge cases surfaced by `glslangValidator`/`spirv-cross`/`validator.py` (failing loudly on protected geometry symbols — zero silent stubs or per-pack hacks).
+**Milestone M4 — Runtime Universal G-Buffer Loader & Replay (`runtime/`, on `universal-gbuffers`):**
+1. Extend `MRTXPackManager.{h,mm}` to load `format_version == 2` manifests (`colortex_formats`, `colortex_clear`, `colortex_clear_colors`, `colortex_mipmaps`, `shadow`, per-pass `stage`, `vertex_function`, `vertex_layout`, `vertex_inputs`, `blend`, `alpha_test`, `depth_write`, `cull`, `flip_buffers`).
+2. Allocate real per-pack `colortex` pixel formats + ping-pong flip buffers (without breaking the 6 locked public uniform struct ABIs and zero `id<MTLRenderPipelineReflection>`).
+3. Bind compiled `gbuffers_*` vertex+fragment PSOs to Plan B RenderChunk replay passes (starting with `MakeUp-UltraFast-9.6b_universal` → `BSL` → `Complementary` → `SEUS-Renewed`).

@@ -53,6 +53,7 @@ class LiftedVSH:
     helper_code: str = ""
     computed_varyings: set[str] = field(default_factory=set)
     extra_uniforms: set[str] = field(default_factory=set)
+    extra_samplers: dict[str, str] = field(default_factory=dict)
     extra_defines: dict[str, str] = field(default_factory=dict)
     sh_loop_optimized: bool = False
     warnings: list[str] = field(default_factory=list)
@@ -216,15 +217,21 @@ def lift_vsh_varyings(
         )
         return result
 
-    # Collect uniforms declared in .vsh that are referenced by the lifted main body or its helpers.
+    # Collect uniforms and samplers declared in .vsh that are referenced by the lifted main body or its helpers.
     vsh_uniforms: dict[str, str] = {}
+    vsh_samplers: dict[str, str] = {}
     for um in _UNIFORM_DECL_RE.finditer(vsh_clean):
         utype = um.group(1)
-        if utype.startswith(("sampler", "isampler", "usampler", "image")):
+        if utype.startswith("image"):
             continue
+        is_samp = utype.startswith(("sampler", "isampler", "usampler"))
         for rn in um.group(2).split(","):
             uname = re.sub(r"\[[^\]]*\]", "", rn.strip().split("=")[0].strip())
-            if uname and uname not in _SKIP_VSH_UNIFORMS:
+            if not uname or uname in _SKIP_VSH_UNIFORMS:
+                continue
+            if is_samp:
+                vsh_samplers[uname] = utype
+            else:
                 vsh_uniforms[uname] = utype
 
     # Collect non-option helper #defines in .vsh (e.g. TORCHLIGHT_COLOR_TEMPERATURE if not an option).
@@ -349,6 +356,9 @@ def lift_vsh_varyings(
     for uname in vsh_uniforms:
         if re.search(rf"(?<![.\w]){re.escape(uname)}\b", combined_lifted_text):
             result.extra_uniforms.add(uname)
+    for sname, stype in vsh_samplers.items():
+        if re.search(rf"(?<![.\w]){re.escape(sname)}\b(?!\s*\()", combined_lifted_text):
+            result.extra_samplers[sname] = stype
 
     # Ensure `extra_defines` only includes macros actually referenced in lifted code.
     for dname, dval in vsh_defines.items():

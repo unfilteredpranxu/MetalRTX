@@ -850,7 +850,9 @@ def extract_options_and_formats(
                 fmt_m = _CONST_FORMAT_RE.match(line) or _COMMENT_FORMAT_RE.search(line)
                 if fmt_m:
                     raw_buf = fmt_m.group("buf")
-                    canon_buf = canonicalize_colortex_name(raw_buf) or raw_buf
+                    canon_buf = canonicalize_colortex_name(raw_buf)
+                    if canon_buf is None:
+                        continue
                     fmt_val = fmt_m.group("fmt")
                     const_formats[canon_buf] = _parse_format_token(fmt_val, f"const {raw_buf}Format", warnings)
                     continue
