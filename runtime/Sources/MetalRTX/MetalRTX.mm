@@ -4979,7 +4979,7 @@ void planBResolveSunDir(const PlanBEncoderState &snap, float out[4]) {
             avail = static_cast<uint64_t>(b.length - snap.fragBuf0Offset);
         }
     }
-    const size_t lightOff = (snap.fragBuf0Length >= 1024) ? kPlanBFragOffLightDir1040 : kPlanBFragOffLightDir960;
+    const size_t lightOff = (snap.fragBuf0Length >= 1024 && snap.fragBuf0Length <= 1280) ? kPlanBFragOffLightDir1040 : kPlanBFragOffLightDir960;
     if (base && avail >= lightOff + 16) std::memcpy(raw, base + lightOff, 16);
     float sx = -raw[0];
     float sy = -raw[1];

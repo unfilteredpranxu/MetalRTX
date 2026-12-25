@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
 - **Active phase:** Phase 1D — Plan B Runtime Reliability & Diagnostics (DONE ✅)
-- **Last updated:** 2026-12-25 (Prompt 037)
+- **Last updated:** 2026-12-25 (Prompt 038)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -491,6 +491,13 @@
 - [x] Fixed `verify-studio-metal` CI: added `-Wno-unused-function` to `xcrun -sdk iphoneos metal -std=ios-metal2.4 -Werror` so `static inline` helpers in generated `.metal` files do not fail `-Werror`.
 - [x] Verification PASS: C++17 classifier test PASS, ABI struct check PASS (`PP=48, Frame=368, Ext=592, Synth=64, Shadow=256`), `22/22` unit tests OK, static Obj-C++ audit PASS.
 - [x] Handoff log `docs/agent_logs/2026-12-25_037_deepseek-v4.1-flash-free_planb_reliability_diagnostics.md`.
+
+### Prompt 038 — Plan B Review Fixes: Ring-Buffer SunDir Offset & MSL Atlas Sampler
+
+- [x] `runtime/Sources/MetalRTX/MetalRTX.mm`: restricted the 0x060 (`kPlanBFragOffLightDir1040`) sunDir offset to buffer lengths in `[1024, 1280]`; Bedrock's 4 MB ring buffer now correctly uses 0x050 (`kPlanBFragOffLightDir960`).
+- [x] `runtime/Sources/MetalRTX/MetalRTXShaders.h` (`planb_renderchunk_fs`): removed unused `sampler samp [[sampler(0)]]` parameter; defined `constexpr sampler atlasSamp(mag_filter::nearest, min_filter::nearest, mip_filter::linear, address::clamp_to_edge);` inside the function and sample `s_MatTexture.sample(atlasSamp, matUV)`. `s_LightMapTexture` is not sampled in this function.
+- [x] Verification PASS: C++17 classifier test (`PLANB_CLASSIFIER_TESTS_PASS`), ABI struct sizes (`PP=48, Frame=368, Ext=592, Synth=64, Shadow=256, PlanB=64`), studio tests `22/22 OK`, static surgical audit PASS, `git diff --check` clean.
+- [x] Handoff log `docs/agent_logs/2026-12-25_038_deepseek-v4.1-flash-free_planb_ring_offset_atlas_sampler.md`.
 
 ## Exact Next Step
 

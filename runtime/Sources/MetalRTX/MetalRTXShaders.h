@@ -1257,11 +1257,11 @@ fragment float4 planb_renderchunk_fs(
     PlanBRenderChunkOut in [[stage_in]],
     texture2d<float> s_LightMapTexture [[texture(0)]],
     texture2d<float> s_MatTexture [[texture(1)]],
-    sampler samp [[sampler(0)]],
     constant PlanBDrawUniforms &u [[buffer(0)]]
 ) {
+    constexpr sampler atlasSamp(mag_filter::nearest, min_filter::nearest, mip_filter::linear, address::clamp_to_edge);
     float2 matUV = in.v_texcoord0;
-    float4 matSample = s_MatTexture.sample(samp, matUV);
+    float4 matSample = s_MatTexture.sample(atlasSamp, matUV);
     if (u.isAlphaTest != 0u && matSample.a < u.alphaRef) {
         discard_fragment();
     }
