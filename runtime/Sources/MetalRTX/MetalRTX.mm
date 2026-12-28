@@ -131,6 +131,7 @@
 
 @property (nonatomic, strong) id spatialScaler;
 @property (nonatomic, assign) BOOL spatialScalerSupported;
+@property (nonatomic, copy) NSString *planBScalerStatus;
 @property (nonatomic, assign) BOOL spatialScalerChecked;
 @property (nonatomic, assign) NSUInteger scalerInputW;
 @property (nonatomic, assign) NSUInteger scalerInputH;
@@ -1565,7 +1566,7 @@ BOOL ensurePostProcessPipelines(id<MTLDevice> device, MTLPixelFormat outputColor
             res.probePSO ? @"OK" : @"NIL",
             res.depthProbePSO ? @"OK" : @"NIL",
             res.texDepthProbePSO ? @"OK" : @"NIL",
-            res.spatialScaler ? @"OK" : @"NIL"]);
+            res.spatialScaler ? @"OK" : @"pending-targets"]);
 
         if (addedToArchive && res.binaryArchive && archiveURL && g_ioQueue) {
             id<MTLBinaryArchive> arch = res.binaryArchive;
@@ -1611,7 +1612,8 @@ BOOL ensureOffscreenTextures(id<MTLDevice> device,
                              NSUInteger fullH,
                              MTLPixelFormat colorFormat,
                              MTLPixelFormat depthFormat,
-                             BOOL needMetalFX) {
+                             BOOL needMetalFX,
+                             BOOL standardPass = NO) {
     MRTXRenderResources *res = g_res;
     if (!res || !device) return NO;
 
@@ -1660,10 +1662,19 @@ BOOL ensureOffscreenTextures(id<MTLDevice> device,
               (unsigned long)fullW, (unsigned long)fullH);
     }
 
+    NSString *fxResult = nil;
+    if (standardPass && !needMetalFX) {
+        fxResult = (renderW == fullW && renderH == fullH) ? @"native-resolution" : @"disabled";
+    } else if (standardPass && !res.spatialScalerSupported) {
+        Class cls = NSClassFromString(@"MTLFXSpatialScalerDescriptor");
+        fxResult = !cls ? @"descriptor-class-unavailable"
+            : (![cls respondsToSelector:NSSelectorFromString(@"supportsDevice:")]
+                ? @"supportsDevice-unavailable" : @"supportsDevice-returned-NO");
+    }
     if (needMetalFX && res.spatialScalerSupported) {
 #if MRTX_HAS_METALFX_HEADERS
         if (@available(iOS 16.0, *)) {
-            if (!res.spatialScaler ||
+            if (!res.spatialScaler || !res.postOut ||
                 res.scalerInputW != renderW || res.scalerInputH != renderH ||
                 res.scalerOutputW != fullW || res.scalerOutputH != fullH ||
                 res.scalerFormat != colorFormat) {
@@ -1686,18 +1697,47 @@ BOOL ensureOffscreenTextures(id<MTLDevice> device,
                     if (scaler) {
                         MTLTextureUsage inUsage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | scaler.colorTextureUsage;
                         res.postOut = makePrivateTexture(device, renderW, renderH, colorFormat, inUsage, @"MRTX_PostOut");
+                        if (!res.postOut) fxResult = @"input-texture-allocation-failed";
+                        if (standardPass && res.postOut) {
+                            MTLTextureUsage usage = scaler.outputTextureUsage | MTLTextureUsageShaderRead;
+                            res.upscaleOut = makePrivateTexture(device, fullW, fullH, colorFormat, usage, @"MRTX_UpscaleOut");
+                            if (!res.upscaleOut) {
+                                fxResult = @"output-texture-allocation-failed";
+                                res.spatialScaler = nil;
+                                res.postOut = nil;
+                            }
+                        }
                         NSLog(@"[MetalRTX] Created MTLFXSpatialScaler %lux%lu -> %lux%lu",
                               (unsigned long)renderW, (unsigned long)renderH,
                               (unsigned long)fullW, (unsigned long)fullH);
+                    } else {
+                        fxResult = sd ? @"newSpatialScalerWithDevice-returned-nil" : @"descriptor-allocation-failed";
                     }
                 } @catch (NSException *ex) {
+                    fxResult = [NSString stringWithFormat:@"%@ %@", ex.name, ex.reason];
                     NSLog(@"[MetalRTX] MetalFX scaler creation failed, falling back to linear composite: %@", ex);
                     res.spatialScaler = nil;
                     res.postOut = nil;
                 }
             }
+        } else {
+            fxResult = @"requires-iOS16";
         }
+#else
+        fxResult = @"built-without-MetalFX-headers";
 #endif
+    }
+
+    if (standardPass) {
+        NSString *status = fxResult ?: @"ready";
+        if (needRebuild || ![res.planBScalerStatus isEqualToString:status]) {
+            res.planBScalerStatus = status;
+            MRTXFullReportAppend([NSString stringWithFormat:
+                @"[PLANB_METALFX] metalFXScaler=%@ result=%@ device=%@ requested=%d supported=%d input=%lux%lu output=%lux%lu format=%@ (%lu) mode=perceptual\n",
+                fxResult ? @"inactive" : @"OK", status, device.name, needMetalFX ? 1 : 0,
+                res.spatialScalerSupported ? 1 : 0, (unsigned long)renderW, (unsigned long)renderH,
+                (unsigned long)fullW, (unsigned long)fullH, pixelFormatName(colorFormat), (unsigned long)colorFormat]);
+        }
     }
 
     return (res.worldColor && res.worldDepth && res.opaqueDepthTex && res.gbufNormalWaterTex &&
@@ -3174,6 +3214,7 @@ static void makeOrthoShadowMatrices(const float sunWorld[3], metalrtx::MRTXShado
 
 void populateFrameAndExtendedUniforms(const ActiveWorldFrame &frame,
                                       MRTXRenderResources *res,
+                                      MRTXCompiledPack *planBPack,
                                       metalrtx::MRTXFrameUniforms &fu,
                                       metalrtx::MRTXExtendedUniforms &eu,
                                       metalrtx::MRTXShadowUniforms *outShadowU) {
@@ -3219,7 +3260,13 @@ void populateFrameAndExtendedUniforms(const ActiveWorldFrame &frame,
         std::memcpy(projInv, frame.liveInvViewProj, sizeof(projInv));
     } else {
         constexpr float kFovY70Rad = 70.0f * (3.14159265358979323846f / 180.0f);
-        makePerspectiveMatrix4x4(kFovY70Rad, aspect, 0.05f, 256.0f, frame.isDepthReversed, proj);
+        if (planBPack) {
+            float metal[16];
+            makePerspectiveMatrix4x4(kFovY70Rad, aspect, nearZ, farZ, frame.isDepthReversed, metal);
+            planBConvertMetalProjToGL(metal, proj);
+        } else {
+            makePerspectiveMatrix4x4(kFovY70Rad, aspect, 0.05f, 256.0f, frame.isDepthReversed, proj);
+        }
         if (!invertMatrix4x4(proj, projInv)) setIdentity4x4(projInv);
     }
 
@@ -3299,7 +3346,7 @@ void populateFrameAndExtendedUniforms(const ActiveWorldFrame &frame,
         thunder = env.thunderStrength;
 
         // Daylight-aware eyeBrightness target (overridden by live VV exposure sampler when available).
-        float sunAngleTmp = static_cast<float>(std::fmod(worldTime / 24000.0, 1.0));
+        float sunAngleTmp = planBPack ? planBSunAngle(worldTime) : static_cast<float>(std::fmod(worldTime / 24000.0, 1.0));
         float dayFactorTmp = std::clamp(std::sin(sunAngleTmp * 6.2831853f) * 1.8f + 0.35f, 0.0f, 1.0f);
         float targetSkyLight = (frame.vvActive && frame.hasLiveEyeBrightness)
             ? std::clamp(frame.liveEyeSky, 0.0f, 240.0f)
@@ -3328,9 +3375,10 @@ void populateFrameAndExtendedUniforms(const ActiveWorldFrame &frame,
     }
 
     // 3. Physically consistent celestial vectors & sky/fog palette.
-    const float sunAngle = static_cast<float>(std::fmod(worldTime / 24000.0, 1.0));
+    const float sunAngle = planBPack ? planBSunAngle(worldTime) : static_cast<float>(std::fmod(worldTime / 24000.0, 1.0));
     const float theta = sunAngle * 6.28318530718f;
     float sunWorld[3] = { std::cos(theta), std::sin(theta), 0.28f };
+    if (planBPack) planBSunWorld(sunAngle, planBPack.sunPathRotation, sunWorld);
     if (frame.vvActive && frame.hasLiveShadowDir && frame.settings.timeOverride == 0) {
         sunWorld[0] = frame.liveShadowDir[0];
         sunWorld[1] = frame.liveShadowDir[1];
@@ -3901,7 +3949,8 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
     metalrtx::MRTXFrameUniforms fu{};
     metalrtx::MRTXExtendedUniforms eu{};
     metalrtx::MRTXShadowUniforms shu{};
-    populateFrameAndExtendedUniforms(frame, res, fu, eu, &shu);
+    MRTXCompiledPack *planBPack = (!frame.vvActive && pack.isUniversalPack) ? pack : nil;
+    populateFrameAndExtendedUniforms(frame, res, planBPack, fu, eu, &shu);
 
     const BOOL useVVBridge = (frame.vvActive && res.vvGbufBridgePSO != nil &&
                               res.vvGbufC0 != nil && res.vvGbufC1 != nil &&
@@ -3971,10 +4020,44 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
         }
         uint32_t univTerrainCount = 0;
         uint32_t univWaterCount = 0;
+        // Java gtexture supplies encoded texels. An sRGB Metal sampler would decode
+        // them before the pack's material code. Keep Bedrock's texture unchanged.
+        id<MTLTexture> sourceAtlas = nil;
+        id<MTLTexture> packAtlas = nil;
+        MTLPixelFormat firstOpaqueFormat = MTLPixelFormatInvalid;
+        for (PlanBRecordedDraw &d : planBDraws) {
+            if (!d.tex1) continue;
+            if (d.tex1 != sourceAtlas) {
+                sourceAtlas = d.tex1;
+                packAtlas = sourceAtlas;
+                MTLPixelFormat fmt = sourceAtlas.pixelFormat;
+                if (fmt == MTLPixelFormatRGBA8Unorm_sRGB || fmt == MTLPixelFormatBGRA8Unorm_sRGB) {
+                    MTLPixelFormat raw = fmt == MTLPixelFormatRGBA8Unorm_sRGB
+                        ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatBGRA8Unorm;
+                    packAtlas = [sourceAtlas newTextureViewWithPixelFormat:raw] ?: sourceAtlas;
+                }
+            }
+            if (d.passKind == 0u && firstOpaqueFormat == MTLPixelFormatInvalid)
+                firstOpaqueFormat = sourceAtlas.pixelFormat;
+            d.tex1 = packAtlas;
+        }
         if (runProbe) {
+            bool loggedOpaque = false;
             for (const PlanBRecordedDraw &d : planBDraws) {
                 if (!d.vb0 || !d.vb1 || !d.indexBuffer || !d.tex1 || d.indexCount == 0) continue;
                 if (d.passKind == 1u) ++snapUnivCutout;
+                if (!loggedOpaque && d.passKind == 0u) {
+                    loggedOpaque = true;
+                    float sunUp = 0.0f;
+                    for (int i = 0; i < 3; ++i) sunUp += eu.sunPosition[i] * eu.upPosition[i] * 0.0001f;
+                    MRTXFullReportAppend([NSString stringWithFormat:
+                        @"[PLANB_INPUTS] frame=%u sunPath=%.2f sunDotUp=%.4f atlas=%lu->%lu lightmap=%@ (%lux%lu) worldReverse=%d near=%.6f far=%.2f\n",
+                        fu.frameIndex, pack.sunPathRotation, sunUp,
+                        (unsigned long)firstOpaqueFormat, (unsigned long)d.tex1.pixelFormat,
+                        d.tex0 ? pixelFormatName(d.tex0.pixelFormat) : @"missing",
+                        (unsigned long)d.tex0.width, (unsigned long)d.tex0.height,
+                        frame.isDepthReversed ? 1 : 0, eu.nearPlane, eu.farPlane]);
+                }
             }
         }
         didUniversalReplay = encodeUniversalGBufferReplay(cmdBuf, pack, fu, eu, shu,
@@ -3982,6 +4065,11 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                                                           &univWrittenMask,
                                                           &univTerrainCount, &univWaterCount,
                                                           &planBDepthSynced);
+        if (frame.isDepthReversed && !planBDepthSynced) {
+            // Never feed native reversed depth to a forward-Z Java projection.
+            if (runProbe) MRTXFullReportAppend(@"[PLANB_DEPTH] reversed-Z replay unavailable, using native scene\n");
+            return NO;
+        }
         snapUnivTerrain = univTerrainCount;
         snapUnivWater = univWaterCount;
         planBDraws.clear();
@@ -4233,7 +4321,12 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
             metalrtx::PostProcessUniforms dbgU{};
             dbgU.exposure = static_cast<float>(gbufDbgMode);
             dbgU.vibrance = (dbgColorTex != nil) ? 1.0f : 0.0f;
-            dbgU.isDepthReversed = frame.isDepthReversed ? 1.0f : 0.0f;
+            dbgU.isDepthReversed = (frame.isDepthReversed && !(didUniversalReplay && planBDepthSynced)) ? 1.0f : 0.0f;
+            if (didUniversalReplay) {
+                // Mode 5 reuses two inactive PP lanes for the live GL depth coefficients.
+                dbgU.fogIntensity = eu.gbufferProjection[10];
+                dbgU.vignetteSharpen = eu.gbufferProjection[14];
+            }
             dbgU.nearPlane = eu.nearPlane;
             dbgU.farPlane = eu.farPlane;
             id<MTLTexture> dbgTarget = useMetalFX ? res.postOut : realDrawableColor;
@@ -4288,6 +4381,16 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
         }
     }
 
+    if (didUniversalReplay) {
+        // Geometry has already rasterized Y-up. Only fullscreen passes consume top-left UVs.
+        planBPostProjection(eu.gbufferProjection, eu.gbufferProjectionInverse, eu.gbufferPreviousProjection);
+        std::memcpy(fu.viewProj, eu.gbufferProjection, sizeof(fu.viewProj));
+        std::memcpy(fu.invViewProj, eu.gbufferProjectionInverse, sizeof(fu.invViewProj));
+        if (planBDepthSynced) {
+            fu.isReversedZ = 0.0f;
+            probeDepthTex = res.planBSyncedDepthTex;
+        }
+    }
     NSMutableDictionary<NSString *, id<MTLTexture>> *outputs = [NSMutableDictionary dictionary];
     SEL encSel = @selector(renderCommandEncoderWithDescriptor:);
     IMP origEncImp = getOrigImp(cmdBuf, encSel);
@@ -6091,6 +6194,8 @@ BOOL encodePlanBGBufferReplay(id<MTLCommandBuffer> cmdBuf,
             [enc setCullMode:MTLCullModeNone];
             [enc setFragmentTexture:res.planBDepthTex atIndex:0];
             [enc setFragmentTexture:res.worldDepth atIndex:1];
+            const float keepNativeDepth = 0.0f;
+            [enc setFragmentBytes:&keepNativeDepth length:sizeof(float) atIndex:0];
             if (res.nearestSampler) [enc setFragmentSamplerState:res.nearestSampler atIndex:1];
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [enc endEncoding];
@@ -6180,9 +6285,15 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
     MRTXCompiledPass *waterPass = (pack.gbuffersWaterPass && pack.gbuffersWaterPass.pipelineState)
         ? pack.gbuffersWaterPass : terrainPass;
 
+    constexpr NSUInteger kRenderChunkGlobalBytes = 0x3e0;
     uint32_t opCount = 0, atCount = 0, trCount = 0;
     for (const PlanBRecordedDraw &d : draws) {
         if (!d.vb0 || !d.vb1 || !d.indexBuffer || !d.tex1 || d.indexCount == 0) continue;
+        // The legacy ftransform path reads the Metal MVP directly. Validate the
+        // complete RenderChunk block before issuing any reversed-Z replay work.
+        if (fu.isReversedZ > 0.5f &&
+            (d.vb0.storageMode == MTLStorageModePrivate || d.vb0Offset > d.vb0.length ||
+             d.vb0.length - d.vb0Offset < kRenderChunkGlobalBytes || !d.vb0.contents)) return NO;
         if (d.passKind == 2u) ++trCount;
         else if (d.passKind == 1u) ++atCount;
         else ++opCount;
@@ -6227,6 +6338,12 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
             continue;
         }
         MTLClearColor cc = [pack colortexClearColorAtSlot:i];
+        // Iris defaults apply only when the pack omitted colortexNClearColor.
+        // Explicit black remains distinct from an absent directive.
+        if ((pack.explicitClearColorMask & bit) == 0) {
+            if (i == 0) cc = MTLClearColorMake(eu.fogColor[0], eu.fogColor[1], eu.fogColor[2], 1.0);
+            if (i == 1) cc = MTLClearColorMake(1.0, 1.0, 1.0, 1.0);
+        }
         encodeClearColorTexture(cmdBuf, ctA, cc.red, cc.green, cc.blue, cc.alpha,
                                 [NSString stringWithFormat:@"MRTX_UnivClear_C%d", i]);
         if (isPersistent) {
@@ -6367,7 +6484,15 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
                 [enc setFrontFacingWinding:d.frontFacingWinding];
                 curWinding = d.frontFacingWinding;
             }
-            if (d.vb0 != curVB0) {
+            if (fu.isReversedZ > 0.5f) {
+                // z' = w - z for native ftransform. Explicit GL matrix paths
+                // already use the forward projection and never read this MVP.
+                float globals[kRenderChunkGlobalBytes / sizeof(float)];
+                std::memcpy(globals, static_cast<const uint8_t *>(d.vb0.contents) + d.vb0Offset, sizeof(globals));
+                float *mvp = globals + kPlanBVertOffMVP / sizeof(float);
+                for (int c = 0; c < 16; c += 4) mvp[c + 2] = mvp[c + 3] - mvp[c + 2];
+                [enc setVertexBytes:globals length:sizeof(globals) atIndex:0];
+            } else if (d.vb0 != curVB0) {
                 [enc setVertexBuffer:d.vb0 offset:d.vb0Offset atIndex:0];
                 curVB0 = d.vb0;
                 curVB0Off = d.vb0Offset;
@@ -6537,7 +6662,7 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
         }
     }
 
-    // Step E: Merge min(planBDepth, worldDepth) into planBSyncedDepthTex (depthtex0, depth2d<float>).
+    // Step E: Replay is forward-Z. Normalize only the native depth before taking the minimum.
     if (res.planBSyncedDepthTex && res.planBDepthMergePSO && res.planBDepthMergeState) {
         MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
         rpd.colorAttachments[0].texture = nil;
@@ -6556,6 +6681,7 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
             [enc setCullMode:MTLCullModeNone];
             [enc setFragmentTexture:res.planBDepthTex atIndex:0];
             [enc setFragmentTexture:res.worldDepth atIndex:1];
+            [enc setFragmentBytes:&fu.isReversedZ length:sizeof(float) atIndex:0];
             if (res.nearestSampler) [enc setFragmentSamplerState:res.nearestSampler atIndex:1];
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [enc endEncoding];
@@ -9089,6 +9215,7 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
                         finishedFrame.hasLiveNearFar = true;
                         finishedFrame.liveNearPlane = planBCam.mats.nearPlane;
                         finishedFrame.liveFarPlane = planBCam.mats.farPlane;
+                        finishedFrame.isDepthReversed = planBCam.mats.reversedZ;
                         finishedFrame.projFovDeg = planBCam.mats.fovDeg;
                         finishedFrame.projOffset = static_cast<uint32_t>(kPlanBVertOffMVP);
                         std::snprintf(finishedFrame.projSrc, sizeof(finishedFrame.projSrc), "planB");
@@ -9132,7 +9259,7 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
                     BOOL wantScale = (rw < fw || rh < fh);
                     BOOL wantFX = (wantScale && settings.useMetalFXSpatial);
                     if (ensureOffscreenTextures(cmdBuf.device, rw, rh, fw, fh,
-                                                colorTex.pixelFormat, depthTex.pixelFormat, wantFX)) {
+                                                colorTex.pixelFormat, depthTex.pixelFormat, wantFX, YES)) {
                         [[MRTXPackManager shared] ensureDeviceInitialized:cmdBuf.device];
                         wf.inWorld = true;
                         wf.isScaledDown = wantScale;

@@ -25,7 +25,36 @@ struct PlanBCameraMatrices {
     float nearPlane = 0.025f;
     float farPlane = 512.0f;
     float fovDeg = 70.0f;
+    bool reversedZ = false;
 };
+
+// Java celestial time eases the two halves of the day around solar noon.
+static inline float planBSunAngle(float ticks) {
+    float phase = ticks / 24000.0f - 0.25f;
+    phase -= std::floor(phase);
+    const float eased = 0.5f - 0.5f * std::cos(phase * 3.14159265359f);
+    const float angle = (2.0f * phase + eased) / 3.0f + 0.25f;
+    return angle - std::floor(angle);
+}
+
+static inline void planBSunWorld(float angle, float rotationDegrees, float out[3]) {
+    const float theta = angle * 6.28318530718f;
+    const float tilt = rotationDegrees * 0.01745329252f;
+    const float elevation = std::sin(theta);
+    out[0] = std::cos(theta);
+    out[1] = elevation * std::cos(tilt);
+    out[2] = -elevation * std::sin(tilt);
+}
+
+// Metal's fullscreen UV and fragment coordinates increase down the screen.
+// P' = diag(1,-1,1,1) P, inverse(P') = inverse(P) diag(1,-1,1,1).
+static inline void planBPostProjection(float p[16], float inv[16], float previous[16]) {
+    for (int i = 0; i < 4; ++i) {
+        p[4*i + 1] = -p[4*i + 1];
+        previous[4*i + 1] = -previous[4*i + 1];
+        inv[4 + i] = -inv[4 + i];
+    }
+}
 
 static inline bool planBIsFinite16(const float m[16]) {
     if (!m) return false;
@@ -159,9 +188,9 @@ static inline void planBExtractNearFarFromGLProj(const float projGL[16],
     }
 
     const float farDenom = g10 - g11;
-    if (std::fabs(farDenom) > 1e-5f) {
+    if (std::fabs(farDenom) > 1e-6f) {
         const float fRec = (sign * g14) / farDenom;
-        if (std::isfinite(fRec) && fRec >= outNear + 1.0f && fRec <= 2048.0f) {
+        if (std::isfinite(fRec) && fRec >= outNear + 1.0f) {
             outFar = fRec;
         }
     }
@@ -278,6 +307,7 @@ static inline bool planBExtractLiveCamera(const float *vertBuf0Floats,
     std::memcpy(out.projInv, projInv, sizeof(out.projInv));
     out.nearPlane = nearZ;
     out.farPlane = farZ;
+    out.reversedZ = std::fabs(pMetal[10]) < 0.05f && pMetal[14] > 0.0f;
     out.fovDeg = fovDeg;
     return true;
 }

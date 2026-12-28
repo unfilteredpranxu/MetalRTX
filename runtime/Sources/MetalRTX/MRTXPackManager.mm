@@ -2280,6 +2280,7 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
 
                 MTLPixelFormat packColortexFormats[16];
                 MTLClearColor packColortexClearColors[16];
+                uint16_t explicitClearColorMask = 0;
                 for (int i = 0; i < 16; ++i) {
                     packColortexFormats[i] = MTLPixelFormatRGBA16Float;
                     packColortexClearColors[i] = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
@@ -2311,6 +2312,7 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                             NSInteger ci = parseColortexIndex(k);
                             if (ci >= 0 && ci < 16) {
                                 parseClearColorValue(ccDict[k], &packColortexClearColors[ci]);
+                                explicitClearColorMask |= static_cast<uint16_t>(1u << ci);
                             }
                         }
                     }
@@ -2982,6 +2984,7 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                 compiled.info = info;
                 compiled.formatVersion = info.formatVersion;
                 compiled.isUniversalPack = isUniversalPack;
+                compiled.explicitClearColorMask = explicitClearColorMask;
                 compiled.passes = compiledPasses;
                 compiled.geometryPasses = compiledGeometryPasses;
                 for (int i = 0; i < 16; ++i) {

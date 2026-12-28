@@ -995,13 +995,17 @@ fragment float4 mrtx_gbuf_debug_view_frag(
     float2 uvC = clamp(in.uv, 0.0, 1.0);
     if (mode == 5) {
         float dRaw = clamp(normalizeDepth(worldDepth.sample(nearSamp, uvC), u.isDepthReversed), 0.0, 1.0);
-        if (dRaw >= 0.99999) {
+        if (dRaw >= 1.0) {
             return float4(1.0, 1.0, 1.0, 1.0);
         }
         float nearP = max(u.nearPlane, 0.001);
         float farP = max(u.farPlane, nearP + 0.1);
-        float zLin = linearizeDepth(dRaw, nearP, farP);
-        float vis = clamp((zLin - nearP) / max(farP - nearP, 1e-4), 0.0, 1.0);
+        // For RH perspective, -view.z = P[3][2] / (ndc.z + P[2][2]).
+        // This also handles an infinite far plane. Compress only the display value.
+        float zLin = u.vignetteSharpen < 0.0
+            ? -u.vignetteSharpen / max((1.0 - dRaw) * 2.0 - (1.0 + u.fogIntensity), 1e-8)
+            : linearizeDepth(dRaw, nearP, farP);
+        float vis = saturate(log2(1.0 + max(zLin - nearP, 0.0)) / log2(1.0 + farP - nearP));
         return float4(vis, vis, vis, 1.0);
     }
     if (u.vibrance <= 0.5) {
@@ -1036,10 +1040,11 @@ fragment PlanBDepthMergeOut mrtx_planb_depth_hw_merge_fs(
     FullscreenOut in [[stage_in]],
     depth2d<float> planBDepthTex [[texture(0)]],
     depth2d<float> worldDepthTex [[texture(1)]],
+    constant float &reverseWorld [[buffer(0)]],
     sampler depthSamp [[sampler(1)]]
 ) {
     float dPlanB = planBDepthTex.sample(depthSamp, in.uv);
-    float dWorld = worldDepthTex.sample(depthSamp, in.uv);
+    float dWorld = normalizeDepth(worldDepthTex.sample(depthSamp, in.uv), reverseWorld);
     PlanBDepthMergeOut out;
     out.depth = min(dPlanB, dWorld);
     return out;

@@ -702,9 +702,16 @@
 - [x] Verified `git diff --check` and ObjC++ brace/paren/bracket balance on `MetalRTX.mm`.
 - [x] Handoff log `docs/agent_logs/2026-12-25_057_gemini-helium-medium_fix_metalrtx_ci_decls.md`.
 
+### Prompt 058 — Gate 2 Standard Plan B corrections, pending device validation
+
+- Updated solar timing, manifest sun-path rotation, default C0/C1 clears and fullscreen ray reconstruction. Kept the pack's real output counts and added an opaque atlas and lighting probe.
+- Kept the live OpenGL projection conversion, aligned fallback and reversed-Z replay with it, and switched Linear Depth to a logarithmic display of reconstructed distance.
+- Moved the meaningful MetalFX status to the Standard target allocation stage. Native resolution and disabled scaling are explicit states.
+- [Gate 2 implementation and remaining A16 checks](docs/agent_logs/2026-12-28_058_gate2_planb.md). No pack regeneration required.
+
 ## Exact Next Step
 
 **Gate 2 — Verify Depth Reconstruction + Clean BSL Daylight:**
-1. Pull macOS CI build of `MetalRTX.dylib` from `universal-gbuffers`, sideload local `.ipa` + re-converted `BSL_v10.1.10_universal.mclpack` via LocalSend → LiveContainer.
+1. Build the updated `MetalRTX.dylib` with manual macOS CI on `universal-gbuffers` and transfer it via LocalSend to LiveContainer Tweaks with the existing universal pack.
 2. Toggle `GBuf Debug` on-device (`C0 Albedo`, `C1 Lightmap`, `C2 Normals`, `C3 Material`, `Linear Depth`) to verify BSL's forward-lit `C0` terrain and `depthtex0` linear depth range/Z-convention, then verify clean BSL daylight rendering.
 3. Re-sweep `MakeUp`, `Complementary`, and `SEUS` to pick up the `output_targets` reconciliation fix, then proceed to M6 (`gbuffers_entities` / `gbuffers_skybasic` / `gbuffers_clouds` / `shadow` replay).

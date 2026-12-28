@@ -130,6 +130,7 @@ void MRTXFullReportError(NSString *source, NSString *message);
 @property (nonatomic, strong) MRTXPackInfo *info;
 @property (nonatomic, assign) NSInteger formatVersion;
 @property (nonatomic, assign) BOOL isUniversalPack;
+@property (nonatomic, assign) uint16_t explicitClearColorMask;
 @property (nonatomic, assign) BOOL hasCompiledGBuffers;
 @property (nonatomic, strong) NSArray<MRTXCompiledPass *> *passes;          // fullscreen passes only (deferred*/composite*/final)
 @property (nonatomic, strong) NSArray<MRTXCompiledPass *> *geometryPasses;  // compiled shadow + gbuffers_* passes

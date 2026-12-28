@@ -80,6 +80,41 @@ static void writeBuf(float buf[kPlanBVertMinFloats],
 }
 
 int main() {
+    assert(std::fabs(planBSunAngle(6000.f) - 0.25f) < 1e-6f);
+    assert(std::fabs(planBSunAngle(18000.f) - 0.75f) < 1e-6f);
+    assert(std::fabs(planBSunAngle(12785.f) - 0.5f) < 0.001f);
+    float noon[3];
+    planBSunWorld(0.25f, 0.f, noon);
+    assert(std::fabs(noon[0]) < 1e-6f && noon[1] > 0.9999f && noon[2] == 0.f);
+    planBSunWorld(0.25f, 30.f, noon);
+    assert(std::fabs(noon[1] - 0.8660254f) < 1e-5f && std::fabs(noon[2] + 0.5f) < 1e-5f);
+
+    // Captured near and finite far, with both native depth conventions.
+    for (bool reversed : { false, true }) {
+        float metal[16] = {};
+        metal[0] = 0.393f;
+        metal[5] = 0.566f;
+        metal[10] = reversed ? 0.000010f : -1.000010f;
+        metal[11] = -1.0f;
+        metal[14] = reversed ? 0.025000248f : -0.025000248f;
+        float gl[16], inverse[16], previous[16];
+        planBConvertMetalProjToGL(metal, gl);
+        float n, f;
+        planBExtractNearFarFromGLProj(gl, n, f);
+        assert(std::fabs(n - 0.025f) < 1e-6f && f > 2400.f && f < 2600.f);
+        assert(planBInvertMat4(gl, inverse));
+        std::memcpy(previous, gl, sizeof(gl));
+        planBPostProjection(gl, inverse, previous);
+        assert(gl[5] < 0 && previous[5] == gl[5] && -inverse[5] > 0);
+        assert(std::fabs(gl[5] * inverse[5] - 1.f) < 1e-6f);
+        for (float distance : { 0.025f, 1.f, 16.f, 128.f }) {
+            float nativeDepth = metal[14] / distance - metal[10];
+            float ndc = 2.f * (reversed ? 1.f - nativeDepth : nativeDepth) - 1.f;
+            float recovered = 1.f / (inverse[11] * ndc + inverse[15]);
+            assert(std::fabs(recovered / distance - 1.f) < 0.001f);
+        }
+    }
+
     // 1. Exact 4x4 matrix inverse:
     //    - Double-precision inverse with large translation (789.0) holds to < 1e-12.
     //    - Float32 inverse round-trip holds to < 1e-5f for both M*inv(M) and inv(M)*M.
