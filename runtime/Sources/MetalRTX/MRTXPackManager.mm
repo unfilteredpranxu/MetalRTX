@@ -59,7 +59,7 @@
         }
         _colortexClearMask = 0xFFFFu;
         _geometryPasses = @[];
-        _shadowResolution = 1024;
+        _shadowResolution = 2048;
         _shadowDistance = 128.0f;
         _sunPathRotation = 0.0f;
     }
@@ -1003,6 +1003,7 @@ static void writePackErrorLog(NSString *packId, NSString *msg) {
                          stringByReplacingOccurrencesOfString:@"\r" withString:@" "];
     if (oneLine.length > 220) oneLine = [oneLine substringToIndex:220];
     MRTXFullReportError([NSString stringWithFormat:@"pack:%@", packId ?: @"?"], safeMsg);
+    MRTXSessionLogAppend([NSString stringWithFormat:@"[PACK_ERROR %@] %@", packId ?: @"?", safeMsg]);
     MRTXPackManagerLogDebug([NSString stringWithFormat:@"pack_compile_error id=%@ err=%@", packId ?: @"?", oneLine]);
 }
 
@@ -1212,6 +1213,24 @@ static NSInteger parseColortexIndex(NSString *name) {
 
 // Explicit false needs a separate bit. An empty list of forced flips still
 // means the default swap for each attachment written by a fullscreen pass.
+// Studio records inputs before SPIR-V optimization. Preserve the hardware
+// indices but drop unused slots, including aliases of the render target.
+static NSArray<NSString *> *liveTextureInputs(NSArray<NSString *> *names, NSString *msl, NSString *entry) {
+    if (!names.count || !msl.length || !entry.length) return names;
+    NSRange fn = [msl rangeOfString:[entry stringByAppendingString:@"("]];
+    if (fn.location == NSNotFound) return names;
+    NSRange body = [msl rangeOfString:@"{" options:0 range:NSMakeRange(NSMaxRange(fn), msl.length - NSMaxRange(fn))];
+    if (body.location == NSNotFound) return names;
+    NSString *signature = [msl substringWithRange:NSMakeRange(fn.location, body.location - fn.location)];
+    if ([signature containsString:@"[[id("] || [signature containsString:@"[[texture ("]) return names;
+    NSMutableArray<NSString *> *live = [names mutableCopy];
+    for (NSUInteger i = 0; i < names.count; ++i) {
+        if (![signature containsString:[NSString stringWithFormat:@"[[texture(%lu)]]", (unsigned long)i]])
+            live[i] = @"";
+    }
+    return live;
+}
+
 static void readFlipOverrides(NSString *properties, NSString *program, NSDictionary *overrides,
                               uint32_t &force, uint32_t &disable) {
     NSString *prefix = [NSString stringWithFormat:@"flip.%@.", program.lowercaseString];
@@ -2303,7 +2322,8 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                     packColortexFormats[i] = isUniversalPack ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatRGBA16Float;
                     packColortexClearColors[i] = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
                 }
-                NSUInteger shadowResolution = 1024;
+                NSUInteger shadowResolution = 2048;
+                BOOL cameraRelativeShadow = NO;
                 float shadowDistance = 128.0f;
                 float sunPathRotation = 0.0f;
                 BOOL shadowHWFilter0 = NO;
@@ -2347,6 +2367,8 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                     NSDictionary *shDict = [manifest[@"shadow"] isKindOfClass:[NSDictionary class]]
                         ? manifest[@"shadow"] : nil;
                     if (shDict) {
+                        cameraRelativeShadow = [shDict[@"camera_relative"] respondsToSelector:@selector(boolValue)] &&
+                                               [shDict[@"camera_relative"] boolValue];
                         if ([shDict[@"resolution"] respondsToSelector:@selector(unsignedIntegerValue)]) {
                             NSUInteger r = [shDict[@"resolution"] unsignedIntegerValue];
                             if (r > 0) shadowResolution = r;
@@ -2426,13 +2448,38 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                 }
                 scanClearDirectives(propsText);
                 NSMutableArray<NSString *> *compileErrors = [NSMutableArray array];
+                // Older Studio versions packaged a partial manifest on GLSL
+                // failure. Missing programs never reach Metal PSO creation.
+                if (isUniversalPack) {
+                    NSData *reportData = [NSData dataWithContentsOfFile:[packDir stringByAppendingPathComponent:@"conversion_report.json"]];
+                    id report = reportData ? [NSJSONSerialization JSONObjectWithData:reportData options:0 error:nil] : nil;
+                    id entries = [report isKindOfClass:NSDictionary.class] ? report[@"passes"] : nil;
+                    if ([entries isKindOfClass:NSArray.class]) {
+                        for (id entry in entries) {
+                            if (![entry isKindOfClass:NSDictionary.class]) continue;
+                            NSString *status = entry[@"status"];
+                            if (![status isKindOfClass:NSString.class] || [status isEqualToString:@"converted"]) continue;
+                            NSString *reason = [entry[@"error"] isKindOfClass:NSString.class] ? entry[@"error"] : entry[@"reason"];
+                            NSString *msg = [NSString stringWithFormat:@"[STUDIO %@] %@ [%@] %@",
+                                info.packId, entry[@"name"], status, reason ?: @"no reason in conversion report"];
+                            if ([status isEqualToString:@"failed"]) {
+                                [compileErrors addObject:msg];
+                                writePackErrorLog(info.packId, msg);
+                            } else MRTXSessionLogAppend(msg);
+                        }
+                    }
+                }
                 NSMutableArray<MRTXCompiledPass *> *compiledPasses = [NSMutableArray arrayWithCapacity:rawPasses.count];
                 NSMutableArray<MRTXCompiledPass *> *compiledGeometryPasses = [NSMutableArray array];
                 MTLVertexDescriptor *renderChunkVD = isUniversalPack ? makeRenderChunkVertexDescriptor() : nil;
                 uint32_t geomWrittenMask = 0;
 
                 for (id pObj in rawPasses) {
-                    if (![pObj isKindOfClass:[NSDictionary class]]) continue;
+                    if (![pObj isKindOfClass:[NSDictionary class]]) {
+                        writePackErrorLog(info.packId, @"Invalid program entry in manifest (expected dictionary)");
+                        ++skippedPassCount;
+                        continue;
+                    }
                     NSDictionary *pdDict = (NSDictionary *)pObj;
                     NSString *passName = [pdDict[@"name"] isKindOfClass:[NSString class]] ? pdDict[@"name"] : @"pass";
                     NSString *shaderFile = [pdDict[@"shader_file"] isKindOfClass:[NSString class]] ? pdDict[@"shader_file"] : @"shaders.metal";
@@ -2498,6 +2545,10 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
 
                     id<MTLLibrary> lib = libraries[shaderFile];
                     if (!lib) {
+                        NSString *msg = [NSString stringWithFormat:@"Program %@ skipped: %@ library unavailable (see shader load error)",
+                                         passName, shaderFile];
+                        [compileErrors addObject:msg];
+                        writePackErrorLog(info.packId, msg);
                         skippedPassCount++;
                         continue;
                     }
@@ -2700,6 +2751,10 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                     // Track referenced colortex0..15 slots for lazy ping-pong allocation.
                     // Keep geometry writes in geomWrittenMask until M5 wires replay so seedColorMask stays safe.
                     uint32_t passReads = 0, passWrites = 0;
+                    if (isUniversalPack && [srcText containsString:@"_mrtx_tex_"]) {
+                        inNames = liveTextureInputs(inNames, srcText, fragName);
+                        if (isGeomStage) vertInputs = liveTextureInputs(vertInputs, srcText, vertName);
+                    }
                     BOOL readsDepth0 = NO;
                     NSArray<NSString *> *allInputs = vertInputs.count ? [inNames arrayByAddingObjectsFromArray:vertInputs] : inNames;
                     for (NSString *inName in allInputs) {
@@ -2707,9 +2762,9 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                         const auto depth = planb::depthSource(input.UTF8String ?: "", planb::Stage::Composite);
                         if (depth == planb::DepthSource::Synced) readsDepth0 = YES;
                         if (depth == planb::DepthSource::Opaque || [input hasPrefix:@"dhdepthtex"]) usesOpaqueDepth = YES;
-                        if ([input hasPrefix:@"shadowtex"] || [input isEqualToString:@"shadow"] || [input isEqualToString:@"watershadow"])
-                            usesShadowDepth = YES;
-                        if ([input hasPrefix:@"shadowcolor"] || [input isEqualToString:@"watershadowcolor"]) usesShadowColor = YES;
+                        const auto shadow = planb::shadowInput(input.UTF8String ?: "");
+                        if (shadow == planb::ShadowInput::Depth) usesShadowDepth = YES;
+                        if (shadow == planb::ShadowInput::Color) usesShadowColor = YES;
                         NSInteger ci = parseColortexIndex(inName);
                         if (ci >= 0 && ci < 16) {
                             uint32_t bit = (1u << (uint32_t)ci);
@@ -2890,10 +2945,12 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                                             (unsigned long)mrtSlots.count,
                                             fmtLogNames.count ? [fmtLogNames componentsJoinedByString:@", "] : @"depth_only"]);
                                     } else {
+                                        ++skippedPassCount;
                                         writePackErrorLog(info.packId, [NSString stringWithFormat:@"Cutout PSO error for gbuffers_terrain: %@",
                                                                         cutPsoErr.localizedDescription ?: @"unknown"]);
                                     }
                                 } else {
+                                    ++skippedPassCount;
                                     writePackErrorLog(info.packId, [NSString stringWithFormat:@"Cutout fn error for gbuffers_terrain: %@",
                                                                     cutFnErr.localizedDescription ?: @"unknown"]);
                                 }
@@ -2981,6 +3038,7 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                         if (fb) lutTexMap[lut.samplerName] = fb;
                         BOOL isBuiltinMC = [lut.path hasPrefix:@"minecraft:"];
                         NSString *statusTag = isBuiltinMC ? @"BUILTIN_FALLBACK" : (fileExists ? @"DECODE_FAILED" : @"MISSING");
+                        MRTXSessionLogAppend([NSString stringWithFormat:@"[LUT_FALLBACK %@] %@ %@ at %@", info.packId, lut.samplerName, statusTag, resolvedPath]);
                         [lutLogLines addObject:[NSString stringWithFormat:@"    - %@ (%@): %@ at %@",
                                                 lut.samplerName, lut.dimension ?: @"2d",
                                                 statusTag, resolvedPath]];
@@ -3006,7 +3064,7 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                     }
                 }
                 uint32_t autoFeedbackMask = (seedColorMask & writtenSoFarMask) & ~contractMask;
-                uint32_t persistentColortexMask = hasTerrain
+                uint32_t persistentColortexMask = isUniversalPack
                     ? planb::persistentSlots(referencedColortexMask, explicitClearFalseMask, explicitClearTrueMask)
                     : ((explicitClearFalseMask | autoFeedbackMask) & ~explicitClearTrueMask) & ~contractMask;
                 persistentColortexMask &= referencedColortexMask;
@@ -3029,6 +3087,19 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                 compiled.colortexClearMask = colortexClearMask;
                 compiled.colortexMipmapsMask = colortexMipmapsMask;
                 compiled.shadowResolution = shadowResolution;
+                compiled.cameraRelativeShadow = cameraRelativeShadow;
+                NSDictionary *materials = [manifest[@"renderchunk_materials"] isKindOfClass:NSDictionary.class]
+                    ? manifest[@"renderchunk_materials"] : nil;
+                auto layerID = [&](NSString *layer) -> int32_t {
+                    NSNumber *value = materials[layer];
+                    return [value isKindOfClass:NSNumber.class] ? value.intValue : -1;
+                };
+                compiled.solidMaterial = layerID(@"solid");
+                compiled.cutoutMaterial = layerID(@"cutout");
+                compiled.translucentMaterial = layerID(@"translucent");
+                if (isUniversalPack && hasTerrain)
+                    MRTXSessionLogAppend([NSString stringWithFormat:@"[RENDERCHUNK %@] mc_Entity P02=%d P03=%d P10=%d (-1 = unmapped layer)",
+                        info.packId, compiled.solidMaterial, compiled.cutoutMaterial, compiled.translucentMaterial]);
                 compiled.shadowDistance = shadowDistance;
                 compiled.sunPathRotation = sunPathRotation;
                 compiled.shadowHardwareFiltering0 = shadowHWFilter0;
@@ -3046,6 +3117,14 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                     else if ([lowName isEqualToString:@"gbuffers_skybasic"]) compiled.gbuffersSkyBasicPass = gp;
                 }
                 compiled.hasCompiledGBuffers = hasCompiledGBuf;
+                if (isUniversalPack && !compiled.gbuffersTerrainPass.pipelineState) {
+                    writePackErrorLog(info.packId, @"No usable gbuffers_terrain program. Universal replay disabled. Check conversion_report.json and PSO diagnostics.");
+                } else if (compiled.gbuffersTerrainPass.pipelineState) {
+                    if (!compiled.gbuffersTerrainCutoutPass.pipelineState)
+                        writePackErrorLog(info.packId, @"P03 inherits terrain: no cutout program or usable FC63 specialization");
+                    if (!compiled.gbuffersWaterPass.pipelineState)
+                        writePackErrorLog(info.packId, @"P10 inherits terrain: no usable gbuffers_water program");
+                }
 
                 compiled.referencedColortexMask = referencedColortexMask;
                 compiled.seedColorMask = seedColorMask;

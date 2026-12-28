@@ -858,7 +858,7 @@ def _run_glsl_to_msl_raw(
             detail = (proc.stdout + "\n" + proc.stderr).strip()
             is_profile_error = bool(re.search(r"['\"]#error['\"]\s*:|\B#error\b", detail))
             if not enable_auto_repair or is_profile_error or attempt >= MAX_REPAIR_ITERATIONS:
-                raise CompileError(f"glslang ({stage_flag}) failed for '{label}':\n{detail}")
+                raise CompileError(f"glslang ({stage_flag}) failed for '{label}':\n{detail}\n{diagnostic_context(active_glsl, detail)}")
             outcome = repair_glsl_errors(
                 active_glsl,
                 detail,
@@ -868,7 +868,7 @@ def _run_glsl_to_msl_raw(
                 is_geometry=is_geometry,
             )
             if not outcome.changed:
-                raise CompileError(f"glslang ({stage_flag}) failed for '{label}':\n{detail}")
+                raise CompileError(f"glslang ({stage_flag}) failed for '{label}':\n{detail}\n{diagnostic_context(active_glsl, detail)}")
             active_glsl = outcome.glsl_source
             next_binding = outcome.next_binding
             for tag in outcome.tags:

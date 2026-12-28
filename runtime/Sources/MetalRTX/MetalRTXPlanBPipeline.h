@@ -11,6 +11,54 @@ namespace planb {
 
 enum class Stage { BeforeTerrain, Deferred, Composite, All };
 
+// Metal PSOs encode the pixel format of every attachment, including unused
+// sinks. Keep order and all 16 bits of each MTLPixelFormat in the cache key.
+constexpr uint64_t mrtKey(uint16_t c0, uint16_t c1, uint16_t c2, uint16_t c3) {
+    return uint64_t(c0) | (uint64_t(c1) << 16) | (uint64_t(c2) << 32) | (uint64_t(c3) << 48);
+}
+
+enum class ShadowInput { None, Depth, Color };
+
+// Only the three verified Bedrock RenderChunk layers carry pack material IDs.
+struct LayerIDs { int32_t solid, cutout, translucent; };
+constexpr int32_t layerMaterial(unsigned passNumber, LayerIDs ids) {
+    return passNumber == 2 ? ids.solid : passNumber == 3 ? ids.cutout :
+           passNumber == 10 ? ids.translucent : -1;
+}
+constexpr bool isShadowCaster(unsigned passNumber) {
+    return passNumber == 2 || passNumber == 3;
+}
+
+constexpr ShadowInput shadowInput(std::string_view name) {
+    if (name == "shadow" || name == "watershadow" || name == "shadowtex0" || name == "shadowtex1" ||
+        name == "shadowtex0hw" || name == "shadowtex1hw") return ShadowInput::Depth;
+    if (name == "shadowcolor" || name == "shadowcolor0" || name == "shadowcolor1" ||
+        name == "watershadowcolor") return ShadowInput::Color;
+    return ShadowInput::None;
+}
+
+constexpr bool validShadowSize(unsigned width, unsigned height, unsigned requested) {
+    return requested && width == requested && height == requested;
+}
+
+// A draw may only use a program with an actual pipeline, never an empty
+// manifest entry. Missing optional programs may inherit a terrain program.
+enum class DrawProgram { Terrain, Cutout, Water, Missing };
+constexpr DrawProgram drawProgram(unsigned kind, bool terrain, bool cutout, bool water) {
+    if (!terrain) return DrawProgram::Missing;
+    if (kind == 1 && cutout) return DrawProgram::Cutout;
+    if (kind == 2 && water) return DrawProgram::Water;
+    return DrawProgram::Terrain;
+}
+
+inline bool unitSun(const float *position, float *direction) {
+    const float length2 = position[0]*position[0] + position[1]*position[1] + position[2]*position[2];
+    if (!std::isfinite(length2) || length2 < 1e-12f) return false;
+    const float scale = 1.f / std::sqrt(length2);
+    for (unsigned i = 0; i < 3; ++i) direction[i] = position[i] * scale;
+    return true;
+}
+
 constexpr uint32_t slotBit(int slot) {
     return slot >= 0 && slot < 16 ? 1u << slot : 0u;
 }
@@ -67,6 +115,54 @@ constexpr DepthSource depthSource(std::string_view name, Stage stage) {
 
 inline float shadowRadius(float distance) {
     return std::isfinite(distance) && distance > 0.0f ? distance : 128.0f;
+}
+
+// The input is the pack's world-space celestial vector including sunPathRotation.
+// The shadow camera follows the player. Its view is a rotation, so the inverse
+// is the transpose. Keep GL clip Z here and remap once in the shadow VS.
+template <typename Shadow>
+inline void makeOrthoShadowMatrices(const float sunWorld[3], float distance, Shadow &shu) {
+    shu = {};
+    auto normalize = [](float v[3]) {
+        const float size = std::sqrt(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+        if (!std::isfinite(size) || size <= 0.f) return false;
+        for (int i = 0; i < 3; ++i) v[i] /= size;
+        return true;
+    };
+    float lDir[3] = {sunWorld[0], sunWorld[1], sunWorld[2]};
+    if (lDir[1] < 0.0f) { lDir[0] = -lDir[0]; lDir[1] = -lDir[1]; lDir[2] = -lDir[2]; }
+    if (!normalize(lDir)) { lDir[0] = lDir[2] = 0.f; lDir[1] = 1.f; }
+    float up[3] = {0.0f, 1.0f, 0.0f};
+    if (std::fabs(lDir[1]) > 0.98f) { up[0] = 0.0f; up[1] = 0.0f; up[2] = 1.0f; }
+    // right = normalize(cross(up, lDir)), newUp = cross(lDir, right)
+    float right[3] = {
+        up[1] * lDir[2] - up[2] * lDir[1],
+        up[2] * lDir[0] - up[0] * lDir[2],
+        up[0] * lDir[1] - up[1] * lDir[0]
+    };
+    normalize(right);
+    float orthoUp[3] = {
+        lDir[1] * right[2] - lDir[2] * right[1],
+        lDir[2] * right[0] - lDir[0] * right[2],
+        lDir[0] * right[1] - lDir[1] * right[0]
+    };
+    shu.shadowModelView[15] = 1.f;
+    shu.shadowModelView[0] = right[0];   shu.shadowModelView[4] = right[1];   shu.shadowModelView[8]  = right[2];
+    shu.shadowModelView[1] = orthoUp[0]; shu.shadowModelView[5] = orthoUp[1]; shu.shadowModelView[9]  = orthoUp[2];
+    shu.shadowModelView[2] = lDir[0];    shu.shadowModelView[6] = lDir[1];    shu.shadowModelView[10] = lDir[2];
+    for (int col = 0; col < 4; ++col)
+        for (int row = 0; row < 4; ++row)
+            shu.shadowModelViewInverse[4*col+row] = shu.shadowModelView[4*row+col];
+    const float r = shadowRadius(distance), z = std::max(256.f, r);
+    shu.shadowProjection[0] = shu.shadowProjection[5] = 1.f / r;
+    shu.shadowProjection[10] = -1.f / z;
+    shu.shadowProjectionInverse[0] = shu.shadowProjectionInverse[5] = r;
+    shu.shadowProjectionInverse[10] = -z;
+    shu.shadowProjection[15] = shu.shadowProjectionInverse[15] = 1.f;
+}
+
+constexpr bool useCasterMaps(bool enabled, unsigned draws, bool completed) {
+    return enabled && draws != 0 && completed;
 }
 
 inline bool validCamera(const float *p) {

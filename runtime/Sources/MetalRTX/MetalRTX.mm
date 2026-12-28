@@ -80,6 +80,9 @@
 @property (nonatomic, strong) id<MTLRenderPipelineState> normalWaterPSO;
 @property (nonatomic, strong) id<MTLRenderPipelineState> ssShadowPSO;
 @property (nonatomic, strong) id<MTLRenderPipelineState> synthGBufferPSO;
+@property (nonatomic, assign) uint64_t synthMRTKey;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *seedCopyPSOs;
+@property (nonatomic, strong) NSMutableArray<id<MTLTexture>> *extraSynthSinks;
 @property (nonatomic, strong) id<MTLRenderPipelineState> planBDepthMergePSO;
 @property (nonatomic, strong) id<MTLDepthStencilState> planBDepthWriteState;
 @property (nonatomic, strong) id<MTLDepthStencilState> planBDepthReadOnlyState;
@@ -331,6 +334,7 @@ struct DrawSnapshot {
     std::vector<BufferBinding> vertexBuffers;
     std::vector<BufferBinding> fragmentBuffers;
     std::vector<TextureBinding> fragmentTextures;
+    NSDictionary *__strong worldSignature = nil;
 };
 
 struct PassSnapshot {
@@ -353,6 +357,12 @@ struct ActiveEncoderState {
     BufferBinding vertexBuffers[kMaxTrackedSlots];
     BufferBinding fragmentBuffers[kMaxTrackedSlots];
     TextureBinding fragmentTextures[kMaxTrackedSlots];
+    uint32_t worldPass = 0;
+    bool renderChunk = false;
+    NSDictionary *__strong layout = nil;
+    NSDictionary *__strong depthState = nil;
+    id<MTLBuffer> __strong vb0 = nil;
+    NSData *__strong inlineVB0 = nil;
 };
 
 struct DeviceMetadata {
@@ -1422,7 +1432,7 @@ BOOL ensurePostProcessPipelines(id<MTLDevice> device, MTLPixelFormat outputColor
             }
         }
 
-        if (res.kawaseUpPSO && (!res.compositePSO || !res.quadCopyPSO || !res.rgba16fCopyPSO || !res.depthCopyPSO || !res.normalWaterPSO || !res.ssShadowPSO || !res.synthGBufferPSO || res.psoColorFormat != outputColorFormat)) {
+        if (res.kawaseUpPSO && (!res.compositePSO || !res.quadCopyPSO || !res.rgba16fCopyPSO || !res.depthCopyPSO || !res.normalWaterPSO || !res.ssShadowPSO || res.psoColorFormat != outputColorFormat)) {
             res.compositePSO = buildFullscreenPSO(res, vs, @"mrtx_composite_fs", outputColorFormat, @"MRTX_Composite", &addedToArchive, &psoErr);
             res.quadCopyPSO = buildFullscreenPSO(res, vs, @"mrtx_copy_fs", outputColorFormat, @"MRTX_Copy", &addedToArchive, &psoErr);
             if (!res.vvDebugViewPSO || res.psoColorFormat != outputColorFormat) {
@@ -1446,26 +1456,6 @@ BOOL ensurePostProcessPipelines(id<MTLDevice> device, MTLPixelFormat outputColor
             res.normalWaterPSO = buildFullscreenPSO(res, vs, @"mrtx_gbuf_normal_water_fs", MTLPixelFormatRGBA16Float, @"MRTX_GbufNormalWater", &addedToArchive, &psoErr);
             if (!res.ssShadowPSO) {
                 res.ssShadowPSO = buildFullscreenPSO(res, vs, @"mrtx_synth_shadow_frag", MTLPixelFormatRGBA16Float, @"MRTX_SSShadow", &addedToArchive, &psoErr);
-            }
-            if (!res.synthGBufferPSO) {
-                id<MTLFunction> synthFs = [res.shaderLibrary newFunctionWithName:@"mrtx_synth_gbuffer_frag"];
-                if (synthFs) {
-                    MTLRenderPipelineDescriptor *spd = [[MTLRenderPipelineDescriptor alloc] init];
-                    spd.label = @"MRTX_SynthGBuffer";
-                    spd.vertexFunction = vs;
-                    spd.fragmentFunction = synthFs;
-                    for (NSUInteger i = 0; i < 4; ++i) {
-                        spd.colorAttachments[i].pixelFormat = MTLPixelFormatRGBA16Float;
-                        spd.colorAttachments[i].blendingEnabled = NO;
-                    }
-                    if (res.binaryArchive) spd.binaryArchives = @[res.binaryArchive];
-                    res.synthGBufferPSO = [res.device newRenderPipelineStateWithDescriptor:spd error:&psoErr];
-                    if (!res.synthGBufferPSO && res.binaryArchive) {
-                        spd.binaryArchives = nil;
-                        psoErr = nil;
-                        res.synthGBufferPSO = [res.device newRenderPipelineStateWithDescriptor:spd error:&psoErr];
-                    }
-                }
             }
             if (!res.planBDepthMergePSO) {
                 id<MTLFunction> dmFs = [res.shaderLibrary newFunctionWithName:@"mrtx_planb_depth_hw_merge_fs"];
@@ -1558,7 +1548,7 @@ BOOL ensurePostProcessPipelines(id<MTLDevice> device, MTLPixelFormat outputColor
         }
 
         if (!res.bloomExtractPSO || !res.kawaseDownPSO || !res.kawaseUpPSO || !res.compositePSO ||
-            !res.quadCopyPSO || !res.rgba16fCopyPSO || !res.depthCopyPSO || !res.normalWaterPSO || !res.ssShadowPSO || !res.synthGBufferPSO) {
+            !res.quadCopyPSO || !res.rgba16fCopyPSO || !res.depthCopyPSO || !res.normalWaterPSO || !res.ssShadowPSO) {
             res.compileFailed = YES;
             writeErrorLogAsync([NSString stringWithFormat:@"Pipeline creation failed: %@", psoErr.localizedDescription ?: @"unknown"]);
             return NO;
@@ -1581,7 +1571,7 @@ BOOL ensurePostProcessPipelines(id<MTLDevice> device, MTLPixelFormat outputColor
             res.depthCopyPSO ? @"OK" : @"NIL",
             res.normalWaterPSO ? @"OK" : @"NIL",
             res.ssShadowPSO ? @"OK" : @"NIL",
-            res.synthGBufferPSO ? @"OK" : @"NIL",
+            res.synthGBufferPSO ? @"OK" : @"on-demand",
             res.planBDepthMergePSO ? @"OK" : @"NIL",
             res.vvGbufBridgePSO ? @"OK" : @"NIL",
             res.vvDebugViewPSO ? @"OK" : @"NIL",
@@ -1666,6 +1656,7 @@ BOOL ensureOffscreenTextures(id<MTLDevice> device,
 
         res.ssShadowTex = makePrivateTexture(device, hw, hh, MTLPixelFormatRGBA16Float, rtRead, @"MRTX_SSShadowHalf");
         res.synthDiscardTex = makePrivateTexture(device, renderW, renderH, MTLPixelFormatRGBA16Float, rtRead, @"MRTX_SynthDiscard");
+        res.extraSynthSinks = [NSMutableArray array];
         res.bloomA = makePrivateTexture(device, hw, hh, MTLPixelFormatRGBA16Float, rtRead, @"MRTX_BloomHalf");
         res.bloomB = makePrivateTexture(device, qw, qh, MTLPixelFormatRGBA16Float, rtRead, @"MRTX_BloomQuarter");
         res.bloomC = makePrivateTexture(device, ew, eh, MTLPixelFormatRGBA16Float, rtRead, @"MRTX_BloomEighth");
@@ -2442,7 +2433,7 @@ static void flushOrArmVVProbeOnPresent() {
     }
 }
 
-void encodeFullscreenPass(id<MTLCommandBuffer> cmdBuf,
+bool encodeFullscreenPass(id<MTLCommandBuffer> cmdBuf,
                           id<MTLTexture> target,
                           id<MTLRenderPipelineState> pso,
                           id<MTLTexture> tex0,
@@ -2452,7 +2443,7 @@ void encodeFullscreenPass(id<MTLCommandBuffer> cmdBuf,
                           id<MTLSamplerState> depthSampler,
                           const metalrtx::PostProcessUniforms &u,
                           NSString *label) {
-    if (!cmdBuf || !target || !pso) return;
+    if (!cmdBuf || !target || !pso) return false;
     MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
     rpd.colorAttachments[0].texture = target;
     rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -2462,10 +2453,10 @@ void encodeFullscreenPass(id<MTLCommandBuffer> cmdBuf,
     // so our own internal passes never trigger recursion or interception!
     SEL encSel = @selector(renderCommandEncoderWithDescriptor:);
     IMP origEncImp = getOrigImp(cmdBuf, encSel);
-    if (!origEncImp) return;
+    if (!origEncImp) return false;
     id<MTLRenderCommandEncoder> enc =
         reinterpret_cast<id<MTLRenderCommandEncoder> (*)(id, SEL, MTLRenderPassDescriptor *)>(origEncImp)(cmdBuf, encSel, rpd);
-    if (!enc) return;
+    if (!enc) return false;
 
     enc.label = label;
     [enc setRenderPipelineState:pso];
@@ -2478,6 +2469,7 @@ void encodeFullscreenPass(id<MTLCommandBuffer> cmdBuf,
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [enc endEncoding];
     recordPassGraphDescriptor(rpd, label, nil, true, 1);
+    return true;
 }
 
 void encodeOpaqueDepthSnapshot(id<MTLCommandBuffer> cmdBuf) {
@@ -2530,25 +2522,93 @@ void encodeSynthShadow(id<MTLCommandBuffer> cmdBuf,
     recordPassGraphDescriptor(rpd, @"MRTX_SSShadowPass", nil, true, 1);
 }
 
-void encodeSynthGBuffer(id<MTLCommandBuffer> cmdBuf,
-                        const metalrtx::MRTXSynthGBufferUniforms &su,
-                        id<MTLTexture> outScene,
-                        id<MTLTexture> outLightmap,
-                        id<MTLTexture> outNormal,
-                        id<MTLTexture> outMaterial) {
-    if (planBModeActive()) return;
+static uint64_t planBMRTKey(id<MTLTexture> __strong const *targets) {
+    return planb::mrtKey(targets[0].pixelFormat, targets[1].pixelFormat,
+                          targets[2].pixelFormat, targets[3].pixelFormat);
+}
+
+static void planBSetMRTFormats(MTLRenderPipelineDescriptor *pd, id<MTLTexture> __strong const *targets) {
+    for (NSUInteger i = 0; i < 4; ++i) {
+        pd.colorAttachments[i].pixelFormat = targets[i].pixelFormat;
+        pd.colorAttachments[i].blendingEnabled = NO;
+    }
+}
+
+static BOOL planBResolveTargets(MRTXRenderResources *res, id<MTLTexture> __strong *targets) {
+    if (!targets[0] || !res.synthDiscardTex) return NO;
+    NSUInteger sinks = 0;
+    for (NSUInteger i = 0; i < 4; ++i) {
+        bool needsSink = !targets[i];
+        for (NSUInteger j = 0; j < i; ++j) needsSink |= targets[i] == targets[j];
+        if (needsSink) {
+            if (!sinks) targets[i] = res.synthDiscardTex;
+            else {
+                if (res.extraSynthSinks.count < sinks) {
+                    id<MTLTexture> sink = makePrivateTexture(res.device, targets[0].width, targets[0].height,
+                        MTLPixelFormatRGBA16Float, MTLTextureUsageRenderTarget, @"MRTX_SynthExtraDiscard");
+                    if (!sink) {
+                        MRTXFullReportError(@"planb_mrt", @"Unable to allocate distinct discard texture");
+                        return NO;
+                    }
+                    [res.extraSynthSinks addObject:sink];
+                }
+                targets[i] = res.extraSynthSinks[sinks - 1];
+            }
+            ++sinks;
+        }
+        if (targets[i].width != res.worldColor.width || targets[i].height != res.worldColor.height ||
+            targets[i].sampleCount != 1) {
+            MRTXFullReportError(@"planb_mrt", [NSString stringWithFormat:@"Incompatible dimensions or samples on MRT %lu (%@)",
+                                 (unsigned long)i, targets[i].label]);
+            return NO;
+        }
+    }
+    return YES;
+}
+
+static id<MTLRenderPipelineState> planBSeedCopy(MRTXRenderResources *res, MTLPixelFormat fmt) {
+    if (fmt == MTLPixelFormatRGBA16Float) return res.rgba16fCopyPSO;
+    if (!res.seedCopyPSOs) res.seedCopyPSOs = [NSMutableDictionary dictionary];
+    id<MTLRenderPipelineState> pso = res.seedCopyPSOs[@(fmt)];
+    if (!pso) {
+        NSError *error = nil;
+        id<MTLFunction> vs = [res.shaderLibrary newFunctionWithName:@"mrtx_fullscreen_vs"];
+        pso = buildFullscreenPSO(res, vs, @"mrtx_copy_fs", fmt, @"MRTX_Seed", nullptr, &error);
+        if (!pso) {
+            MRTXFullReportError(@"planb_seed", [NSString stringWithFormat:@"Copy PSO fmt=%lu failed: %@",
+                (unsigned long)fmt, error.localizedDescription ?: @"missing copy entry point"]);
+            return nil;
+        }
+        res.seedCopyPSOs[@(fmt)] = pso;
+    }
+    return pso;
+}
+
+static BOOL encodeSynthGBuffer(id<MTLCommandBuffer> cmdBuf,
+                               const metalrtx::MRTXSynthGBufferUniforms &su,
+                               const metalrtx::MRTXExtendedUniforms &eu,
+                               id<MTLTexture> __strong const *arr) {
     MRTXRenderResources *res = g_res;
-    if (!cmdBuf || !res || !res.synthGBufferPSO || !res.worldColor || !res.worldDepth || !res.opaqueDepthTex) return;
-    if (!outScene || !res.synthDiscardTex) return;
-
-    // Guarantee every MRT color attachment is non-nil and non-aliased (Metal validation safety).
-    id<MTLTexture> t0 = outScene;
-    id<MTLTexture> t1 = (outLightmap && outLightmap != t0) ? outLightmap : res.synthDiscardTex;
-    id<MTLTexture> t2 = (outNormal && outNormal != t0 && outNormal != t1) ? outNormal : res.synthDiscardTex;
-    id<MTLTexture> t3 = (outMaterial && outMaterial != t0 && outMaterial != t1 && outMaterial != t2) ? outMaterial : res.synthDiscardTex;
-
+    if (!cmdBuf || !res.worldColor || !res.worldDepth || !res.opaqueDepthTex) return NO;
+    const uint64_t key = planBMRTKey(arr);
+    if (!res.synthGBufferPSO || res.synthMRTKey != key) {
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.label = @"MRTX_SynthGBuffer";
+        pd.vertexFunction = [res.shaderLibrary newFunctionWithName:@"mrtx_fullscreen_vs"];
+        pd.fragmentFunction = [res.shaderLibrary newFunctionWithName:@"mrtx_synth_gbuffer_frag"];
+        planBSetMRTFormats(pd, arr);
+        NSError *error = nil;
+        res.synthGBufferPSO = pd.vertexFunction && pd.fragmentFunction
+            ? [res.device newRenderPipelineStateWithDescriptor:pd error:&error] : nil;
+        if (!res.synthGBufferPSO) {
+            MRTXFullReportError(@"planb_synth", [NSString stringWithFormat:@"MRT=%016llx: %@",
+                (unsigned long long)key, error.localizedDescription ?: @"missing synth vertex/fragment entry point"]);
+            return NO;
+        }
+        res.synthMRTKey = key;
+        MRTXSessionLogAppend([NSString stringWithFormat:@"[SYNTH_PSO] MRT=%016llx", (unsigned long long)key]);
+    }
     MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-    id<MTLTexture> arr[4] = {t0, t1, t2, t3};
     for (NSUInteger i = 0; i < 4; ++i) {
         rpd.colorAttachments[i].texture = arr[i];
         rpd.colorAttachments[i].loadAction = MTLLoadActionDontCare;
@@ -2557,10 +2617,10 @@ void encodeSynthGBuffer(id<MTLCommandBuffer> cmdBuf,
 
     SEL encSel = @selector(renderCommandEncoderWithDescriptor:);
     IMP origEncImp = getOrigImp(cmdBuf, encSel);
-    if (!origEncImp) return;
+    if (!origEncImp) return NO;
     id<MTLRenderCommandEncoder> enc =
         reinterpret_cast<id<MTLRenderCommandEncoder> (*)(id, SEL, MTLRenderPassDescriptor *)>(origEncImp)(cmdBuf, encSel, rpd);
-    if (!enc) return;
+    if (!enc) return NO;
 
     enc.label = @"MRTX_SynthGBufferPrePass";
     [enc setRenderPipelineState:res.synthGBufferPSO];
@@ -2572,9 +2632,12 @@ void encodeSynthGBuffer(id<MTLCommandBuffer> cmdBuf,
     if (res.linearSampler) [enc setFragmentSamplerState:res.linearSampler atIndex:0];
     if (res.nearestSampler) [enc setFragmentSamplerState:res.nearestSampler atIndex:1];
     [enc setFragmentBytes:&su length:sizeof(su) atIndex:0];
+    [enc setFragmentBytes:eu.gbufferProjectionInverse length:sizeof(eu.gbufferProjectionInverse) atIndex:1];
+    [enc setFragmentBytes:eu.gbufferModelViewInverse length:sizeof(eu.gbufferModelViewInverse) atIndex:2];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [enc endEncoding];
     recordPassGraphDescriptor(rpd, @"MRTX_SynthGBufferPrePass", nil, true, 1);
+    return YES;
 }
 
 void encodeVVGBufferBridge(id<MTLCommandBuffer> cmdBuf,
@@ -3181,41 +3244,6 @@ static void encodeVVExposureSample(id<MTLCommandBuffer> cmdBuf) {
     [ce endEncoding];
 }
 
-static void makeOrthoShadowMatrices(const float sunWorld[3], float radius, metalrtx::MRTXShadowUniforms &shu) {
-    float lDir[3] = {sunWorld[0], sunWorld[1], sunWorld[2]};
-    if (lDir[1] < 0.0f) { lDir[0] = -lDir[0]; lDir[1] = -lDir[1]; lDir[2] = -lDir[2]; }
-    normalize3(lDir, 0.38f, 0.80f, 0.46f);
-    float up[3] = {0.0f, 1.0f, 0.0f};
-    if (std::fabs(lDir[1]) > 0.98f) { up[0] = 0.0f; up[1] = 0.0f; up[2] = 1.0f; }
-    // right = normalize(cross(up, lDir)), newUp = cross(lDir, right)
-    float right[3] = {
-        up[1] * lDir[2] - up[2] * lDir[1],
-        up[2] * lDir[0] - up[0] * lDir[2],
-        up[0] * lDir[1] - up[1] * lDir[0]
-    };
-    normalize3(right, 1.0f, 0.0f, 0.0f);
-    float orthoUp[3] = {
-        lDir[1] * right[2] - lDir[2] * right[1],
-        lDir[2] * right[0] - lDir[0] * right[2],
-        lDir[0] * right[1] - lDir[1] * right[0]
-    };
-    setIdentity4x4(shu.shadowModelView);
-    shu.shadowModelView[0] = right[0];   shu.shadowModelView[4] = right[1];   shu.shadowModelView[8]  = right[2];
-    shu.shadowModelView[1] = orthoUp[0]; shu.shadowModelView[5] = orthoUp[1]; shu.shadowModelView[9]  = orthoUp[2];
-    shu.shadowModelView[2] = lDir[0];    shu.shadowModelView[6] = lDir[1];    shu.shadowModelView[10] = lDir[2];
-    if (!invertMatrix4x4(shu.shadowModelView, shu.shadowModelViewInverse)) setIdentity4x4(shu.shadowModelViewInverse);
-
-    // OpenGL [-1,1] Z, with the pack's requested shadow distance.
-    const float r = radius, n = -std::max(256.0f, r), f = -n;
-    std::memset(shu.shadowProjection, 0, sizeof(shu.shadowProjection));
-    shu.shadowProjection[0]  = 1.0f / r;
-    shu.shadowProjection[5]  = 1.0f / r;
-    shu.shadowProjection[10] = -2.0f / (f - n);
-    shu.shadowProjection[14] = -(f + n) / (f - n);
-    shu.shadowProjection[15] = 1.0f;
-    if (!invertMatrix4x4(shu.shadowProjection, shu.shadowProjectionInverse)) setIdentity4x4(shu.shadowProjectionInverse);
-}
-
 void populateFrameAndExtendedUniforms(const ActiveWorldFrame &frame,
                                       MRTXRenderResources *res,
                                       MRTXCompiledPack *planBPack,
@@ -3495,6 +3523,7 @@ void populateFrameAndExtendedUniforms(const ActiveWorldFrame &frame,
     std::memcpy(eu.cameraPosition, camPos, sizeof(camPos));
     std::memcpy(eu.previousCameraPosition, prevCamPos, sizeof(prevCamPos));
     eu.sunPosition[0] = sunView[0] * 100.0f; eu.sunPosition[1] = sunView[1] * 100.0f; eu.sunPosition[2] = sunView[2] * 100.0f;
+    if (planBPack) planb::unitSun(eu.sunPosition, fu.sunDirection);
     eu.moonPosition[0] = moonView[0] * 100.0f; eu.moonPosition[1] = moonView[1] * 100.0f; eu.moonPosition[2] = moonView[2] * 100.0f;
     eu.shadowLightPosition[0] = shadowLight[0] * 100.0f; eu.shadowLightPosition[1] = shadowLight[1] * 100.0f; eu.shadowLightPosition[2] = shadowLight[2] * 100.0f;
     eu.upPosition[0] = upView[0] * 100.0f; eu.upPosition[1] = upView[1] * 100.0f; eu.upPosition[2] = upView[2] * 100.0f;
@@ -3528,8 +3557,22 @@ void populateFrameAndExtendedUniforms(const ActiveWorldFrame &frame,
             std::memcpy(outShadowU->shadowProjection, frame.liveShadowProj, sizeof(outShadowU->shadowProjection));
             std::memcpy(outShadowU->shadowProjectionInverse, frame.liveShadowProjInv, sizeof(outShadowU->shadowProjectionInverse));
         } else {
-            makeOrthoShadowMatrices(sunWorld, planBPack ? planb::shadowRadius(planBPack.shadowDistance) : 120.0f, *outShadowU);
+            planb::makeOrthoShadowMatrices(sunWorld, planBPack ? planb::shadowRadius(planBPack.shadowDistance) : 120.0f, *outShadowU);
         }
+    }
+}
+
+static void notePlanBSubstitution(MRTXCompiledPack *pack, NSString *input, NSString *reason) {
+    static uint64_t token = 0;
+    static NSMutableDictionary<NSString *, NSString *> *seen;
+    @synchronized (MRTXCompiledPack.class) {
+        if (!seen || token != pack.compileToken) {
+            token = pack.compileToken;
+            seen = [NSMutableDictionary dictionary];
+        }
+        if ([seen[input] isEqualToString:reason]) return;
+        seen[input] = reason;
+        MRTXSessionLogAppend([NSString stringWithFormat:@"[BIND_FALLBACK %@] %@: %@", pack.info.packId, input, reason]);
     }
 }
 
@@ -3540,16 +3583,15 @@ id<MTLTexture> resolvePackInputTexture(NSString *inputName,
                                        NSDictionary<NSString *, id<MTLTexture>> *passOutputs,
                                        BOOL useVVDepth,
                                        BOOL useVVShadow,
-                                       BOOL usePlanBDepth) {
+                                       BOOL usePlanBDepth, BOOL standardPack) {
     if (!inputName.length) return res.worldColor;
     // Named LUT / custom / lowered 3D textures resolved safely via LUT loader (never nil).
-    if ([inputName hasPrefix:@"s3d_"]) {
-        NSString *sname = [inputName substringFromIndex:4];
-        return [[MRTXPackManager shared] resolveLUTForCompiledPack:pack samplerName:sname prefer3D:NO] ?: res.worldColor;
-    }
-    if ([inputName hasPrefix:@"custom_"]) {
-        NSString *sname = [inputName substringFromIndex:7];
-        return [[MRTXPackManager shared] resolveLUTForCompiledPack:pack samplerName:sname prefer3D:NO] ?: res.worldColor;
+    if ([inputName hasPrefix:@"s3d_"] || [inputName hasPrefix:@"custom_"]) {
+        NSUInteger prefix = [inputName hasPrefix:@"s3d_"] ? 4 : 7;
+        NSString *sname = [inputName substringFromIndex:prefix];
+        id<MTLTexture> lut = [[MRTXPackManager shared] resolveLUTForCompiledPack:pack samplerName:sname prefer3D:NO];
+        if (!lut && standardPack) notePlanBSubstitution(pack, inputName, @"LUT unavailable, using native scene");
+        return lut ?: res.worldColor;
     }
     NSString *lowIn = inputName.lowercaseString;
     if ([lowIn isEqualToString:@"noisetex"] || [lowIn isEqualToString:@"noise"]) {
@@ -3558,19 +3600,31 @@ id<MTLTexture> resolvePackInputTexture(NSString *inputName,
             lut = [[MRTXPackManager shared] resolveLUTForCompiledPack:pack samplerName:@"noise" prefer3D:NO];
         }
         if (lut && lut != pack.fallbackLUT2D) return lut;
+        if (standardPack) notePlanBSubstitution(pack, inputName, res.noise256Tex ? @"Missing noise LUT, using generated noise" : @"Noise texture unavailable, using neutral input");
         return res.noise256Tex ?: res.shadowWhiteTex ?: res.worldColor;
     }
     // Bind VV cascade-0 R32Float copy when VV Shadow Bridge toggle is ON; otherwise safe unshadowed 1.0 white.
+    if (standardPack) {
+        const auto shadow = planb::shadowInput(lowIn.UTF8String ?: "");
+        if (shadow == planb::ShadowInput::Depth) {
+            if (!pack.casterMapsReady) return pack.neutralShadowDepth;
+            return pack.casterDepthOpaque;
+        }
+        if (shadow == planb::ShadowInput::Color) {
+            id<MTLTexture> live = [lowIn isEqualToString:@"shadowcolor1"] ? pack.casterColor1 : pack.casterColor0;
+            if (pack.casterMapsReady && live) return live;
+            if (pack.casterMapsReady) notePlanBSubstitution(pack, inputName, @"Caster does not write this shadow color, using white");
+            return pack.neutralShadowColor;
+        }
+    }
     if ([lowIn isEqualToString:@"shadowtex0"] || [lowIn isEqualToString:@"shadowtex1"] ||
         [lowIn isEqualToString:@"shadow"] || [lowIn isEqualToString:@"watershadow"] ||
         [lowIn isEqualToString:@"shadowtex0hw"] || [lowIn isEqualToString:@"shadowtex1hw"]) {
         if (useVVShadow && res.vvShadowR32Tex) return res.vvShadowR32Tex;
-        if (usePlanBDepth && pack.neutralShadowDepth) return pack.neutralShadowDepth;
         return res.shadowWhiteTex ?: res.worldColor;
     }
     if ([lowIn isEqualToString:@"shadowcolor0"] || [lowIn isEqualToString:@"shadowcolor1"] ||
         [lowIn isEqualToString:@"watershadowcolor"]) {
-        if (usePlanBDepth && pack.neutralShadowColor) return pack.neutralShadowColor;
         return res.shadowWhiteTex ?: res.worldColor;
     }
     if ([lowIn isEqualToString:@"depthtex0"]) {
@@ -3607,6 +3661,7 @@ id<MTLTexture> resolvePackInputTexture(NSString *inputName,
 
     id<MTLTexture> direct = passOutputs[inputName];
     if (direct) return direct;
+    if (standardPack) notePlanBSubstitution(pack, inputName, @"No active output for this sampler, using native scene fallback");
 
     // Native Metal fallback when slot wasn't seeded by synth G-buffer.
     if ([lowIn isEqualToString:@"colortex0"]) return res.worldColor;
@@ -3621,11 +3676,11 @@ static inline id<MTLTexture> getPoolSlotTex(NSMutableArray *pool, NSInteger idx)
     return (obj && obj != [NSNull null]) ? (id<MTLTexture>)obj : nil;
 }
 
-void encodeClearColorTexture(id<MTLCommandBuffer> cmdBuf,
+BOOL encodeClearColorTexture(id<MTLCommandBuffer> cmdBuf,
                              id<MTLTexture> target,
                              double r, double g, double b, double a,
                              NSString *label) {
-    if (!cmdBuf || !target) return;
+    if (!cmdBuf || !target) return NO;
     MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
     rpd.colorAttachments[0].texture = target;
     rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -3634,13 +3689,45 @@ void encodeClearColorTexture(id<MTLCommandBuffer> cmdBuf,
 
     SEL encSel = @selector(renderCommandEncoderWithDescriptor:);
     IMP origEncImp = getOrigImp(cmdBuf, encSel);
-    if (!origEncImp) return;
+    if (!origEncImp) return NO;
     id<MTLRenderCommandEncoder> enc =
         reinterpret_cast<id<MTLRenderCommandEncoder> (*)(id, SEL, MTLRenderPassDescriptor *)>(origEncImp)(cmdBuf, encSel, rpd);
-    if (!enc) return;
+    if (!enc) return NO;
     enc.label = label;
     [enc endEncoding];
     recordPassGraphDescriptor(rpd, label, nil, true, 0);
+    return YES;
+}
+
+// Called before selecting direct or synthetic geometry. Both paths and all
+// fullscreen stages must use the same declared-size software shadow inputs.
+static BOOL preparePlanBShadowInputs(id<MTLCommandBuffer> cb, MRTXRenderResources *res, MRTXCompiledPack *pack) {
+    // No stale shadow maps after a program switch, skipped replay or zero draws.
+    pack.casterMapsReady = NO;
+    if (!pack.usesShadowDepth && !pack.usesShadowColor) return YES;
+    const NSUInteger size = pack.shadowResolution;
+    auto valid = [&](id<MTLTexture> t) { return t && planb::validShadowSize(t.width, t.height, size); };
+    if ((!pack.usesShadowDepth || valid(pack.neutralShadowDepth)) &&
+        (!pack.usesShadowColor || valid(pack.neutralShadowColor))) return YES;
+    if (!size || size > 16384) {
+        MRTXFullReportError(@"planb_shadow", [NSString stringWithFormat:@"Invalid shadow resolution %lu", (unsigned long)size]);
+        return NO;
+    }
+    // Both samplers are texture2d<float>. The same white RGBA allocation
+    // supplies a depth of one in R and unit transmittance in all channels.
+    MTLPixelFormat fmt = pack.usesShadowColor ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatR16Float;
+    id<MTLTexture> t = makePrivateTexture(res.device, size, size, fmt,
+        MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, @"MRTX_UnoccludedShadow");
+    if (!valid(t) || !encodeClearColorTexture(cb, t, 1, 1, 1, 1, t.label)) {
+        MRTXFullReportError(@"planb_shadow", [NSString stringWithFormat:@"Failed to initialize %lux%lu shadow input, skipping frame",
+            (unsigned long)size, (unsigned long)size]);
+        return NO;
+    }
+    if (pack.usesShadowDepth) pack.neutralShadowDepth = t;
+    if (pack.usesShadowColor) pack.neutralShadowColor = t;
+    MRTXSessionLogAppend([NSString stringWithFormat:@"[SHADOW_RESERVE %@] Initialized neutral %lux%lu depth=%d color=%d",
+        pack.info.packId, (unsigned long)size, (unsigned long)size, pack.usesShadowDepth, pack.usesShadowColor]);
+    return YES;
 }
 
 static constexpr uint32_t kMaxProbeCheckpoints = 64;
@@ -4017,6 +4104,7 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
     metalrtx::MRTXExtendedUniforms eu{};
     metalrtx::MRTXShadowUniforms shu{};
     MRTXCompiledPack *planBPack = (!frame.vvActive && pack.isUniversalPack) ? pack : nil;
+    if (planBPack && !preparePlanBShadowInputs(cmdBuf, res, planBPack)) return NO;
     populateFrameAndExtendedUniforms(frame, res, planBPack, fu, eu, &shu);
 
     const BOOL useVVBridge = (frame.vvActive && res.vvGbufBridgePSO != nil &&
@@ -4104,7 +4192,7 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
             res.gbufDebugViewPSO) return YES;
         auto postFu = fu;
         auto postEu = eu;
-        if (replay) {
+        if (replay || (planBPack && planBDepthSynced)) {
             // Fullscreen UVs have a top-left origin. Leave the geometry matrices intact for P10.
             planBPostProjection(postEu.gbufferProjection, postEu.gbufferProjectionInverse, postEu.gbufferPreviousProjection);
             std::memcpy(postFu.viewProj, postEu.gbufferProjection, sizeof(postFu.viewProj));
@@ -4112,7 +4200,10 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
             if (deferred || planBDepthSynced) postFu.isReversedZ = 0.0f;
         }
         for (MRTXCompiledPass *cp in pack.passes) {
-            if (!cp.pipelineState) continue;
+            if (!cp.pipelineState) {
+                MRTXFullReportError(@"pack_pass", [NSString stringWithFormat:@"%@ skipped, pipeline unavailable", cp.name]);
+                continue;
+            }
             // Defensive guard: never execute geometry/shadow passes inside the fullscreen post loop.
             if ([cp.stage isEqualToString:@"shadow"] || [cp.stage isEqualToString:@"gbuffers"]) continue;
             if (cp.vertexLayout.length && ![cp.vertexLayout isEqualToString:@"fullscreen"]) continue;
@@ -4137,7 +4228,10 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                 NSUInteger targetIdx = 0;
                 for (NSNumber *slNum in slots) {
                     NSInteger attSlot = [slNum integerValue];
-                    if (attSlot < 0 || attSlot >= 8) continue;
+                    if (attSlot < 0 || attSlot >= 8) {
+                        MRTXFullReportError(@"pack_pass", [NSString stringWithFormat:@"%@ invalid MRT slot %@", cp.name, slNum]);
+                        return NO;
+                    }
                     NSInteger ctxIdx = attSlot;
                     if (targetIdx < cp.outputTargets.count) {
                         NSInteger parsed = parseColortexSlotRuntime(cp.outputTargets[targetIdx]);
@@ -4147,7 +4241,10 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                     id<MTLTexture> writeTex = pingFlip[ctxIdx]
                         ? getPoolSlotTex(pack.colortexPingA, ctxIdx)
                         : getPoolSlotTex(pack.colortexPingB, ctxIdx);
-                    if (!writeTex) continue;
+                    if (!writeTex) {
+                        MRTXFullReportError(@"pack_pass", [NSString stringWithFormat:@"%@ missing MRT target %ld", cp.name, (long)ctxIdx]);
+                        return NO;
+                    }
                     rpd.colorAttachments[attSlot].texture = writeTex;
                     rpd.colorAttachments[attSlot].loadAction =
                         replay && (cp.blendedMask & planb::slotBit((int)ctxIdx)) ? MTLLoadActionLoad : MTLLoadActionDontCare;
@@ -4161,7 +4258,10 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                     }
                     targetIdx++;
                 }
-                if (!primaryTarget) continue;
+                if (!primaryTarget) {
+                    MRTXFullReportError(@"pack_pass", [NSString stringWithFormat:@"%@ missing MRT outputs", cp.name]);
+                    return NO;
+                }
             } else {
                 BOOL directToPostOut = (cp.isFinal && useMetalFX && cp.outputPixelFormat == res.postOut.pixelFormat);
                 NSInteger singleCtx = (!cp.isFinal && cp.outputTargets.count == 1)
@@ -4185,7 +4285,10 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                 } else {
                     primaryTarget = cp.renderTargetTex;
                 }
-                if (!primaryTarget) continue;
+                if (!primaryTarget) {
+                    MRTXFullReportError(@"pack_pass", [NSString stringWithFormat:@"%@ missing output texture", cp.name]);
+                    return NO;
+                }
                 rpd.colorAttachments[0].texture = primaryTarget;
                 rpd.colorAttachments[0].loadAction =
                     replay && (cp.blendedMask & planb::slotBit((int)singleCtx)) ? MTLLoadActionLoad : MTLLoadActionDontCare;
@@ -4208,14 +4311,21 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
             BOOL hasRWHazard = NO;
             NSMutableArray<NSString *> *boundDesc = probeHeader ? [NSMutableArray array] : nil;
             for (NSString *inName in cp.inputNames) {
+                if (!inName.length) { ++texIdx; continue; }
                 const auto depth = replay ? planb::depthSource(inName.lowercaseString.UTF8String ?: "", phase)
                                           : planb::DepthSource::None;
                 id<MTLTexture> inTex = depth == planb::DepthSource::Replay ? res.planBDepthTex :
                     depth == planb::DepthSource::Synced ? res.planBSyncedDepthTex :
                     resolvePackInputTexture(inName, res, pack, activeColortex, outputs,
                                             useVVBridge, useVVShadowNow && res.vvShadowR32Tex != nil,
-                                            replay && phase != planb::Stage::BeforeTerrain);
-                if (inTex) {
+                                            planBDepthSynced || (replay && phase != planb::Stage::BeforeTerrain),
+                                            planBPack != nil);
+                if (!inTex) {
+                    MRTXFullReportError(@"pack_bind", [NSString stringWithFormat:@"%@ missing t%lu %@", cp.name, (unsigned long)texIdx, inName]);
+                    [enc endEncoding];
+                    return NO;
+                }
+                {
                     [enc setFragmentTexture:inTex atIndex:texIdx];
                     const void *inPtr = (__bridge const void *)inTex;
                     for (int wi = 0; wi < writtenCount; ++wi) {
@@ -4252,6 +4362,7 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                                           hasRWHazard ? @" [HAZARD_RW_SAME_TEX]" : @""];
             }
             if (replay && hasRWHazard) {
+                MRTXFullReportError(@"planb_bind", [NSString stringWithFormat:@"%@ reads an active output texture", cp.name]);
                 [enc endEncoding];
                 return NO;
             }
@@ -4387,9 +4498,10 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
             if (runProbe) MRTXFullReportAppend(@"[PLANB_DEPTH] replay or sync unavailable, using native scene\n");
             return NO;
         }
-        if (probeHeader) [probeHeader appendFormat:@"[PLANB_SHADOW] fallbackOrtho radius=%.1f map=%lu depth=%@ color=%@ persistent=0x%04x written=0x%04x\n",
+        if (probeHeader) [probeHeader appendFormat:@"[PLANB_SHADOW] ortho radius=%.1f map=%lu depth=%@ color=%@ persistent=0x%04x written=0x%04x\n",
             planb::shadowRadius(pack.shadowDistance), (unsigned long)pack.shadowResolution,
-            pack.neutralShadowDepth.label ?: @"unused/white", pack.neutralShadowColor.label ?: @"unused/white",
+            (pack.casterMapsReady ? pack.casterDepthOpaque : pack.neutralShadowDepth).label ?: @"unused",
+            (pack.casterMapsReady && pack.casterColor0 ? pack.casterColor0 : pack.neutralShadowColor).label ?: @"unused",
             (unsigned)pack.persistentColortexMask, univWrittenMask];
         snapUnivTerrain = univTerrainCount;
         snapUnivWater = univWaterCount;
@@ -4417,14 +4529,6 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
         su.sunViewZ = fu.sunDirection[2];
         su.lightmapChannelsMode = lightmapModeFromString(gc ? gc.lightmapChannels : @"rg");
         int32_t normMode = normalEncodingModeFromString(gc ? gc.normalEncoding : @"view_01");
-        if (pack.info) {
-            NSString *pidLow = (pack.info.packId ?: @"").lowercaseString;
-            NSString *nameLow = (pack.info.name ?: @"").lowercaseString;
-            if ([pidLow containsString:@"seus-renewed"] || [nameLow containsString:@"seus renewed"]) {
-                // SEUS-Renewed Common.inc DecodeNormal uses spheremap encoding on viewNormal.
-                normMode = 3;
-            }
-        }
         su.normalEncodingMode = normMode;
         su.dimensionId = (frame.settings.dimensionOverride == 2) ? -1 : ((frame.settings.dimensionOverride == 3) ? 1 : 0);
 
@@ -4445,19 +4549,28 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
             if (useVVBridge) {
                 encodeVVGBufferBridge(cmdBuf, su, eu.gbufferModelView, frame.vvExpGain, tScene, tLM, tNorm, tMat);
             } else {
-                encodeSynthGBuffer(cmdBuf, su, tScene, tLM, tNorm, tMat);
+                id<MTLTexture> targets[4] = {tScene, tLM, tNorm, tMat};
+                if (!planBResolveTargets(res, targets) || !encodeSynthGBuffer(cmdBuf, su, eu, targets)) {
+                    MRTXFullReportError(@"planb_synth", @"G-buffer initialization failed. Skipping pack frame.");
+                    return NO;
+                }
                 const bool planBCamLive = (std::strcmp(frame.projSrc, "planB") == 0 &&
                                            frame.hasLiveMatrices &&
                                            (frame.hasLiveFullView || frame.hasLiveCamBasis));
                 uint32_t opCount = 0, atCount = 0, trCount = 0;
                 bool didPlanBReplay = false;
-                if (!isNativePack && planBCamLive && !planBDraws.empty()) {
+                if (!isNativePack && planBCamLive && !planBDraws.empty() && !frame.isDepthReversed) {
                     didPlanBReplay = encodePlanBGBufferReplay(cmdBuf, su, planBDraws,
-                                                              tScene, tLM, tNorm, tMat,
+                                                              targets[0], targets[1], targets[2], targets[3],
                                                               &opCount, &atCount, &trCount,
                                                               &planBDepthSynced) ? true : false;
+                    if (!didPlanBReplay)
+                        notePlanBSubstitution(pack, @"fallback geometry", @"Replay failed, preserving the initialized synth buffers");
+                } else if (frame.isDepthReversed && !planBDraws.empty()) {
+                    notePlanBSubstitution(pack, @"fallback geometry", @"Native reversed-Z draw cannot use the forward fallback PSO, using native depth and synthetic attributes");
                 }
                 planBDraws.clear();
+                if (planBDepthSynced) probeDepthTex = res.planBSyncedDepthTex;
                 if (!isNativePack) {
                     planBMaybeEmitGBufTelemetry(didPlanBReplay, opCount, atCount, trCount,
                                                 planBSkippedNoTex, planBDepthSynced ? true : false);
@@ -4525,11 +4638,16 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                 const bool flip = ((pack.persistentPingFlipMask >> (uint32_t)i) & 1u) != 0;
                 pingFlip[i] = flip;
                 activeColortex[i] = (flip && ctB) ? ctB : ctA;
-            } else if (!useVVBridge && (pack.seedColorMask & bit) != 0 && (univWrittenMask & bit) == 0 && res.rgba16fCopyPSO && res.worldColor) {
-                encodeFullscreenPass(cmdBuf, ctA, res.rgba16fCopyPSO,
+            } else if (!useVVBridge && (pack.seedColorMask & bit) != 0 && (univWrittenMask & bit) == 0 && res.worldColor) {
+                id<MTLRenderPipelineState> copy = planBSeedCopy(res, ctA.pixelFormat);
+                if (!copy) return NO;
+                if (!encodeFullscreenPass(cmdBuf, ctA, copy,
                                      res.worldColor, nil, nil,
                                      res.linearSampler, nil, rawSeedU,
-                                     [NSString stringWithFormat:@"MRTX_SeedLive_C%d", i]);
+                                     [NSString stringWithFormat:@"MRTX_SeedLive_C%d", i])) {
+                    MRTXFullReportError(@"planb_seed", [NSString stringWithFormat:@"C%d seed encoder unavailable", i]);
+                    return NO;
+                }
                 activeColortex[i] = ctA;
                 pingFlip[i] = false;
                 if ((pack.mipmappedColortexMask & bit) != 0) encodeGenerateMipmapsSafe(cmdBuf, ctA);
@@ -4990,7 +5108,7 @@ void writeFrameDumpAsync(FrameDump &&dumpToWrite) {
                             @"label": toNSString(t.label)
                         }];
                     }
-                    [drawsArr addObject:@{
+                    NSMutableDictionary *draw = [@{
                         @"drawIndex": @(dr.drawIndex), @"isIndexed": @(dr.isIndexed),
                         @"primitiveType": primitiveTypeName(dr.primitiveType),
                         @"count": @(dr.count),
@@ -5001,7 +5119,9 @@ void writeFrameDumpAsync(FrameDump &&dumpToWrite) {
                         @"pipeline": @{@"label": toNSString(dr.pipelineLabel),
                                        @"hash": [NSString stringWithFormat:@"0x%016llx", static_cast<unsigned long long>(dr.pipelineHash)]},
                         @"vertexBuffers": vbArr, @"fragmentBuffers": fbArr, @"fragmentTextures": ftArr
-                    }];
+                    } mutableCopy];
+                    if (dr.worldSignature) draw[@"worldSignature"] = dr.worldSignature;
+                    [drawsArr addObject:draw];
                 }
 
                 [passesArr addObject:@{
@@ -5089,9 +5209,93 @@ void writeFrameDumpAsync(FrameDump &&dumpToWrite) {
     });
 }
 
+// Depth compare/write are properties of the creation descriptor. Store them
+// on the state at creation (off the draw path) without retaining Metal objects.
+static char dumpDepthKey;
+static id<MTLDepthStencilState> mrx_newDepthState(id device, SEL cmd, MTLDepthStencilDescriptor *desc)
+    __attribute__((ns_returns_retained)) {
+    typedef id<MTLDepthStencilState> (*Create)(id, SEL, MTLDepthStencilDescriptor *) __attribute__((ns_returns_retained));
+    auto create = reinterpret_cast<Create>(getOrigImp(device, cmd));
+    id<MTLDepthStencilState> state = create ? create(device, cmd, desc) : nil;
+    if (state && desc) {
+        NSDictionary *values = @{@"compare": @(desc.depthCompareFunction), @"write": @(desc.depthWriteEnabled)};
+        objc_setAssociatedObject(state, &dumpDepthKey, values, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return state;
+}
+
+// Install the depth binding observer only on a requested world frame. Keep
+// one forwarding implementation per method for in-flight calls at teardown.
+// Both method changes run under captureMutex().
+struct DumpDepthObserver { IMP original = nullptr, observer = nullptr; };
+static auto &dumpDepthObservers() {
+    static auto *table = new std::unordered_map<Method, DumpDepthObserver>();
+    return *table;
+}
+
+static void observeDumpDepthLocked(id encoder) {
+    SEL sel = @selector(setDepthStencilState:);
+    Method m = class_getInstanceMethod(object_getClass(encoder), sel);
+    if (!m) return;
+    auto &entry = dumpDepthObservers()[m];
+    IMP original = method_getImplementation(m);
+    if (!original || original == entry.observer) return;
+    if (!entry.observer) {
+        entry.original = original;
+        entry.observer = imp_implementationWithBlock(^(id target, id<MTLDepthStencilState> state) {
+            if (isCapturingFrame().load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> lock(captureMutex());
+                auto it = activeEncoders().find(reinterpret_cast<uintptr_t>((__bridge void *)target));
+                if (it != activeEncoders().end() && it->second.worldPass) {
+                    it->second.depthState = state
+                        ? (objc_getAssociatedObject(state, &dumpDepthKey) ?: @{@"unavailable": @"descriptor not observed"})
+                        : @{@"compare": @(MTLCompareFunctionAlways), @"write": @NO};
+                }
+            }
+            reinterpret_cast<void (*)(id, SEL, id<MTLDepthStencilState>)>(original)(target, sel, state);
+        });
+    }
+    if (entry.observer && entry.original == original) method_setImplementation(m, entry.observer);
+}
+
+// Snapshot while the draw's buffer offset is current. Never retain a pointer
+// to setVertexBytes storage or read private Metal memory.
+static NSDictionary *dumpDrawSignature(const ActiveEncoderState &enc, NSUInteger textureCount) {
+    if (!enc.worldPass) return nil;
+    const auto &lm = enc.fragmentTextures[0], &atlas = enc.fragmentTextures[1];
+    if (enc.renderChunk && (planb::isShadowCaster(enc.worldPass) || enc.worldPass == 10) &&
+        lm.bound && lm.width == 16 && lm.height == 16 && atlas.bound &&
+        isStandardTerrainAtlasSize(atlas.width, atlas.height)) return nil;
+    NSMutableDictionary *sig = [NSMutableDictionary dictionary];
+    sig[@"worldPass"] = @(enc.worldPass);
+    sig[@"pipelineState"] = enc.layout ?: @{@"unavailable": @"pipeline descriptor not observed"};
+    sig[@"depthState"] = enc.depthState ?: @{@"compare": @(MTLCompareFunctionAlways), @"write": @NO};
+    sig[@"fragmentTextureCount"] = @(textureCount);
+    const auto &vb = enc.vertexBuffers[0];
+    NSData *bytes = nil;
+    if (vb.bound && vb.isBytes) {
+        bytes = enc.inlineVB0;
+    } else if (vb.bound && enc.vb0 && enc.vb0.storageMode == MTLStorageModeShared &&
+               vb.offset < enc.vb0.length && enc.vb0.contents) {
+        const NSUInteger count = std::min<NSUInteger>(256, enc.vb0.length - vb.offset);
+        bytes = [NSData dataWithBytes:static_cast<const uint8_t *>(enc.vb0.contents) + vb.offset length:count];
+    }
+    if (bytes.length) {
+        sig[@"vb0First256Base64"] = [bytes base64EncodedStringWithOptions:0];
+        sig[@"vb0ByteCount"] = @(bytes.length);
+    } else {
+        sig[@"vb0Unavailable"] = vb.bound ? @"private, empty or invalid range" : @"unbound";
+    }
+    return sig;
+}
+
 void finalizeCaptureLocked(bool complete) {
     if (captureState().load(std::memory_order_relaxed) != static_cast<int>(CaptureState::Capturing)) return;
     isCapturingFrame().store(false, std::memory_order_release);
+    for (const auto &it : dumpDepthObservers()) {
+        if (it.second.observer && method_getImplementation(it.first) == it.second.observer)
+            method_setImplementation(it.first, it.second.original);
+    }
     captureState().store(static_cast<int>(CaptureState::Idle), std::memory_order_release);
     g_finalizeOnNextEmptyEncoders = false;
     activeEncoders().clear();
@@ -5151,6 +5355,7 @@ void recordDrawLocked(id encoder, bool isIndexed, NSUInteger primitiveType, uint
         if (enc.fragmentBuffers[i].bound) dr.fragmentBuffers.push_back(enc.fragmentBuffers[i]);
         if (enc.fragmentTextures[i].bound) dr.fragmentTextures.push_back(enc.fragmentTextures[i]);
     }
+    dr.worldSignature = dumpDrawSignature(enc, dr.fragmentTextures.size());
     pass.draws.push_back(std::move(dr));
 }
 
@@ -5280,7 +5485,6 @@ void mrx_setScissorRects(id self, SEL _cmd, const MTLScissorRect *rects, NSUInte
 
 
 // PLAN_B_PHASE1B_BEGIN
-constexpr size_t kPlanBFragOffLightDir960 = 0x050;
 constexpr size_t kPlanBFragOffLightDir1040 = 0x060;
 constexpr NSUInteger kPlanBMaxColorAttachments = 8;
 constexpr NSUInteger kPlanBFragBytesSnap = 1280; // Also needed to restore inline bindings after debug draws.
@@ -5369,6 +5573,7 @@ struct PlanBRuntimeState {
     id<MTLFunction> gbufVS = nil;
     id<MTLFunction> gbufFS = nil;
     id<MTLRenderPipelineState> gbufPSO = nil;
+    uint64_t gbufMRTKey = 0;
     MTLVertexDescriptor *gbufVD = nil;
     bool gbufLibraryFailed = false;
     bool gbufPSOFailed = false;
@@ -5752,21 +5957,12 @@ void planBUpdateFallbackSunWorld() {
             default: worldTime = static_cast<float>(std::fmod(6000.0 + (now - env.autoStartTime) * 20.0, 24000.0)); break;
         }
     }
-    const float sunAngle = static_cast<float>(std::fmod(worldTime / 24000.0, 1.0));
-    const float theta = sunAngle * 6.28318530718f;
-    float sx = std::cos(theta);
-    float sy = std::sin(theta);
-    float sz = 0.28f;
-    float lenSq = sx * sx + sy * sy + sz * sz;
-    if (!std::isfinite(lenSq) || lenSq <= 1e-6f || sy <= 0.05f) {
-        // Default crisp daytime direction when underground/night/unset.
-        sx = 0.30f; sy = 0.85f; sz = 0.43f;
-        lenSq = sx * sx + sy * sy + sz * sz;
-    }
-    const float inv = 1.0f / std::sqrt(lenSq);
-    planBFallbackSunX().store(sx * inv, std::memory_order_relaxed);
-    planBFallbackSunY().store(sy * inv, std::memory_order_relaxed);
-    planBFallbackSunZ().store(sz * inv, std::memory_order_relaxed);
+    MRTXCompiledPack *pack = [[MRTXPackManager shared] currentCompiledPack];
+    float direction[3];
+    planBSunWorld(planBSunAngle(worldTime), pack.sunPathRotation, direction);
+    planBFallbackSunX().store(direction[0], std::memory_order_relaxed);
+    planBFallbackSunY().store(direction[1], std::memory_order_relaxed);
+    planBFallbackSunZ().store(direction[2], std::memory_order_relaxed);
 }
 
 size_t planBResolveSunDir(const PlanBEncoderState &snap, float out[4]) {
@@ -5803,12 +5999,39 @@ size_t planBResolveSunDir(const PlanBEncoderState &snap, float out[4]) {
     };
     // The 1040-byte Standard 26.70 layout stores LightWorldSpaceDirection at 0x060.
     if (tryReadUnitSunDir(kPlanBFragOffLightDir1040)) return kPlanBFragOffLightDir1040;
-    if (tryReadUnitSunDir(kPlanBFragOffLightDir960)) return kPlanBFragOffLightDir960;
     out[0] = planBFallbackSunX().load(std::memory_order_relaxed);
     out[1] = planBFallbackSunY().load(std::memory_order_relaxed);
     out[2] = planBFallbackSunZ().load(std::memory_order_relaxed);
     out[3] = 0.0f;
     return 0;
+}
+
+// Debug draws run before post-processing, so compute sunPosition from the
+// shared Java orbit and this draw's live u_view rather than a previous view.
+static void planBDrawSun(const PlanBEncoderState &snap, float out[4]) {
+    float world[] = {planBFallbackSunX().load(std::memory_order_relaxed),
+                     planBFallbackSunY().load(std::memory_order_relaxed),
+                     planBFallbackSunZ().load(std::memory_order_relaxed)};
+    id<MTLBuffer> buffer = snap.vb0;
+    if (buffer && buffer.storageMode != MTLStorageModePrivate && buffer.contents &&
+        snap.vb0Offset <= buffer.length && buffer.length - snap.vb0Offset >= kPlanBVertOffView + 64) {
+        float view[16];
+        std::memcpy(view, static_cast<const uint8_t *>(buffer.contents) + snap.vb0Offset + kPlanBVertOffView, sizeof(view));
+        float position[3];
+        for (int i = 0; i < 3; ++i)
+            position[i] = 100.f * (view[i] * world[0] + view[4+i] * world[1] + view[8+i] * world[2]);
+        if (planb::unitSun(position, out)) return;
+    }
+    // A private vertex buffer cannot be read from the CPU. Prefer the latest
+    // validated view when available.
+    PlanBLiveCameraFrame camera{};
+    if (planBCopyRecentLiveCamera(camera)) {
+        const float *v = camera.mats.viewMat;
+        float position[3];
+        for (int i = 0; i < 3; ++i) position[i] = v[i]*world[0] + v[4+i]*world[1] + v[8+i]*world[2];
+        if (planb::unitSun(position, out)) return;
+    }
+    planBResolveSunDir(snap, out);
 }
 
 void planBMaybeEmitTelemetry(int mode, const float sunDir[4]) {
@@ -6036,10 +6259,17 @@ void univMaybeEmitGBufTelemetry(bool enabled,
     }
 }
 
-id<MTLRenderPipelineState> planBEnsureGBufferPSO(id<MTLDevice> fallbackDevice) {
+id<MTLRenderPipelineState> planBEnsureGBufferPSO(id<MTLDevice> fallbackDevice,
+                                                 id<MTLTexture> __strong const *targets) {
     PlanBRuntimeState &st = planBState();
     std::lock_guard<std::recursive_mutex> lock(st.mutex);
     if (!st.device && fallbackDevice) st.device = fallbackDevice;
+    const uint64_t key = planBMRTKey(targets);
+    if (st.gbufMRTKey != key) {
+        st.gbufMRTKey = key;
+        st.gbufPSO = nil;
+        st.gbufPSOFailed = false;
+    }
     if (st.gbufPSO) return st.gbufPSO;
     if (st.gbufPSOFailed || !st.device) return nil;
     if (!st.gbufLibrary) {
@@ -6093,10 +6323,7 @@ id<MTLRenderPipelineState> planBEnsureGBufferPSO(id<MTLDevice> fallbackDevice) {
     pd.vertexFunction = st.gbufVS;
     pd.fragmentFunction = st.gbufFS;
     pd.vertexDescriptor = vd;
-    for (NSUInteger i = 0; i < 4; ++i) {
-        pd.colorAttachments[i].pixelFormat = MTLPixelFormatRGBA16Float;
-        pd.colorAttachments[i].blendingEnabled = NO;
-    }
+    planBSetMRTFormats(pd, targets);
     pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
     NSError *err = nil;
     st.gbufPSO = [st.device newRenderPipelineStateWithDescriptor:pd error:&err];
@@ -6107,7 +6334,7 @@ id<MTLRenderPipelineState> planBEnsureGBufferPSO(id<MTLDevice> fallbackDevice) {
         MRTXSessionLogAppend(line);
         return nil;
     }
-    NSString *line = @"[PLAN_B_GBUF_PSO] built 4-MRT G-buffer PSO (4xRGBA16F + D32F)";
+    NSString *line = [NSString stringWithFormat:@"[PLAN_B_GBUF_PSO] MRT=%016llx depth=D32F", (unsigned long long)key];
     NSLog(@"%@", line);
     MRTXSessionLogAppend(line);
     return st.gbufPSO;
@@ -6148,19 +6375,14 @@ BOOL encodePlanBGBufferReplay(id<MTLCommandBuffer> cmdBuf,
     if (outTrCount) *outTrCount = trCount;
     if (opCount + atCount + trCount == 0) return NO;
 
-    id<MTLRenderPipelineState> planBPso = planBEnsureGBufferPSO(cmdBuf.device);
+    id<MTLTexture> colorArr[4] = {outScene, outLightmap, outNormal, outMaterial};
+    id<MTLRenderPipelineState> planBPso = planBEnsureGBufferPSO(cmdBuf.device, colorArr);
     if (!planBPso) return NO;
 
     SEL encSel = @selector(renderCommandEncoderWithDescriptor:);
     IMP origEncImp = getOrigImp(cmdBuf, encSel);
     if (!origEncImp) return NO;
 
-    // Guarantee every MRT color attachment is non-nil and non-aliased (Metal validation safety).
-    id<MTLTexture> t0 = outScene;
-    id<MTLTexture> t1 = (outLightmap && outLightmap != t0) ? outLightmap : res.synthDiscardTex;
-    id<MTLTexture> t2 = (outNormal && outNormal != t0 && outNormal != t1) ? outNormal : res.synthDiscardTex;
-    id<MTLTexture> t3 = (outMaterial && outMaterial != t0 && outMaterial != t1 && outMaterial != t2) ? outMaterial : res.synthDiscardTex;
-    id<MTLTexture> colorArr[4] = {t0, t1, t2, t3};
 
     PlanBDrawHookGuard guard;
 
@@ -6220,7 +6442,7 @@ BOOL encodePlanBGBufferReplay(id<MTLCommandBuffer> cmdBuf,
             }
             if (d.passKind != curPassKind) {
                 metalrtx::PlanBGBufferUniforms gu{};
-                gu.alphaRef = isWater ? 0.05f : 0.5f;
+                gu.alphaRef = isWater ? 0.05f : (d.passKind == 1u ? 0.5f : 0.0f);
                 gu.passKind = static_cast<uint32_t>(d.passKind);
                 gu.lightmapChannelsMode = su.lightmapChannelsMode;
                 gu.normalEncodingMode = su.normalEncodingMode;
@@ -6420,13 +6642,22 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
     }
 
     MRTXCompiledPass *terrainPass = pack.gbuffersTerrainPass;
-    MRTXCompiledPass *cutoutPass = (pack.gbuffersTerrainCutoutPass && pack.gbuffersTerrainCutoutPass.pipelineState)
-        ? pack.gbuffersTerrainCutoutPass : terrainPass;
-    MRTXCompiledPass *waterPass = (pack.gbuffersWaterPass && pack.gbuffersWaterPass.pipelineState)
-        ? pack.gbuffersWaterPass : terrainPass;
+    auto programForKind = [&](unsigned kind) -> MRTXCompiledPass * {
+        switch (planb::drawProgram(kind, terrainPass.pipelineState != nil,
+                                  pack.gbuffersTerrainCutoutPass.pipelineState != nil,
+                                  pack.gbuffersWaterPass.pipelineState != nil)) {
+            case planb::DrawProgram::Cutout: return pack.gbuffersTerrainCutoutPass;
+            case planb::DrawProgram::Water: return pack.gbuffersWaterPass;
+            case planb::DrawProgram::Terrain: return terrainPass;
+            default: return nil;
+        }
+    };
+    MRTXCompiledPass *cutoutPass = programForKind(1);
+    MRTXCompiledPass *waterPass = programForKind(2);
 
     constexpr NSUInteger kRenderChunkGlobalBytes = 0x3e0;
     uint32_t opCount = 0, atCount = 0, trCount = 0;
+    uint32_t casterCount = 0;
     for (const PlanBRecordedDraw &d : draws) {
         if (!d.vb0 || !d.vb1 || !d.indexBuffer || !d.tex1 || d.indexCount == 0) continue;
         // The legacy ftransform path reads the Metal MVP directly. Validate the
@@ -6440,6 +6671,7 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
             MRTXFullReportError(@"planb", @"RenderChunk triangle stream out of bounds or unsupported topology");
             return NO;
         }
+        if (planb::isShadowCaster(d.passNumber)) ++casterCount;
         if (d.passKind == 2u) ++trCount;
         else if (d.passKind == 1u) ++atCount;
         else ++opCount;
@@ -6458,19 +6690,6 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
     if (outWrittenMask) *outWrittenMask = terrainWrittenMask | (trCount ? maskWater : 0);
     const uint32_t mipMask = pack.mipmappedColortexMask | pack.colortexMipmapsMask;
 
-    // Standard has no Java shadow caster pass. Honor textureSize/texelFetch
-    // and software depth comparisons even when the entire map is unoccluded.
-    const NSUInteger shadowSize = std::max<NSUInteger>(1, pack.shadowResolution);
-    auto emptyShadow = [&](MTLPixelFormat fmt, NSString *label) -> id<MTLTexture> {
-        id<MTLTexture> t = makePrivateTexture(res.device, shadowSize, shadowSize, fmt,
-            MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, label);
-        if (t) encodeClearColorTexture(cmdBuf, t, 1, 1, 1, 1, label);
-        return t;
-    };
-    if (pack.usesShadowDepth && !pack.neutralShadowDepth)
-        pack.neutralShadowDepth = emptyShadow(MTLPixelFormatR16Float, @"MRTX_UnoccludedDepth");
-    if (pack.usesShadowColor && !pack.neutralShadowColor)
-        pack.neutralShadowColor = emptyShadow(MTLPixelFormatRGBA8Unorm, @"MRTX_UnoccludedColor");
 
     uint32_t beforeTerrain = 0, clearBoth = 0;
     for (MRTXCompiledPass *cp in pack.passes) {
@@ -6507,10 +6726,10 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
             firstColor[i] = cc;
             clearOnTerrain |= bit;
         } else {
-            encodeClearColorTexture(cmdBuf, ctA, cc.red, cc.green, cc.blue, cc.alpha, @"MRTX_UnivClear");
+            if (!encodeClearColorTexture(cmdBuf, ctA, cc.red, cc.green, cc.blue, cc.alpha, @"MRTX_UnivClear")) return NO;
         }
-        if (ctB && (isPersistent || (clearBoth & bit)))
-            encodeClearColorTexture(cmdBuf, ctB, cc.red, cc.green, cc.blue, cc.alpha, @"MRTX_UnivClearB");
+        if (ctB && (isPersistent || (clearBoth & bit)) &&
+            !encodeClearColorTexture(cmdBuf, ctB, cc.red, cc.green, cc.blue, cc.alpha, @"MRTX_UnivClearB")) return NO;
         dirtyMips |= bit;
         if (isPersistent) {
             pack.persistentClearedMask |= bit;
@@ -6520,9 +6739,6 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
         pingFlip[i] = false;
     }
 
-    if (beforeTerrain && !encodeStage(planb::Stage::BeforeTerrain)) return NO;
-    generateReadMips(cmdBuf, activeColortex, dirtyMips,
-                     mipMask & (terrainPass.readMask | cutoutPass.readMask) & ~clearOnTerrain);
     SEL encSel = @selector(renderCommandEncoderWithDescriptor:);
     IMP origEncImp = getOrigImp(cmdBuf, encSel);
     if (!origEncImp) return NO;
@@ -6571,7 +6787,7 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
                               id<MTLTexture> __strong const *outTex, int outCount,
                               id<MTLTexture> __strong const *readOverrides) {
         [enc setRenderPipelineState:gp.pipelineState];
-        id<MTLDepthStencilState> dss = (gp.depthWriteEnabled || !res.planBDepthReadOnlyState)
+        id<MTLDepthStencilState> dss = (gp == pack.shadowPass || gp.depthWriteEnabled || !res.planBDepthReadOnlyState)
             ? res.planBDepthWriteState : res.planBDepthReadOnlyState;
         if (dss) [enc setDepthStencilState:dss];
         [enc setVertexBytes:&fu length:sizeof(fu) atIndex:2];
@@ -6599,6 +6815,7 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
         if (res.neutralSpecularTex) [enc setFragmentTexture:res.neutralSpecularTex atIndex:3];
         for (NSUInteger ti = 2; ti < gp.inputNames.count; ++ti) {
             NSString *inName = gp.inputNames[ti];
+            if (!inName.length) continue;
             NSString *low = inName.lowercaseString;
             id<MTLTexture> tex = nil;
             NSInteger ctxSlot = parseColortexSlotRuntime(inName);
@@ -6608,8 +6825,9 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
             else if (planb::depthSource(low.UTF8String ?: "", planb::Stage::Composite) == planb::DepthSource::Synced)
                 tex = readOverrides ? res.planBSyncedDepthTex : res.depthWhiteTex;
             else if (!readOverrides && [low hasPrefix:@"depthtex"]) tex = res.depthWhiteTex;
-            else tex = resolvePackInputTexture(inName, res, pack, activeColortex, nil, NO, NO, YES);
+            else tex = resolvePackInputTexture(inName, res, pack, activeColortex, nil, NO, NO, YES, YES);
             if (!tex || isOutputTexture(tex, outTex, outCount)) {
+                notePlanBSubstitution(pack, inName, tex ? @"Fragment input aliases color output, using neutral input" : @"Missing fragment texture, using neutral input");
                 if ([low hasPrefix:@"depthtex"] || [low hasPrefix:@"dhdepthtex"]) tex = res.depthWhiteTex ?: res.shadowWhiteTex;
                 else if ([low isEqualToString:@"noisetex"] || [low isEqualToString:@"noise"]) tex = res.noise256Tex ?: res.shadowWhiteTex;
                 else tex = res.shadowWhiteTex;
@@ -6618,6 +6836,7 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
         }
         for (NSUInteger vi = 0; vi < gp.vertexInputSlots.count; ++vi) {
             NSString *vName = gp.vertexInputSlots[vi];
+            if (!vName.length) continue;
             NSString *low = vName.lowercaseString;
             id<MTLTexture> vTex = nil;
             NSInteger vCtxSlot = parseColortexSlotRuntime(vName);
@@ -6628,8 +6847,9 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
             else if (planb::depthSource(low.UTF8String ?: "", planb::Stage::Composite) == planb::DepthSource::Synced)
                 vTex = readOverrides ? res.planBSyncedDepthTex : res.depthWhiteTex;
             else if (!readOverrides && [low hasPrefix:@"depthtex"]) vTex = res.depthWhiteTex;
-            else vTex = resolvePackInputTexture(vName, res, pack, activeColortex, nil, NO, NO, YES);
+            else vTex = resolvePackInputTexture(vName, res, pack, activeColortex, nil, NO, NO, YES, YES);
             if (!vTex || isOutputTexture(vTex, outTex, outCount)) {
+                notePlanBSubstitution(pack, vName, vTex ? @"Vertex input aliases color output, using neutral input" : @"Missing vertex texture, using neutral input");
                 vTex = ([low isEqualToString:@"noisetex"] || [low isEqualToString:@"noise"])
                     ? (res.noise256Tex ?: res.shadowWhiteTex)
                     : res.shadowWhiteTex;
@@ -6651,12 +6871,21 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
         NSUInteger curVB1Off = 0;
         id<MTLTexture> curTex0 = nil;
         id<MTLTexture> curTex1 = nil;
+        int32_t previousLayer = INT32_MIN;
+        const planb::LayerIDs layerIDs{pack.solidMaterial, pack.cutoutMaterial, pack.translucentMaterial};
 
         for (const PlanBRecordedDraw &d : draws) {
             if (d.passKind != wantKind) continue;
             if (!d.vb0 || !d.vb1 || !d.indexBuffer || !d.tex1 || d.indexCount == 0) continue;
+            if (gp == pack.shadowPass && !planb::isShadowCaster(d.passNumber)) continue;
+            const int32_t layer = planb::layerMaterial(d.passNumber, layerIDs);
+            if (previousLayer != layer) {
+                const int32_t entity[4] = {layer, 0, 0, 0};
+                [enc setVertexBytes:entity length:sizeof(entity) atIndex:8];
+                previousLayer = layer;
+            }
 
-            const MTLCullMode effCull = (gp.cullMode == MTLCullModeNone) ? MTLCullModeNone : d.cullMode;
+            const MTLCullMode effCull = (gp == pack.shadowPass || gp.cullMode == MTLCullModeNone) ? MTLCullModeNone : d.cullMode;
             if (effCull != curCull) {
                 [enc setCullMode:effCull];
                 curCull = effCull;
@@ -6751,6 +6980,85 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
         }
     };
 
+    // P02 and P03 are the verified casters. With no translucent caster layer,
+    // shadowtex0 and shadowtex1 refer to the same opaque depth snapshot.
+    auto encodeCasters = [&]() -> NSString * {
+        MRTXCompiledPass *sp = pack.shadowPass;
+        if (!sp.pipelineState) return @"No enabled shadow PSO";
+        if (!pack.cameraRelativeShadow) return @"Legacy chunk-local shadow shader, reconvert the pack";
+        if (!casterCount) return @"No RenderChunk casters this frame";
+        if (!res.depthCopyPSO || !res.nearestSampler) return @"Missing D32 to R32 copy pipeline or point sampler";
+        if (sp.trianglePull) {
+            for (const auto &d : draws) {
+                uint32_t info[4];
+                if (planb::isShadowCaster(d.passNumber) && d.indexCount && !triangleRange(d, info))
+                    return @"Shadow triangle stream out of bounds";
+            }
+        }
+        const NSUInteger size = pack.shadowResolution;
+        auto target = [&](MTLPixelFormat fmt, NSString *name) {
+            return makePrivateTexture(res.device, size, size, fmt,
+                MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, name);
+        };
+        if (!pack.casterDepth) pack.casterDepth = target(MTLPixelFormatDepth32Float, @"MRTX_ShadowD32");
+        if (!pack.casterDepthOpaque) pack.casterDepthOpaque = target(MTLPixelFormatR32Float, @"MRTX_ShadowTex01");
+        if (!pack.casterDepth || !pack.casterDepthOpaque) return @"Allocation failed for D32 or R32 shadow depth";
+
+        const NSUInteger n = sp.isVoidFragment ? 0 : sp.mrtColorSlots.count;
+        if (n > 2 || (!n && !sp.isVoidFragment)) return @"Unsupported shadow color attachment count";
+        id<MTLTexture> colors[2] = {};
+        for (NSUInteger i = 0; i < n; ++i) {
+            NSString *name = i < sp.outputTargets.count ? sp.outputTargets[i] : nil;
+            if ([name isEqualToString:@"shadowcolor0"]) {
+                if (!pack.casterColor0) pack.casterColor0 = target(MTLPixelFormatRGBA16Float, @"MRTX_ShadowColor0");
+                colors[i] = pack.casterColor0;
+            } else if ([name isEqualToString:@"shadowcolor1"]) {
+                if (!pack.casterColor1) pack.casterColor1 = target(MTLPixelFormatRGBA16Float, @"MRTX_ShadowColor1");
+                colors[i] = pack.casterColor1;
+            } else return @"Unsupported shadow color target";
+            if (!colors[i]) return @"Allocation failed for shadow color";
+            if (sp.mrtColorSlots[i].unsignedIntegerValue >= 8 || (i && colors[i] == colors[0]))
+                return @"Invalid or duplicate shadow color attachment";
+        }
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        const MTLLoadAction load = MTLLoadActionClear;
+        rpd.depthAttachment.texture = pack.casterDepth;
+        rpd.depthAttachment.loadAction = load;
+        rpd.depthAttachment.storeAction = MTLStoreActionStore;
+        rpd.depthAttachment.clearDepth = 1.0;
+        for (NSUInteger i = 0; i < n; ++i) {
+            auto att = rpd.colorAttachments[sp.mrtColorSlots[i].unsignedIntegerValue];
+            att.texture = colors[i];
+            att.loadAction = load;
+            att.storeAction = MTLStoreActionStore;
+            att.clearColor = MTLClearColorMake(1, 1, 1, 1);
+        }
+        id<MTLRenderCommandEncoder> enc =
+            reinterpret_cast<id<MTLRenderCommandEncoder> (*)(id, SEL, MTLRenderPassDescriptor *)>(origEncImp)(cmdBuf, encSel, rpd);
+        if (!enc) return false;
+        NSString *label = @"MRTX_ShadowOpaque";
+        enc.label = label;
+        // Forward depth. Bound slope bias to two shadow texels.
+        [enc setDepthBias:1.f slopeScale:1.f clamp:2.f / float(size)];
+        if (opCount) replayKind(enc, sp, 0, colors, int(n), nullptr);
+        if (atCount) replayKind(enc, sp, 1, colors, int(n), nullptr);
+        [enc endEncoding];
+        recordPassGraphDescriptor(rpd, label, nil, true, casterCount);
+        metalrtx::PostProcessUniforms dummy{};
+        if (!encodeFullscreenPass(cmdBuf, pack.casterDepthOpaque, res.depthCopyPSO, pack.casterDepth, nil, nil,
+                                    res.linearSampler, res.nearestSampler, dummy, pack.casterDepthOpaque.label)) return @"Shadow depth-copy encoder unavailable";
+        return nil;
+    };
+    if (pack.usesShadowDepth || pack.usesShadowColor) {
+        NSString *failure = encodeCasters();
+        pack.casterMapsReady = planb::useCasterMaps(pack.cameraRelativeShadow, casterCount, !failure);
+        if (failure) notePlanBSubstitution(pack, @"shadow", [failure stringByAppendingString:@", using full-size white maps"]);
+    }
+
+    if (beforeTerrain && !encodeStage(planb::Stage::BeforeTerrain)) return NO;
+    generateReadMips(cmdBuf, activeColortex, dirtyMips,
+                     mipMask & (terrainPass.readMask | cutoutPass.readMask) & ~clearOnTerrain);
+
     const BOOL splitCutoutPass = (cutoutPass != terrainPass) &&
                                  !sameUniversalAttachmentLayout(terrainPass, cutoutPass, pack);
 
@@ -6792,9 +7100,9 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
     if (pack.usesOpaqueDepth || probeFrame) {
         if (!res.opaqueDepthTex || !res.depthCopyPSO) return NO;
         metalrtx::PostProcessUniforms dummy{};
-        encodeFullscreenPass(cmdBuf, res.opaqueDepthTex, res.depthCopyPSO,
+        if (!encodeFullscreenPass(cmdBuf, res.opaqueDepthTex, res.depthCopyPSO,
                              res.planBDepthTex, nil, nil,
-                             res.linearSampler, res.nearestSampler, dummy, @"MRTX_PlanBOpaqueDepthCopy");
+                             res.linearSampler, res.nearestSampler, dummy, @"MRTX_PlanBOpaqueDepthCopy")) return NO;
     }
 
     dirtyMips |= terrainWrittenMask;
@@ -7017,7 +7325,7 @@ bool planBMaybeHookIndexedDraw(id enc, SEL _cmd, MTLPrimitiveType t, NSUInteger 
     du.isAlphaTest = 1u;
     du.alphaRef = isBlended ? 0.05f : 0.5f;
     du.pad = 0.0f;
-    planBResolveSunDir(snap, du.sunDirWorld);
+    planBDrawSun(snap, du.sunDirView);
     du.sunColor[0] = 1.0f; du.sunColor[1] = 0.96f; du.sunColor[2] = 0.88f; du.sunColor[3] = 1.0f;
     du.ambientColor[0] = 0.25f; du.ambientColor[1] = 0.30f; du.ambientColor[2] = 0.38f; du.ambientColor[3] = 1.0f;
 
@@ -7055,7 +7363,7 @@ bool planBMaybeHookIndexedDraw(id enc, SEL _cmd, MTLPrimitiveType t, NSUInteger 
     }
     planBHookedDraws().fetch_add(1, std::memory_order_relaxed);
     planBLiveFrameHookedDraws().fetch_add(1, std::memory_order_relaxed);
-    planBMaybeEmitTelemetry(mode, du.sunDirWorld);
+    planBMaybeEmitTelemetry(mode, du.sunDirView);
     return true;
 }
 
@@ -7091,6 +7399,40 @@ extern "C" int MetalRTXPlanBGetMode(void) {
 }
 // PLAN_B_PHASE1B_END
 
+// Called only from the existing frame-dump branch. Copy the immutable PSO
+// description before taking the capture lock to avoid reversing lock order.
+static NSDictionary *dumpPipelineLayout(id<MTLRenderPipelineState> state, bool &renderChunk) {
+    PlanBPSODescCache p{};
+    {
+        std::lock_guard<std::recursive_mutex> lock(planBState().mutex);
+        auto it = planBState().descs.find(reinterpret_cast<uintptr_t>((__bridge void *)state));
+        if (it == planBState().descs.end()) return nil;
+        p = it->second;
+    }
+    renderChunk = p.isRenderChunk4Attr;
+    NSMutableArray *attributes = [NSMutableArray array];
+    if (p.vertexDescriptor) {
+        for (NSUInteger i = 0; i < 31; ++i) {
+            MTLVertexAttributeDescriptor *a = p.vertexDescriptor.attributes[i];
+            if (a.format == MTLVertexFormatInvalid || a.bufferIndex >= 31) continue;
+            MTLVertexBufferLayoutDescriptor *layout = p.vertexDescriptor.layouts[a.bufferIndex];
+            [attributes addObject:@{@"index": @(i), @"format": @(a.format), @"offset": @(a.offset),
+                @"buffer": @(a.bufferIndex), @"stride": @(layout.stride), @"step": @(layout.stepFunction),
+                @"rate": @(layout.stepRate)}];
+        }
+    }
+    NSMutableArray *blend = [NSMutableArray array];
+    for (NSUInteger i = 0; i < kPlanBMaxColorAttachments; ++i) {
+        if (p.colorFormats[i] == MTLPixelFormatInvalid) continue;
+        [blend addObject:@{@"slot": @(i), @"format": @(p.colorFormats[i]), @"enabled": @(p.blendingEnabled[i]),
+            @"rgbOp": @(p.rgbBlendOp[i]), @"alphaOp": @(p.alphaBlendOp[i]), @"writeMask": @(p.writeMask[i]),
+            @"srcRGB": @(p.srcRGBBlend[i]), @"dstRGB": @(p.dstRGBBlend[i]),
+            @"srcAlpha": @(p.srcAlphaBlend[i]), @"dstAlpha": @(p.dstAlphaBlend[i])}];
+    }
+    return @{@"vertexAttributes": attributes, @"hasDescriptor": @(p.vertexDescriptor != nil),
+             @"blend": blend, @"depthFormat": @(p.depthFormat), @"stencilFormat": @(p.stencilFormat)};
+}
+
 void mrx_setRenderPipelineState(id self, SEL _cmd, id<MTLRenderPipelineState> state) {
     if (g_planBInDrawHook) {
         IMP orig = getOrigImp(self, _cmd);
@@ -7101,11 +7443,15 @@ void mrx_setRenderPipelineState(id self, SEL _cmd, id<MTLRenderPipelineState> st
     if (isCapturingFrame().load(std::memory_order_acquire)) {
         std::string label = state ? fromNSString(state.label) : std::string{};
         uint64_t hash = state ? hashPipelineState((__bridge const void *)state, label) : 0;
+        bool renderChunk = false;
+        NSDictionary *layout = dumpPipelineLayout(state, renderChunk);
         std::lock_guard<std::mutex> lock(captureMutex());
         auto it = activeEncoders().find(reinterpret_cast<uintptr_t>((__bridge void *)self));
         if (it != activeEncoders().end()) {
             it->second.pipelineLabel = std::move(label);
             it->second.pipelineHash = hash;
+            it->second.layout = layout;
+            it->second.renderChunk = renderChunk;
         }
     }
     IMP orig = getOrigImp(self, _cmd);
@@ -7180,6 +7526,11 @@ void trackBufferSlot(id self, bool isVertex, id<MTLBuffer> buffer, NSUInteger of
     if (it == activeEncoders().end()) return;
     BufferBinding &slot = isVertex ? it->second.vertexBuffers[index] : it->second.fragmentBuffers[index];
     slot = BufferBinding{static_cast<uint32_t>(index), len, static_cast<uint64_t>(offset), isBytes, bound};
+    if (isVertex && index == 0 && it->second.worldPass) {
+        it->second.vb0 = buffer;
+        it->second.inlineVB0 = (isBytes && bytesPtr && bytesLen)
+            ? [NSData dataWithBytes:bytesPtr length:std::min<NSUInteger>(bytesLen, 256)] : nil;
+    }
 
     if (isBytes && bytesPtr && bytesLen > 0) {
         sniffPass3UniformLocked(it->second, isVertex, index, bytesPtr, bytesLen, 0, MTLStorageModeShared, true);
@@ -8366,10 +8717,10 @@ void mrx_setFragmentTexture(id self, SEL _cmd, id<MTLTexture> texture, NSUIntege
     if (orig) reinterpret_cast<void (*)(id, SEL, id<MTLTexture>, NSUInteger)>(orig)(self, _cmd, texture, index);
 }
 
-void mrx_setFragmentTexturesRange(id self, SEL _cmd, const id<MTLTexture> __unsafe_unretained *textures, NSRange range) {
+void mrx_setFragmentTexturesRange(id self, SEL _cmd, const id<MTLTexture> __strong *textures, NSRange range) {
     if (g_planBInDrawHook) {
         IMP orig = getOrigImp(self, _cmd);
-        if (orig) reinterpret_cast<void (*)(id, SEL, const id<MTLTexture> __unsafe_unretained *, NSRange)>(orig)(self, _cmd, textures, range);
+        if (orig) reinterpret_cast<void (*)(id, SEL, const id<MTLTexture> __strong *, NSRange)>(orig)(self, _cmd, textures, range);
         return;
     }
     if (textures) {
@@ -8387,7 +8738,7 @@ void mrx_setFragmentTexturesRange(id self, SEL _cmd, const id<MTLTexture> __unsa
         for (NSUInteger i = 0; i < range.length; ++i) trackFragmentTexture(self, textures[i], range.location + i);
     }
     IMP orig = getOrigImp(self, _cmd);
-    if (orig) reinterpret_cast<void (*)(id, SEL, const id<MTLTexture> __unsafe_unretained *, NSRange)>(orig)(self, _cmd, textures, range);
+    if (orig) reinterpret_cast<void (*)(id, SEL, const id<MTLTexture> __strong *, NSRange)>(orig)(self, _cmd, textures, range);
 }
 
 static inline void vvP71RecordDraw(id enc) {
@@ -9655,6 +10006,10 @@ id<MTLRenderCommandEncoder> mrx_renderCommandEncoderWithDescriptor(id self, SEL 
             cur.passes.push_back(std::move(pass));
             ActiveEncoderState state;
             state.passVectorIndex = vecIdx;
+            if (redirectThisPass && !planBLastFrameDetectedVVAtomic().load(std::memory_order_relaxed)) {
+                state.worldPass = redirectedIndex + 1;
+                observeDumpDepthLocked(encoder);
+            }
             activeEncoders()[reinterpret_cast<uintptr_t>((__bridge void *)encoder)] = std::move(state);
         }
     }
@@ -9871,6 +10226,7 @@ void registerDeviceClass(id<MTLDevice> device) {
         if (!swizzledDeviceClasses().insert(ptr).second) return;
     }
     swizzleInstanceMethod(cls, @selector(newCommandQueue), reinterpret_cast<IMP>(mrx_newCommandQueue));
+    swizzleInstanceMethod(cls, @selector(newDepthStencilStateWithDescriptor:), reinterpret_cast<IMP>(mrx_newDepthState));
     swizzleInstanceMethod(cls, @selector(newCommandQueueWithMaxCommandBufferCount:), reinterpret_cast<IMP>(mrx_newCommandQueueMax));
     swizzleInstanceMethod(cls, @selector(newRenderPipelineStateWithDescriptor:error:), reinterpret_cast<IMP>(mrx_newRenderPipelineState));
     swizzleInstanceMethod(cls, @selector(newRenderPipelineStateWithDescriptor:options:reflection:error:), reinterpret_cast<IMP>(mrx_newRenderPipelineStateOpts));

@@ -165,6 +165,15 @@ void MRTXFullReportError(NSString *source, NSString *message);
 @property (nonatomic, assign) BOOL usesShadowColor;
 @property (nonatomic, strong) id<MTLTexture> neutralShadowDepth;
 @property (nonatomic, strong) id<MTLTexture> neutralShadowColor;
+@property (nonatomic, assign) BOOL cameraRelativeShadow;
+@property (nonatomic, assign) int32_t solidMaterial;
+@property (nonatomic, assign) int32_t cutoutMaterial;
+@property (nonatomic, assign) int32_t translucentMaterial;
+@property (nonatomic, assign) BOOL casterMapsReady;
+@property (nonatomic, strong) id<MTLTexture> casterDepth;
+@property (nonatomic, strong) id<MTLTexture> casterDepthOpaque;
+@property (nonatomic, strong) id<MTLTexture> casterColor0;
+@property (nonatomic, strong) id<MTLTexture> casterColor1;
 @property (nonatomic, assign) int lastDimensionId;             // resets persistent history when dimension changes
 @property (nonatomic, assign) uint64_t compileToken;           // monotonic id triggering 1-frame GPU probe
 @property (nonatomic, assign) BOOL needsSynthGBuffer;

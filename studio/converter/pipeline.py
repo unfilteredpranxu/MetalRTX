@@ -23,7 +23,7 @@ from .contract import (
     UNIVERSAL_FORMAT_VERSION,
 )
 from .gbuffer_analyzer import analyze_gbuffer_contract
-from .glsl_patcher import link_varying_interface, patch_fragment_pass, patch_vertex_pass
+from .glsl_patcher import _eval_simple_if_expr, link_varying_interface, patch_fragment_pass, patch_vertex_pass
 from .msl_compiler import CompileError, compile_geometry_pair_to_msl, compile_pass_to_msl, detect_toolchain
 from .preprocessor import PreprocessorError, expand_includes, extract_asset_bytes, load_pack_contents
 from .properties_parser import build_pack_config
@@ -233,6 +233,49 @@ def _detect_dialects(pass_reports: list[PassReport], contents_mode: str) -> list
     return sorted(dialects)
 
 
+def _renderchunk_materials(properties: str) -> dict[str, int]:
+    """Resolve layer representatives in the pack's own block ID namespace.
+
+    A layer is not a block state. Ignore qualified states and unknown guards
+    instead of assigning a state-specific or inactive ID to the whole layer.
+    """
+    representatives = {
+        "solid": ("stone",),
+        "cutout": ("oak_leaves", "leaves"),
+        "translucent": ("water", "flowing_water"),
+    }
+    wanted = {name for names in representatives.values() for name in names}
+    ids: dict[str, set[int]] = {}
+    # Stack entries hold (active, a prior arm was taken or undecidable).
+    stack: list[tuple[bool, bool]] = []
+    for line in re.sub(r"\\\r?\n[ \t]*", " ", properties).splitlines():
+        directive = re.match(r"^\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)", line)
+        if directive:
+            op, expr = directive.groups()
+            if op in ("if", "ifdef", "ifndef"):
+                cond = _eval_simple_if_expr(expr.strip(), 12104) if op == "if" else None
+                stack.append((cond is True, cond is not False))
+            elif stack and op == "endif":
+                stack.pop()
+            elif stack:
+                taken = stack[-1][1]
+                cond = True if op == "else" else _eval_simple_if_expr(expr.strip(), 12104)
+                stack[-1] = (not taken and cond is True, taken or cond is not False)
+            continue
+        if not all(active for active, _ in stack):
+            continue
+        entry = re.match(r"^\s*block\.(\d+)\s*=\s*(.*)", line)
+        if entry and int(entry[1]) <= 0x7fffffff:
+            for token in entry[2].partition("#")[0].split():
+                name = token.removeprefix("minecraft:")
+                if name in wanted:
+                    ids.setdefault(name, set()).add(int(entry[1]))
+    return {
+        layer: next((next(iter(ids[n])) for n in names if len(ids.get(n, ())) == 1), -1)
+        for layer, names in representatives.items()
+    }
+
+
 def convert_pack(
     input_path: str | Path,
     output_root: str | Path,
@@ -363,9 +406,10 @@ def convert_pack(
             geom_errors = list(vpatch.errors) + list(patch.errors)
             primary_logical = patch.output_targets[0] if patch.output_targets else "colortex0"
             if stage_guess == "shadow":
-                out_name = "shadowtex0"
+                # Color outputs are independent of the two shadow depth snapshots.
+                resolved_geom_targets = [t.replace("colortex", "shadowcolor") for t in patch.output_targets]
+                out_name = resolved_geom_targets[0] if resolved_geom_targets else "shadowcolor0"
                 pixel_format = "rgba16f"
-                resolved_geom_targets = ["shadowtex0"]
             else:
                 out_name = f"{primary_logical}_{dp.name}"
                 pixel_format = config.colortex_formats.get(primary_logical, "rgba16f")
@@ -796,12 +840,15 @@ def convert_pack(
         "colortex_clear": dict(config.colortex_clear),
         "colortex_clear_colors": dict(config.colortex_clear_colors),
         "colortex_mipmaps": dict(config.colortex_mipmaps),
-        "shadow": dict(config.shadow_config),
+        "shadow": {**config.shadow_config, "camera_relative": runtime_target == "universal"},
         "luts": bundled_luts,
         "profiles": config.profiles,
         "options": [opt.to_manifest_dict() for opt in config.options],
         "passes": manifest_passes,
     }
+    if runtime_target == "universal":
+        block_props = next((s for path, s in contents.files.items() if path.lower() == "block.properties"), "")
+        manifest["renderchunk_materials"] = _renderchunk_materials(block_props)
     (pack_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
     # Step 4: Validate generated .mclpack statically.
@@ -895,7 +942,9 @@ def convert_pack(
     (pack_dir / "conversion_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     zip_path_str: str | None = None
-    if make_zip:
+    # Keep failed universal builds available for diagnostics, never package
+    # their incomplete program lists as installable archives.
+    if make_zip and (success or runtime_target != "universal"):
         zp = out_root / f"{resolved_pack_id}.mclpack.zip"
         _write_mclpack_zip(pack_dir, zp)
         zip_path_str = str(zp)

@@ -729,3 +729,11 @@ Reconvert the original Java pack with the updated Studio, pair it with a new `un
 1. Build the updated `MetalRTX.dylib` with manual macOS CI on `universal-gbuffers` and transfer it via LocalSend to LiveContainer Tweaks with the existing universal pack.
 2. Toggle `GBuf Debug` on-device (`C0 Albedo`, `C1 Lightmap`, `C2 Normals`, `C3 Material`, `Linear Depth`) to verify BSL's forward-lit `C0` terrain and `depthtex0` linear depth range/Z-convention, then verify clean BSL daylight rendering.
 3. Re-sweep `MakeUp`, `Complementary`, and `SEUS` to pick up the `output_targets` reconciliation fix, then proceed to M6 (`gbuffers_entities` / `gbuffers_skybasic` / `gbuffers_clouds` / `shadow` replay).
+
+
+### Prompt 061 · 2026-12-28 · Gate 2C and confirmed Gate 3 paths
+
+- Standard 26.70 Plan B now matches each MRT and seed copy format. Normals use the live camera and sun direction follows the pack orbit. Studio preserves local shader variables and reports conversion failures before ZIP publication.
+- P02 and P03 generate the shared shadow depth and shadow color. P02, P03 and P10 receive layer IDs from block.properties. Other world draws gain capture-only signatures for later identification. No new entity, hand or sky routes.
+- Four C++ suites and 38 Studio tests passed. The High pack converted and compiled to iOS AIR for all 22 selected programs. A macOS runtime build and live A16 confirmation are pending, including scaled MetalFX and the next frame dump.
+- [Engineering log](docs/agent_logs/2026-12-28_061_gate2c_planb.md)

@@ -657,6 +657,14 @@ struct SynthGBufferOut {
 // Writes real live scene color into sceneColorSlot, real outdoor skylight + blocklight into
 // lightmapSlot/lightmapChannels, smooth reconstructed view/world/octahedral normals into normalSlot,
 // and sky/terrain material mask into materialSlot.
+// Both depth inputs here are native Metal samples. Unproject in GL clip
+// space with the same inverse the pack receives, before any fullscreen Y flip.
+static inline float3 planbViewPoint(float2 uv, float d, float reversed, float4x4 inverseProjection) {
+    float z = normalizeDepth(d, reversed);
+    float4 h = inverseProjection * float4(2.0 * uv.x - 1.0, 1.0 - 2.0 * uv.y, 2.0 * z - 1.0, 1.0);
+    return h.xyz / h.w;
+}
+
 fragment SynthGBufferOut mrtx_synth_gbuffer_frag(
     FullscreenOut in [[stage_in]],
     texture2d<float> colorTex [[texture(0)]],
@@ -665,16 +673,13 @@ fragment SynthGBufferOut mrtx_synth_gbuffer_frag(
     texture2d<float> ssShadowTex [[texture(3)]],
     sampler linSamp [[sampler(0)]],
     sampler nearSamp [[sampler(1)]],
-    constant MRTXSynthGBufferUniforms &su [[buffer(0)]]
+    constant MRTXSynthGBufferUniforms &su [[buffer(0)]],
+    constant float4x4 &inverseProjection [[buffer(1)]],
+    constant float4x4 &inverseView [[buffer(2)]]
 ) {
     float2 t = max(su.texelSize, float2(1e-5));
     float2 uvC = clamp(in.uv, 0.0, 1.0);
-    float3 rawCol = colorTex.sample(linSamp, uvC).rgb;
-    float3 cleanCol = float3(
-        isfinite(rawCol.r) ? clamp(rawCol.r, 0.0, 4.0) : 0.0,
-        isfinite(rawCol.g) ? clamp(rawCol.g, 0.0, 4.0) : 0.0,
-        isfinite(rawCol.b) ? clamp(rawCol.b, 0.0, 4.0) : 0.0
-    );
+    float3 cleanCol = colorTex.sample(linSamp, uvC).rgb;
 
     float dC = depthTex0.sample(nearSamp, uvC);
     float dL = depthTex0.sample(nearSamp, clamp(uvC + float2(-t.x, 0.0), 0.0, 1.0));
@@ -684,7 +689,7 @@ fragment SynthGBufferOut mrtx_synth_gbuffer_frag(
 
     float nC = clamp(normalizeDepth(dC, su.isDepthReversed), 0.0, 1.0);
     float nOpaque = clamp(normalizeDepth(depthTex1.sample(nearSamp, uvC).r, su.isDepthReversed), 0.0, 1.0);
-    bool isSky = (nC >= 0.9995);
+    bool isSky = nC >= 1.0;
 
     float zC = linearizeDepth(nC, su.nearPlane, su.farPlane);
     float zOpaque = linearizeDepth(nOpaque, su.nearPlane, su.farPlane);
@@ -702,20 +707,28 @@ fragment SynthGBufferOut mrtx_synth_gbuffer_frag(
     float shadowGain = mix(1.0, mix(0.76, 1.0, ssShadow), 1.0 - emissive);
     float3 shadedCol = cleanCol * shadowGain;
 
-    // 4-tap closer-derivative view-space normal with strict zero-length NaN guard.
-    float3 pC = reconstructViewPos(uvC, dC, su.isDepthReversed, su.nearPlane, su.farPlane, t);
-    float3 pL = reconstructViewPos(clamp(uvC + float2(-t.x, 0.0), 0.0, 1.0), dL, su.isDepthReversed, su.nearPlane, su.farPlane, t);
-    float3 pR = reconstructViewPos(clamp(uvC + float2( t.x, 0.0), 0.0, 1.0), dR, su.isDepthReversed, su.nearPlane, su.farPlane, t);
-    float3 pU = reconstructViewPos(clamp(uvC + float2(0.0, -t.y), 0.0, 1.0), dU, su.isDepthReversed, su.nearPlane, su.farPlane, t);
-    float3 pD = reconstructViewPos(clamp(uvC + float2(0.0,  t.y), 0.0, 1.0), dD, su.isDepthReversed, su.nearPlane, su.farPlane, t);
-
-    float3 dX = (abs(pR.z - pC.z) < abs(pC.z - pL.z)) ? (pR - pC) : (pC - pL);
-    float3 dY = (abs(pD.z - pC.z) < abs(pC.z - pU.z)) ? (pD - pC) : (pC - pU);
-    float3 rawN = cross(dX, dY);
-    float lenSq = dot(rawN, rawN);
-    float3 safeN = (isSky || !isfinite(lenSq) || lenSq <= 1e-8)
-        ? float3(0.0, 0.0, -1.0)
-        : (rawN * rsqrt(lenSq));
+    // Sky has no surface normal. Never divide by the homogeneous w of
+    // a far-plane sample, including a sky neighbor of a terrain silhouette.
+    float3 safeN = float3(0.0, 0.0, 1.0);
+    if (!isSky) {
+        float3 center = planbViewPoint(uvC, dC, su.isDepthReversed, inverseProjection);
+        float3 dx = float3(0.0), dy = float3(0.0);
+        if (uvC.x > t.x && normalizeDepth(dL, su.isDepthReversed) < 1.0)
+            dx = center - planbViewPoint(uvC - float2(t.x, 0), dL, su.isDepthReversed, inverseProjection);
+        if (uvC.x + t.x < 1.0 && normalizeDepth(dR, su.isDepthReversed) < 1.0) {
+            float3 r = planbViewPoint(uvC + float2(t.x, 0), dR, su.isDepthReversed, inverseProjection) - center;
+            if (dot(dx,dx) == 0.0 || abs(r.z) < abs(dx.z)) dx = r;
+        }
+        if (uvC.y > t.y && normalizeDepth(dU, su.isDepthReversed) < 1.0)
+            dy = center - planbViewPoint(uvC - float2(0, t.y), dU, su.isDepthReversed, inverseProjection);
+        if (uvC.y + t.y < 1.0 && normalizeDepth(dD, su.isDepthReversed) < 1.0) {
+            float3 b = planbViewPoint(uvC + float2(0, t.y), dD, su.isDepthReversed, inverseProjection) - center;
+            if (dot(dy,dy) == 0.0 || abs(b.z) < abs(dy.z)) dy = b;
+        }
+        float3 n = cross(dy, dx);
+        float len2 = dot(n, n);
+        if (len2 > 0.0) safeN = (dot(n, -center) < 0.0 ? -n : n) * rsqrt(len2);
+    }
 
     // Real outdoor skylight + blocklight modulated by ssShadow & emissives.
     float sl = isSky ? 1.0 : clamp(su.skyLightLevel * mix(0.82, 1.0, ssShadow), 0.08, 1.0);
@@ -736,12 +749,15 @@ fragment SynthGBufferOut mrtx_synth_gbuffer_frag(
         lmOut = float4(bl, sl, emissive, ssShadow);
     }
 
+    float3 worldN = (inverseView * float4(safeN, 0.0)).xyz;
     float4 normOut;
-    if (su.normalEncodingMode == 2) {
-        float2 oct = mrtxEncodeOctahedral(safeN);
-        normOut = float4(oct.x, oct.y, bl, 1.0);
+    if (su.normalEncodingMode == 3) {
+        normOut = float4(mrtxEncodeSEUSSpheremap(safeN), bl, 1.0);
+    } else if (su.normalEncodingMode == 2) {
+        normOut = float4(mrtxEncodeOctahedral(worldN), bl, 1.0);
     } else {
-        normOut = float4(safeN * 0.5 + 0.5, 1.0);
+        float3 n = su.normalEncodingMode == 1 ? worldN : safeN;
+        normOut = float4(n * 0.5 + 0.5, 1.0);
     }
 
     // Material ID encoding (SEUS-Renewed colortex3): 0 = sky, 1 = land/terrain, 6 = water.
@@ -1252,7 +1268,7 @@ struct alignas(16) PlanBDrawUniforms {
     uint32_t isAlphaTest;     // non-zero enables alpha-test discard
     float alphaRef;           // alpha-test threshold
     float pad;                // 16-byte alignment padding
-    float sunDirWorld[4];     // world-space direction toward sun
+    float sunDirView[4];      // same space as sunPosition and the debug normal
     float sunColor[4];        // linear sun color
     float ambientColor[4];    // linear ambient color
 };
@@ -1280,7 +1296,7 @@ struct PlanBRenderChunkIn {
 
 struct PlanBRenderChunkOut {
     float4 position [[position]];
-    float3 v_worldPos;
+    float3 v_viewPos;
     float2 v_texcoord0;
     float2 v_lightmapUV;
     float4 v_color0;
@@ -1318,7 +1334,7 @@ struct PlanBDrawUniforms {
     uint isAlphaTest;       // non-zero enables alpha-test discard
     float alphaRef;
     float pad;
-    float4 sunDirWorld;
+    float4 sunDirView;
     float4 sunColor;
     float4 ambientColor;
 };
@@ -1332,15 +1348,7 @@ vertex PlanBRenderChunkOut planb_renderchunk_vs(
     // Use verified column-major u_modelViewProj directly (0x0B0).
     out.position = u.u_modelViewProj * localPos;
 
-    // Camera-relative world position from column-major u_modelView (0x0F0)
-    // and orthonormal u_view rotation (0x030), avoiding unverified u_model[0].
-    float3 viewPos = (u.u_modelView * localPos).xyz;
-    float3x3 invViewRot = transpose(float3x3(
-        u.u_view[0].xyz,
-        u.u_view[1].xyz,
-        u.u_view[2].xyz
-    ));
-    out.v_worldPos = invViewRot * viewPos;
+    out.v_viewPos = (u.u_modelView * localPos).xyz;
 
     // Bedrock 26.70 packs a per-vertex flag in bit 15 (0x8000 / +0.5) of
     // ushort2Normalized a_texcoord0. Decode BEFORE rasterizer interpolation using
@@ -1368,6 +1376,8 @@ fragment float4 planb_renderchunk_fs(
     constant PlanBDrawUniforms &u [[buffer(0)]]
 ) {
     constexpr sampler atlasSamp(mag_filter::nearest, min_filter::nearest, mip_filter::linear, address::clamp_to_edge);
+    // Evaluate derivatives before any alpha-test discard breaks the quad.
+    float3 rawN = cross(dfdy(in.v_viewPos), dfdx(in.v_viewPos));
     float2 matUV = in.v_texcoord0;
     float4 matSample = s_MatTexture.sample(atlasSamp, matUV);
     if (u.alphaRef > 0.0 && matSample.a < u.alphaRef) {
@@ -1378,13 +1388,12 @@ fragment float4 planb_renderchunk_fs(
 
     // Outward flat geometric normal in Metal top-left window coordinates (+y down):
     // cross(dfdy, dfdx) points outward on front-facing terrain quads; orient toward
-    // the eye (-v_worldPos) so two-sided alpha-test cards remain properly lit.
-    float3 rawN = cross(dfdy(in.v_worldPos), dfdx(in.v_worldPos));
+    // the eye (-v_viewPos) so two-sided alpha-test cards remain properly lit.
     float lenSq = dot(rawN, rawN);
-    float3 n = (isfinite(lenSq) && lenSq > 1e-12)
+    float3 n = (isfinite(lenSq) && lenSq > 0.0)
         ? (rawN * rsqrt(lenSq))
         : float3(0.0, 1.0, 0.0);
-    if (dot(n, -in.v_worldPos) < 0.0) {
+    if (dot(n, -in.v_viewPos) < 0.0) {
         n = -n;
     }
 
@@ -1398,7 +1407,7 @@ fragment float4 planb_renderchunk_fs(
     }
     if (u.mode == 3u) {
         // SunLit: wrap diffuse + hemisphere ambient so vertical foliage/sides stay readable at noon.
-        float3 sunDir = u.sunDirWorld.xyz;
+        float3 sunDir = u.sunDirView.xyz;
         float sunLenSq = dot(sunDir, sunDir);
         float3 safeSunDir = (isfinite(sunLenSq) && sunLenSq > 1e-12)
             ? (sunDir * rsqrt(sunLenSq))
@@ -1545,6 +1554,8 @@ fragment PlanBGBufFragOut planb_gbuffer_fs(
     constant PlanBGBufferUniforms &u [[buffer(0)]]
 ) {
     constexpr sampler atlasSamp(mag_filter::nearest, min_filter::nearest, mip_filter::linear, address::clamp_to_edge);
+    // Derivatives must execute in a complete fragment quad before any discard.
+    float3 rawViewN = cross(dfdy(in.v_viewPos), dfdx(in.v_viewPos));
     float4 matSample = s_MatTexture.sample(atlasSamp, in.v_texcoord0);
     if (u.alphaRef > 0.0 && matSample.a < u.alphaRef) {
         discard_fragment();
@@ -1577,7 +1588,7 @@ fragment PlanBGBufFragOut planb_gbuffer_fs(
     }
 
     // Out0 (colortex0): matches MRTX_SynthGBufferPrePass gamma/sRGB-encoded color space.
-    float3 albedoRGB = clamp(matSample.rgb * in.v_color0.rgb, float3(0.0), float3(4.0));
+    float3 albedoRGB = matSample.rgb * in.v_color0.rgb;
     float albedoA = clamp(matSample.a, 0.0, 1.0);
 
     // Out1 (colortex1): true vertex (blockLight, skyLight) encoded per gbufferContract.lm.
@@ -1598,9 +1609,8 @@ fragment PlanBGBufFragOut planb_gbuffer_fs(
     }
 
     // Out2 (colortex2): outward eye-facing view-space normal in Metal top-left window coords.
-    float3 rawViewN = cross(dfdy(in.v_viewPos), dfdx(in.v_viewPos));
     float vLenSq = dot(rawViewN, rawViewN);
-    float3 safeViewN = (isfinite(vLenSq) && vLenSq > 1e-12)
+    float3 safeViewN = (isfinite(vLenSq) && vLenSq > 0.0)
         ? (rawViewN * rsqrt(vLenSq))
         : float3(0.0, 0.0, 1.0);
     if (dot(safeViewN, -in.v_viewPos) < 0.0) {

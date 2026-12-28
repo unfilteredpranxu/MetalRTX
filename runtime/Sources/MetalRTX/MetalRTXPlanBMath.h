@@ -314,6 +314,7 @@ static inline bool planBExtractLiveCamera(const float *vertBuf0Floats,
 
 // P01 is index zero. Classify only after matching the RenderChunk signature.
 static inline uint8_t planBClassifyPassKind(bool blendingEnabled, uint32_t worldPassIndex) {
+    if (worldPassIndex == 1u) return 0; // P02 opaque, even with an inherited blend descriptor.
     if (worldPassIndex == 2u) return 1; // P03
     if (blendingEnabled || worldPassIndex == 9u) return 2; // P10
     return 0;

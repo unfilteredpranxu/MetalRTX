@@ -32,13 +32,47 @@ from .vsh_lifter import lift_vsh_varyings
 from .renderchunk import TRIANGLE_INPUTS
 from .contract import UniformMapping
 
-_MRTX_SHADOW2D_HELPER_GLSL = """vec4 _mrtx_shadow2D(sampler2D _s, vec3 _c) {
-    if (_c.x < 0.0 || _c.x > 1.0 || _c.y < 0.0 || _c.y > 1.0 || _c.z <= 0.0 || _c.z >= 1.0) {
-        return vec4(1.0);
+
+_RENDER_STAGES = (
+    "NONE SKY SUNSET CUSTOM_SKY SUN MOON STARS VOID TERRAIN_SOLID TERRAIN_CUTOUT_MIPPED "
+    "TERRAIN_CUTOUT ENTITIES BLOCK_ENTITIES DESTROY OUTLINE DEBUG HAND_SOLID "
+    "TERRAIN_TRANSLUCENT TRIPWIRE PARTICLES CLOUDS RAIN_SNOW WORLD_BORDER HAND_TRANSLUCENT"
+).split()
+_STAGE_DEFINES = "\n".join(
+    f"#ifndef MC_RENDER_STAGE_{name}\n#define MC_RENDER_STAGE_{name} {n}\n#endif"
+    for n, name in enumerate(_RENDER_STAGES)
+)
+
+
+def _property_globals(mapping, bindings, options):
+    """Let the GLSL compiler resolve locals that shadow a property uniform.
+
+    A non-const global initializer reads the live UBO for each invocation.
+    It also works inside functions, macros and parameter lists with the same
+    name, where textual expansion would replace a declaration or its uses.
+    """
+    declarations = []
+    for name in sorted(mapping.keys() & (bindings or {}).keys()):
+        expr, _ = _replace_identifier_map(mapping.pop(name), options)
+        declarations.append(f"{bindings[name].glsl_type} {name} = {expr};\n")
+    return "".join(declarations)
+
+_MRTX_SHADOW2D_HELPER_GLSL = """vec4 _mrtx_shadow2D(sampler2D _s, vec3 _c, bool _filter) {
+    if (_c.x < 0.0 || _c.x > 1.0 || _c.y < 0.0 || _c.y > 1.0 || _c.z <= 0.0) return vec4(1.0);
+    // R32 is a software comparison sampler. Filter visibility, never depth.
+    ivec2 size = textureSize(_s, 0);
+    ivec2 hi = size - 1;
+    vec2 p = _c.xy * vec2(size) - 0.5;
+    if (!_filter) {
+        float d = texelFetch(_s, clamp(ivec2(floor(p + 0.5)), ivec2(0), hi), 0).r;
+        return vec4(vec3(step(_c.z, d)), 1.0);
     }
-    float _d = texture(_s, _c.xy).r;
-    float _lit = (_c.z <= _d) ? 1.0 : 0.0;
-    return vec4(_lit, _lit, _lit, 1.0);
+    ivec2 a = clamp(ivec2(floor(p)), ivec2(0), hi);
+    ivec2 b = clamp(ivec2(floor(p)) + 1, ivec2(0), hi);
+    vec4 v = step(vec4(_c.z), vec4(texelFetch(_s, a, 0).r, texelFetch(_s, ivec2(b.x, a.y), 0).r,
+                                  texelFetch(_s, ivec2(a.x, b.y), 0).r, texelFetch(_s, b, 0).r));
+    vec2 f = fract(p);
+    return vec4(vec3(mix(mix(v.x, v.y, f.x), mix(v.z, v.w, f.x), f.y)), 1.0);
 }"""
 
 _CORE_IN_450_EXTENSIONS = {
@@ -133,7 +167,7 @@ _CONST_SPECIAL_IRIS_RE = re.compile(
     r"[ \t]*=[ \t]*([^;\r\n]+);[ \t]*(?://.*)?$"
 )
 
-_DEPTH_SAMPLERS = {"depthtex0", "depthtex1", "depthtex2"}
+_DEPTH_SAMPLERS = {"depthtex0", "depthtex1", "depthtex2", "shadowtex0", "shadowtex1"}
 _XYZW = ("x", "y", "z", "w")
 
 _GEOM_SAMPLER_ALIASES: dict[str, str] = {
@@ -652,7 +686,7 @@ def patch_vertex_pass(
     }
     cleaned_lines, converted_bool_opts = _convert_statement_level_ifdefs(cleaned_lines, const_bool_options, warnings)
     body = "\n".join(cleaned_lines)
-    body, uses_shadow2d_cmp = _rewrite_compat_samplers(body)
+    body, uses_shadow2d_cmp = _rewrite_compat_samplers(body, pack_constants, raw_src)
     body = _rename_reserved_sampler_params(body)
 
     # Detect whether pack uses GL-convention projection matrices for gl_Position.
@@ -724,10 +758,14 @@ def patch_vertex_pass(
     proj_expr = "mrtx_shu.shadowProjection" if is_shadow else "mrtx_eu.gbufferProjection"
     proj_inv_expr = "mrtx_shu.shadowProjectionInverse" if is_shadow else "mrtx_eu.gbufferProjectionInverse"
     mvp_expr = f"({proj_expr} * {mv_expr})"
+    # RenderChunk vertices are chunk-local. Receivers reconstruct camera-relative
+    # world positions, so apply the same transform before the pack's distortion.
+    position = ("(mrtx_eu.gbufferModelViewInverse * _mrtx_rc.u_modelView * vec4(a_position, 1.0))"
+                if is_shadow else "vec4(a_position, 1.0)")
 
     if uses_ftransform:
         if is_shadow:
-            ft_expr = "(mrtx_shu.shadowProjection * mrtx_shu.shadowModelView * vec4(a_position, 1.0))"
+            ft_expr = f"({mvp_expr} * {position})"
         elif uses_gl_proj_expr:
             # Mixed case: keep clip Z in GL [-1, 1] until wrapper remaps once to Metal [0, 1].
             ft_expr = "_mrtx_metal_to_gl_clip(_mrtx_rc.u_modelViewProj * vec4(a_position, 1.0))"
@@ -741,7 +779,7 @@ def patch_vertex_pass(
     pull_triangles = bool(re.search(r"\b(?:vaNormal|gl_Normal|at_tangent)\b", _strip_comments_keep_newlines(body)))
     need_rigid_inv = False
     vert_map: dict[str, str] = {
-        "vaPosition": "a_position",
+        "vaPosition": f"{position}.xyz" if is_shadow else "a_position",
         "vaColor": "a_color0",
         "vaUV0": "_mrtx_dec_uv0",
         "vaUV1": "ivec2(0)",
@@ -755,7 +793,7 @@ def patch_vertex_pass(
         "projectionMatrixInverse": proj_inv_expr,
         "normalMatrix": f"mat3({mv_expr})",
         "textureMatrix": "mat4(1.0)",
-        "gl_Vertex": "vec4(a_position, 1.0)",
+        "gl_Vertex": position,
         "gl_Color": "a_color0",
         "gl_Normal": "_mrtx_face",
         "gl_MultiTexCoord0": "vec4(_mrtx_dec_uv0, 0.0, 1.0)",
@@ -778,17 +816,18 @@ def patch_vertex_pass(
 
     # Rewrite declared Iris/OptiFine built-in uniforms (mrtx_eu / mrtx_shu / mrtx_u), including macro RHS.
     uniform_expr_map = {k: active_uniform_map[k].expr for k in declared_uniform_names if k in active_uniform_map}
-    for k in declared_uniform_names & (property_bindings or {}).keys():
-        uniform_expr_map[k], _ = _replace_identifier_map(uniform_expr_map[k], option_expr_map)
+    property_globals = _property_globals(uniform_expr_map, property_bindings, option_expr_map)
     body, _ = _replace_uniform_identifiers_safe(body, uniform_expr_map)
     body, _ = _rewrite_macro_rhs_symbols(body, uniform_expr_map)
     body = _neutralize_ubo_field_macros(body, uniform_expr_map)
+    body = property_globals + body
 
     # Emit typed defaults for custom vertex attributes (mc_Entity, mc_midTexCoord, at_tangent,
     # at_midBlock, blockEntityId, etc.) stripped above. Never shadow linked out varyings
     # (e.g. shared #ifdef VERTEX_SHADER out / #ifdef FRAGMENT_SHADER in declarations).
     linked_varying_names = {lv.name for lv in varying_link.internal_varyings} | {lv.name for lv in varying_link.linked}
     attr_fallback_decls: list[str] = []
+    entity_init = ""
     seen_attr_fb: set[str] = set()
     body_attr_scan = _strip_comments_keep_newlines(body)
     for aname in sorted(set(custom_attr_types.keys()) | {"mc_Entity", "mc_midTexCoord", "at_tangent", "at_midBlock"}):
@@ -804,7 +843,17 @@ def patch_vertex_pass(
             atype = custom_attr_types.get(aname, "vec4" if aname in ("mc_Entity", "at_tangent", "at_midBlock") else "vec2")
             if atype in _BUILTIN_VARYING_TYPES:
                 seen_attr_fb.add(aname)
-                attr_fallback_decls.append(f"const {atype} {aname} = {_zero_for_attr_type(atype, aname)};")
+                if aname == "mc_Entity" and vertex_layout == "renderchunk":
+                    # Separate from the seven locked uniform blocks. Shadow and
+                    # terrain consume exactly the same per-layer material.
+                    attr_fallback_decls.extend([
+                        "layout(std140, set=2, binding=8) uniform MRTXLayer { ivec4 entity; } _mrtx_layer;",
+                        f"{atype} mc_Entity;",
+                    ])
+                    width = int(atype[-1]) if atype[-1] in "234" else 1
+                    entity_init = f"    mc_Entity = {atype}(_mrtx_layer.entity.{'xyzw'[:width]});"
+                else:
+                    attr_fallback_decls.append(f"const {atype} {aname} = {_zero_for_attr_type(atype, aname)};")
 
     fallback_globals: list[str] = []
     seen_fb: set[str] = set()
@@ -821,6 +870,7 @@ def patch_vertex_pass(
             "",
             "void main() {",
             *(["    _mrtx_load_triangle();"] if pull_triangles else []),
+            *([entity_init] if entity_init else []),
             "    _mrtx_dec_uv0 = vec2(uvec2(round(a_texcoord0 * 65535.0)) & uvec2(32767u)) / 32768.0;",
             "    vec2 _mrtx_lm = round(a_texcoord1 * 65535.0);",
             "    float _mrtx_lm_max = max(_mrtx_lm.x, _mrtx_lm.y);",
@@ -831,6 +881,9 @@ def patch_vertex_pass(
             "    _mrtx_v_lmUV = _mrtx_dec_lm;",
             "    _mrtx_user_main();",
         ]
+        if is_shadow:
+            # GL shadow UV = clip.xy * .5 + .5, with no fullscreen UV inversion.
+            wrapper_lines.append("    gl_Position.y = -gl_Position.y;")
         if uses_gl_proj_expr:
             wrapper_lines.append("    gl_Position.z = 0.5 * (gl_Position.z + gl_Position.w);")
         wrapper_lines.append("}")
@@ -915,6 +968,7 @@ def patch_vertex_pass(
 
     header_parts: list[str] = [
         "#version 450",
+        _STAGE_DEFINES,
         f"// Patched by MetalRTX Studio (vertex pass: {pass_name}, stage: {pass_stage}, source GLSL: {source_version}, target: universal)",
         "#ifndef MC_VERSION",
         "#define MC_VERSION 12104",
@@ -1537,11 +1591,19 @@ def _replace_identifier_map(code: str, mapping: dict[str, str]) -> tuple[str, se
     return new_code, used
 
 
-def _rewrite_compat_samplers(code: str) -> tuple[str, bool]:
+def _rewrite_compat_samplers(
+    code: str, constants: dict[str, tuple[str, str]] | None = None, declarations: str = "",
+) -> tuple[str, bool]:
     # Lower legacy GLSL 120 shadow2D(s, vec3(uv, refZ)) using real depth comparison helper
     # (runtime binds shadowtex0/1 as R32Float texture2d<float>, NOT hardware depth2d).
     uses_shadow2d_cmp = False
-    shadow_call_re = re.compile(r"\b(shadow2DLod|shadow2DProj|shadow2D)\s*\(")
+    compares = set(re.findall(r"\bsampler2DShadow\s+(\w+)", _strip_comments_keep_newlines(declarations or code)))
+    functions = r"shadow2DLod|shadow2DProj|shadow2D"
+    if compares:
+        functions += r"|textureLod|textureProj|texture"
+    shadow_call_re = re.compile(r"\b(" + functions + r")\s*\(")
+    directives = constants or {}
+    default = directives.get("shadowHardwareFiltering", ("bool", "false"))
     parts: list[str] = []
     pos = 0
     while True:
@@ -1566,15 +1628,18 @@ def _rewrite_compat_samplers(code: str) -> tuple[str, bool]:
             parts.append(code[m.start() :])
             break
         args = _split_top_level_args(code[open_p + 1 : close_p])
-        if fn == "shadow2D" and len(args) >= 2:
+        modern = fn.startswith("texture")
+        if len(args) >= 2 and (not modern or args[0].strip() in compares):
             uses_shadow2d_cmp = True
-            parts.append(f"_mrtx_shadow2D({args[0]}, {args[1]})")
-        elif fn == "shadow2DLod" and len(args) >= 3:
-            uses_shadow2d_cmp = True
-            parts.append(f"_mrtx_shadow2D({args[0]}, {args[1]})")
-        elif fn == "shadow2DProj" and len(args) >= 2:
-            uses_shadow2d_cmp = True
-            parts.append(f"_mrtx_shadow2D({args[0]}, ({args[1]}).xyz / max(({args[1]}).w, 1e-5))")
+            sampler_name = args[0].strip()
+            index = "1" if sampler_name.startswith("shadowtex1") else "0"
+            flag = directives.get("shadowHardwareFiltering" + index, default)[1].lower()
+            bilinear = "true" if flag in ("true", "1") or sampler_name.endswith("HW") else "false"
+            coord = args[1]
+            if fn.endswith("Proj"):
+                coord = f"({coord}).xyz / ({coord}).w"
+            call = f"_mrtx_shadow2D({sampler_name}, {coord}, {bilinear})"
+            parts.append(call + ".r" if modern else call)
         else:
             parts.append(code[m.start() : close_p + 1])
         pos = close_p + 1
@@ -2006,7 +2071,7 @@ def patch_fragment_pass(
                         declared_samplers[uname] = canon
                         if "Shadow" in utype:
                             warnings.append(
-                                f"Shadow sampler '{utype} {uname}' normalized to sampler2D '{canon}' (shadow pass deferred to v0.5)."
+                                f"Shadow sampler '{utype} {uname}' uses software depth comparison on '{canon}'."
                             )
                         elif utype != "sampler2D":
                             warnings.append(
@@ -2077,7 +2142,7 @@ def patch_fragment_pass(
 
     # Upgrade legacy GLSL texture* functions, rename reserved `sampler` params,
     # and apply automatic 2D-fallback lowering for sampler3D 3D LUTs when enabled.
-    body, uses_shadow2d_cmp = _rewrite_compat_samplers(body)
+    body, uses_shadow2d_cmp = _rewrite_compat_samplers(body, pack_constants, expanded_source)
     if uses_shadow2d_cmp:
         compat_tags.append("shadow2d_sw_compare")
 
@@ -2110,7 +2175,7 @@ def patch_fragment_pass(
                     declared_samplers[s_extra] = BUFFER_ALIASES.get(s_extra, s_extra)
                 else:
                     declared_custom_samplers.add(s_extra)
-            vsh_helper_lowered, vsh_uses_s2d = _rewrite_compat_samplers(lifted_vsh.helper_code)
+            vsh_helper_lowered, vsh_uses_s2d = _rewrite_compat_samplers(lifted_vsh.helper_code, pack_constants, vsh_source)
             if vsh_uses_s2d:
                 uses_shadow2d_cmp = True
                 if "shadow2d_sw_compare" not in compat_tags:
@@ -2477,11 +2542,11 @@ def patch_fragment_pass(
     # Replace ONLY declared Iris built-in uniforms with MRTX UBO expressions (eu/shu/u),
     # including RHS of non-conditional #define macros (e.g. #define FRAME_TIME frameTimeCounter * ...).
     uniform_expr_map = {k: active_uniform_map[k].expr for k in declared_uniform_names if k in active_uniform_map}
-    for k in declared_uniform_names & (property_bindings or {}).keys():
-        uniform_expr_map[k], _ = _replace_identifier_map(uniform_expr_map[k], option_expr_map)
+    property_globals = _property_globals(uniform_expr_map, property_bindings, option_expr_map)
     body, used_iris_uniforms = _replace_uniform_identifiers_safe(body, uniform_expr_map)
     body, used_macro_uniforms = _rewrite_macro_rhs_symbols(body, uniform_expr_map)
     body = _neutralize_ubo_field_macros(body, uniform_expr_map)
+    body = property_globals + body
     used_iris_uniforms |= used_macro_uniforms
     used_fallback_uniforms: list[str] = []
     for uname in sorted(used_iris_uniforms):
@@ -2491,15 +2556,8 @@ def patch_fragment_pass(
     for utype, uname, expr in custom_uniform_fallbacks:
         used_fallback_uniforms.append(f"{uname}: custom Iris uniform ({utype}) defaulted to {expr}")
 
-    # Rewrite RHS of `#define ALIAS <matrix_uniform>` lines ONLY (e.g. combined_projection_matrix_inverse -> gbufferProjectionInverse).
-    # Never expand short/common names like view_pixel_size that also appear as local variable names.
-    long_uniform_map = {
-        k: active_uniform_map[k].expr
-        for k in declared_uniform_names
-        if k in active_uniform_map and k.startswith(("gbuffer", "shadow", "dhProjection"))
-    }
-    if long_uniform_map:
-        body = _replace_sampler_map(body, long_uniform_map)
+    # _rewrite_macro_rhs_symbols already handled matrix aliases. A second
+    # sampler rewrite here would also replace local declarations and globals.
 
     # Determine actually referenced samplers in deterministic order.
     code_scan = _strip_comments_keep_newlines(body)
@@ -2615,7 +2673,7 @@ def patch_fragment_pass(
 
     # Neutralize SEUS-Renewed custom shadow-pass distortion & z-compression when targeting
     # undistorted live VV cascade-0 ortho shadow maps (DirLight@0x160).
-    if use_v08_ubos and ("shadowtex1" in used_canons or "shadowtex0" in used_canons):
+    if runtime_target != "universal" and use_v08_ubos and ("shadowtex1" in used_canons or "shadowtex0" in used_canons):
         distort_pat = re.compile(
             r"^[ \t]*worldposition\.xy\s*\*=\s*0\.95f?\s*/\s*distortFactor\s*;",
             re.MULTILINE,
@@ -2799,6 +2857,7 @@ def patch_fragment_pass(
     # Assemble final Vulkan GLSL 450 source.
     header_parts: list[str] = [
         "#version 450",
+        _STAGE_DEFINES if runtime_target == "universal" else "",
         f"// Patched by MetalRTX Studio v0.6.0 (pass: {pass_name}, source GLSL: {source_version}, target: {runtime_target})",
         "",
         "// Standard Iris / OptiFine built-in preprocessor macros",
