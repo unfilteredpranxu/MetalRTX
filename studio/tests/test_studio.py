@@ -2073,7 +2073,7 @@ class WebServerTests(unittest.TestCase):
         with tempfile.NamedTemporaryFile(suffix=".zip") as tf:
             tf.write(batch_bytes)
             tf.flush()
-            with zipfile.ZipFile(tf.name, "r") as zf:
+            with zipfile.ZipFile(tf, "r") as zf:
                 self.assertEqual(len(zf.namelist()), 2)
 
 

@@ -302,6 +302,35 @@ fragment float4 mrtx_copy_fs(
 //   [4] (terrAvgR, terrAvgG, terrAvgB, terrCount),
 //   [5] (nanCount, infCount, negCount, validCount),
 //   [6] (quadLumaTL, quadLumaTR, quadLumaBL, quadLumaBR).
+// Read one real indexed corner on the GPU, including private Metal buffers.
+kernel void mrtx_planb_material_probe(
+    device const uint *stream [[buffer(0)]],
+    device const ushort *indices [[buffer(1)]],
+    constant uint4 &rangeInfo [[buffer(2)]],
+    device float4 *samples [[buffer(3)]],
+    texture2d<float, access::read> atlas [[texture(0)]],
+    texture2d<float, access::read> lightmap [[texture(1)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    if (tid != 0u) return;
+    uint idx = uint(indices[rangeInfo.x]);
+    if (rangeInfo.y == 2u) idx |= uint(indices[rangeInfo.x + 1u]) << 16;
+    idx += rangeInfo.z;
+    if (idx >= rangeInfo.w) return;
+    uint word = idx * 5u;
+    uint2 uv = uint2(stream[word + 3u] & 65535u, stream[word + 3u] >> 16);
+    uint2 lm = uint2(stream[word + 4u] & 65535u, stream[word + 4u] >> 16);
+    float2 st = float2(uv & uint2(32767u)) / 32768.0f;
+    uint lmMax = max(lm.x, lm.y);
+    float2 levels = float2(lm) / (lmMax <= 15u ? 15.0f : (lmMax <= 240u ? 240.0f : 65535.0f));
+    uint2 size = uint2(atlas.get_width(), atlas.get_height());
+    samples[4] = float4(float2(uv), float2(lm));
+    samples[5] = float4(as_type<uchar4>(stream[word + 2u])) / 255.0f;
+    samples[6] = atlas.read(min(uint2(st * float2(size)), size - 1u));
+    samples[7] = lightmap.read(uint2(round(levels * 15.0f)));
+    samples[8] = float4(st, float(atlas.get_num_mip_levels()), 1.0f);
+}
+
 kernel void mrtx_probe_cs(
     texture2d<float, access::read> srcTex [[texture(0)]],
     depth2d<float, access::read> depthTex [[texture(1)]],
@@ -339,6 +368,7 @@ kernel void mrtx_probe_cs(
             uint2 dcoord = uint2(min(uint(u * float(dw)), dw - 1u), min(uint(v * float(dh)), dh - 1u));
             float4 px = srcTex.read(coord);
             float d = depthTex.read(dcoord);
+            outSamples[64u * 7u + baseIndex * gx * gy + iy * gx + ix] = float4(px.rgb, d);
 
             bool hasBad = false;
             for (uint c = 0u; c < 4u; ++c) {
@@ -356,7 +386,7 @@ kernel void mrtx_probe_cs(
                 uint qi = (v >= 0.5 ? 2u : 0u) + (u >= 0.5 ? 1u : 0u);
                 quadSum[qi] += lum;
                 quadCnt[qi] += 1.0;
-                if (d >= 0.9995) {
+                if (d >= 1.0f) {
                     sumSky += px.rgb;
                     skyCnt += 1.0;
                 } else {
@@ -1315,7 +1345,7 @@ vertex PlanBRenderChunkOut planb_renderchunk_vs(
     // Bedrock 26.70 packs a per-vertex flag in bit 15 (0x8000 / +0.5) of
     // ushort2Normalized a_texcoord0. Decode BEFORE rasterizer interpolation using
     // step() instead of fract() so 0xffff (1.0) stays at 1.0 without wrapping to 0.0.
-    out.v_texcoord0 = (in.a_texcoord0 - step(0.5, in.a_texcoord0) * 0.5) * 2.0;
+    out.v_texcoord0 = float2(uint2(round(in.a_texcoord0 * 65535.0f)) & uint2(32767u)) / 32768.0f;
 
     // Lightmap UV (a_texcoord1): live pass=3 vertices carry raw uint16 0..15.
     // Handle ushort2Normalized (0..15/65535), unnormalized (0..15), and 0..1.
@@ -1484,14 +1514,14 @@ vertex PlanBGBufOut planb_gbuffer_vs(
     out.v_viewPos = (u.u_modelView * localPos).xyz;
 
     // Decode bit-15 flagged ushort2Normalized a_texcoord0 with 0xffff wrap guard.
-    out.v_texcoord0 = (in.a_texcoord0 - step(0.5, in.a_texcoord0) * 0.5) * 2.0;
+    out.v_texcoord0 = float2(uint2(round(in.a_texcoord0 * 65535.0f)) & uint2(32767u)) / 32768.0f;
 
     // Decode a_texcoord1 (blockLight, skyLight) to [0, 1] across 0..15 / 0..240 ushort2Normalized, int, and norm.
     float2 lm = in.a_texcoord1;
     float lmMax = max(lm.x, lm.y);
-    if (lmMax > 0.0 && lmMax < 0.0003) {
+    if (lmMax > 0.0 && lmMax < 15.5 / 65535.0) {
         lm *= (65535.0 / 15.0);
-    } else if (lmMax >= 0.0003 && lmMax < 0.005) {
+    } else if (lmMax >= 15.5 / 65535.0 && lmMax < 240.5 / 65535.0) {
         lm *= (65535.0 / 240.0);
     } else if (lmMax > 1.001) {
         lm /= (lmMax > 15.5 ? 240.0 : 15.0);

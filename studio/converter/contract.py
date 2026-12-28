@@ -199,6 +199,7 @@ SHADOW_UNIFORMS_STRUCT_FIELDS: tuple[tuple[str, str, int, int], ...] = (
 # Fixed sampler & buffer indices bound by executePackOnCommandBuffer in MetalRTX.mm.
 LINEAR_SAMPLER_SLOT = 0
 NEAREST_SAMPLER_SLOT = 1
+ATLAS_SAMPLER_SLOT = 2  # nearest within each material mip, linear between mips
 FRAME_UNIFORMS_BUFFER_SLOT = 0
 EXTENDED_UNIFORMS_BUFFER_SLOT = 1
 SHADOW_UNIFORMS_BUFFER_SLOT = 2

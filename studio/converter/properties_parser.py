@@ -224,6 +224,8 @@ class ParsedPackConfig:
     colortex_clear_colors: dict[str, list[float]] = field(default_factory=dict)
     colortex_mipmaps: dict[str, bool] = field(default_factory=dict)
     flip_buffers_by_pass: dict[str, list[str]] = field(default_factory=dict)
+    no_flip_buffers_by_pass: dict[str, list[str]] = field(default_factory=dict)
+    property_values: dict[str, str] = field(default_factory=dict)
     blend_by_pass: dict[str, dict[str, Any]] = field(default_factory=dict)
     alpha_test_by_pass: dict[str, dict[str, Any]] = field(default_factory=dict)
     depth_write_by_pass: dict[str, bool] = field(default_factory=dict)
@@ -543,6 +545,9 @@ def parse_pipeline_directives(
         "colortex_clear_colors": colortex_clear_colors,
         "colortex_mipmaps": colortex_mipmaps,
         "flip_buffers_by_pass": flip_buffers_by_pass,
+        "no_flip_buffers_by_pass": {
+            p: sorted(b for b, enabled in state.items() if not enabled) for p, state in flip_state.items()
+        },
         "blend_by_pass": blend_by_pass,
         "alpha_test_by_pass": alpha_test_by_pass,
         "depth_write_by_pass": depth_write_by_pass,
@@ -1261,6 +1266,8 @@ def build_pack_config(
         colortex_clear_colors=directives["colortex_clear_colors"],
         colortex_mipmaps=directives["colortex_mipmaps"],
         flip_buffers_by_pass=directives["flip_buffers_by_pass"],
+        no_flip_buffers_by_pass=directives["no_flip_buffers_by_pass"],
+        property_values=kv,
         blend_by_pass=directives["blend_by_pass"],
         alpha_test_by_pass=directives["alpha_test_by_pass"],
         depth_write_by_pass=directives["depth_write_by_pass"],

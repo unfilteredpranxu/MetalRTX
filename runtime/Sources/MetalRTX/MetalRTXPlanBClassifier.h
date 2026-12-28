@@ -36,7 +36,8 @@ static inline PlanBMatchResult classifyPlanBDraw(const PlanBDrawSignature& s) {
     if (s.colorAttachmentCount != 1 || !s.hasDepth) return PLANB_SKIP_NO_DEPTH;
     if (!s.hasFt0_16x16 || !s.hasFt1_1024x1024) return PLANB_SKIP_TEXTURE_MISMATCH;
     // Works with Bedrock 4 MB ring buffers (length == 4194304) and standalone buffers.
-    if (s.vb0Length < 992 || s.fb0Length < 960) return PLANB_SKIP_BUFFER_MISMATCH;
+    if (s.vb0Offset > s.vb0Length || s.vb0Length - s.vb0Offset < 992 ||
+        s.fb0Offset > s.fb0Length || s.fb0Length - s.fb0Offset < 960) return PLANB_SKIP_BUFFER_MISMATCH;
     if (s.sameRingBuffer) {
         if (s.fb0Offset <= s.vb0Offset) return PLANB_SKIP_BUFFER_MISMATCH;
         const uint64_t delta = s.fb0Offset - s.vb0Offset;
@@ -61,6 +62,13 @@ static inline bool isStandardRenderChunkVertexLayout(uint32_t attrCount,
     return (attrCount == 4 &&
             attr0Format == 9 && attr0Offset == 8 &&
             attr1Format == 27 && attr1Offset == 0);
+}
+
+static inline bool planBMatchesStream(uint64_t stride, uint32_t indexMask,
+                                      uint32_t uv0Format, uint64_t uv0Offset,
+                                      uint32_t uv1Format, uint64_t uv1Offset) {
+    return stride == 20 && indexMask == 0xf &&
+           uv0Format == 19 && uv0Offset == 12 && uv1Format == 19 && uv1Offset == 16;
 }
 
 #endif /* METALRTX_PLANB_CLASSIFIER_H */

@@ -312,11 +312,10 @@ static inline bool planBExtractLiveCamera(const float *vertBuf0Floats,
     return true;
 }
 
-// Deterministic Plan B RenderChunk pass-kind classifier:
-//   0 = Opaque, 1 = AlphaTest / Foliage (worldPassIndex == 3), 2 = Water / Translucent (blendingEnabled).
+// P01 is index zero. Classify only after matching the RenderChunk signature.
 static inline uint8_t planBClassifyPassKind(bool blendingEnabled, uint32_t worldPassIndex) {
-    if (blendingEnabled) return 2;
-    if (worldPassIndex == 3u) return 1;
+    if (worldPassIndex == 2u) return 1; // P03
+    if (blendingEnabled || worldPassIndex == 9u) return 2; // P10
     return 0;
 }
 
@@ -326,10 +325,10 @@ static inline void planBDecodeLightmapUV(float rawU, float rawV, float &outBL, f
     float u = std::isfinite(rawU) ? rawU : 0.0f;
     float v = std::isfinite(rawV) ? rawV : 0.0f;
     const float lmMax = std::max(u, v);
-    if (lmMax > 0.0f && lmMax < 0.0003f) {
+    if (lmMax > 0.0f && lmMax < 15.5f / 65535.f) {
         u *= (65535.0f / 15.0f);
         v *= (65535.0f / 15.0f);
-    } else if (lmMax >= 0.0003f && lmMax < 0.005f) {
+    } else if (lmMax >= 15.5f / 65535.f && lmMax < 240.5f / 65535.f) {
         u *= (65535.0f / 240.0f);
         v *= (65535.0f / 240.0f);
     } else if (lmMax > 1.001f) {

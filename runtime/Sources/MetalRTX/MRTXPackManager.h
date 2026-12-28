@@ -118,6 +118,13 @@ void MRTXFullReportError(NSString *source, NSString *message);
 @property (nonatomic, assign) BOOL depthWriteEnabled;
 @property (nonatomic, assign) MTLCullMode cullMode;
 @property (nonatomic, assign) uint32_t flipBuffersMask;     // bits 0..15 for colortex0..colortex15
+@property (nonatomic, assign) uint32_t noFlipMask;
+@property (nonatomic, assign) uint32_t readMask;
+@property (nonatomic, assign) uint32_t writeMask;
+@property (nonatomic, assign) uint32_t blendedMask;
+@property (nonatomic, assign) BOOL readsDepth0;
+@property (nonatomic, assign) BOOL trianglePull;
+@property (nonatomic, assign) BOOL usesPool;
 @property (nonatomic, strong) id<MTLRenderPipelineState> pipelineState;
 @property (nonatomic, strong) id<MTLTexture> renderTargetTex;
 @end
@@ -153,6 +160,11 @@ void MRTXFullReportError(NSString *source, NSString *message);
 @property (nonatomic, assign) float sunPathRotation;
 @property (nonatomic, assign) BOOL shadowHardwareFiltering0;
 @property (nonatomic, assign) BOOL shadowHardwareFiltering1;
+@property (nonatomic, assign) BOOL usesOpaqueDepth;
+@property (nonatomic, assign) BOOL usesShadowDepth;
+@property (nonatomic, assign) BOOL usesShadowColor;
+@property (nonatomic, strong) id<MTLTexture> neutralShadowDepth;
+@property (nonatomic, strong) id<MTLTexture> neutralShadowColor;
 @property (nonatomic, assign) int lastDimensionId;             // resets persistent history when dimension changes
 @property (nonatomic, assign) uint64_t compileToken;           // monotonic id triggering 1-frame GPU probe
 @property (nonatomic, assign) BOOL needsSynthGBuffer;

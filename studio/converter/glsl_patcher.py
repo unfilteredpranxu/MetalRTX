@@ -29,6 +29,8 @@ from .contract import (
 )
 from .properties_parser import ManifestOption
 from .vsh_lifter import lift_vsh_varyings
+from .renderchunk import TRIANGLE_INPUTS
+from .contract import UniformMapping
 
 _MRTX_SHADOW2D_HELPER_GLSL = """vec4 _mrtx_shadow2D(sampler2D _s, vec3 _c) {
     if (_c.x < 0.0 || _c.x > 1.0 || _c.y < 0.0 || _c.y > 1.0 || _c.z <= 0.0 || _c.z >= 1.0) {
@@ -157,11 +159,14 @@ vec4 _mrtx_geom_tangent() {
     vec3 _dp2 = dFdy(_mrtx_v_viewPos);
     vec2 _duv1 = dFdx(_mrtx_v_uv0);
     vec2 _duv2 = dFdy(_mrtx_v_uv0);
-    vec3 _t = _dp1 * _duv2.y - _dp2 * _duv1.y;
+    float _sign = _duv1.x*_duv2.y < _duv1.y*_duv2.x ? -1.0 : 1.0;
+    vec3 _t = (_dp1 * _duv2.y - _dp2 * _duv1.y) * _sign;
+    vec3 _b = (_dp2 * _duv1.x - _dp1 * _duv2.x) * _sign;
     _t = _t - _n * dot(_n, _t);
     float _l2 = dot(_t, _t);
-    _t = (_l2 > 1e-12) ? (_t * inversesqrt(_l2)) : vec3(1.0, 0.0, 0.0);
-    return vec4(_t, 1.0);
+    _t = (_l2 > 1e-20) ? (_t * inversesqrt(_l2))
+                       : normalize(cross(abs(_n.y) < 0.99 ? vec3(0,1,0) : vec3(1,0,0), _n));
+    return vec4(_t, dot(cross(_n, _t), _b) < 0.0 ? -1.0 : 1.0);
 }"""
 
 _MRTX_RIGID_INV_HELPER_GLSL = """mat4 _mrtx_rigid_inv(mat4 _m) {
@@ -496,8 +501,10 @@ def patch_vertex_pass(
     pass_stage: str = "gbuffers",
     vertex_layout: str = "renderchunk",
     pack_constants: dict[str, tuple[str, str]] | None = None,
+    property_bindings: dict[str, UniformMapping] | None = None,
 ) -> VertexPatchResult:
     """Patch an Iris/OptiFine vertex shader (.vsh) onto the Bedrock 26.70 RenderChunk bridge."""
+    active_uniform_map = {**IRIS_UNIFORM_MAP_V08, **(property_bindings or {})}
     warnings: list[str] = []
     errors: list[str] = []
     raw_src = expanded_source.replace("\r\n", "\n").replace("\r", "\n")
@@ -625,7 +632,7 @@ def patch_vertex_pass(
                     continue
                 unmapped: list[str] = []
                 for uname in names:
-                    if uname in _IRIS_VERT_MAT_NAMES or uname in IRIS_UNIFORM_MAP_V08:
+                    if uname in _IRIS_VERT_MAT_NAMES or uname in active_uniform_map:
                         declared_uniform_names.add(uname)
                     else:
                         unmapped.append(uname)
@@ -731,14 +738,16 @@ def patch_vertex_pass(
         )
 
     # Rewrite Iris + OptiFine vertex built-ins & matrices.
+    pull_triangles = bool(re.search(r"\b(?:vaNormal|gl_Normal|at_tangent)\b", _strip_comments_keep_newlines(body)))
     need_rigid_inv = False
     vert_map: dict[str, str] = {
         "vaPosition": "a_position",
         "vaColor": "a_color0",
         "vaUV0": "_mrtx_dec_uv0",
         "vaUV1": "ivec2(0)",
-        "vaUV2": "ivec2(_mrtx_dec_lm * 240.0)",
-        "vaNormal": "vec3(0.0, 1.0, 0.0)",
+        "vaUV2": "ivec2(round(_mrtx_dec_lm * 240.0))",
+        "vaNormal": "_mrtx_face",
+        "at_tangent": "_mrtx_tangent",
         "chunkOffset": "vec3(0.0)",
         "modelViewMatrix": mv_expr,
         "modelViewMatrixInverse": mv_inv_expr,
@@ -748,7 +757,7 @@ def patch_vertex_pass(
         "textureMatrix": "mat4(1.0)",
         "gl_Vertex": "vec4(a_position, 1.0)",
         "gl_Color": "a_color0",
-        "gl_Normal": "vec3(0.0, 1.0, 0.0)",
+        "gl_Normal": "_mrtx_face",
         "gl_MultiTexCoord0": "vec4(_mrtx_dec_uv0, 0.0, 1.0)",
         "gl_MultiTexCoord1": "vec4(_mrtx_dec_lm * 240.0, 0.0, 1.0)",
         "gl_MultiTexCoord2": "vec4(_mrtx_dec_lm * 240.0, 0.0, 1.0)",
@@ -768,7 +777,9 @@ def patch_vertex_pass(
     uses_clip_vertex = "gl_ClipVertex" in used_vert_syms
 
     # Rewrite declared Iris/OptiFine built-in uniforms (mrtx_eu / mrtx_shu / mrtx_u), including macro RHS.
-    uniform_expr_map = {k: IRIS_UNIFORM_MAP_V08[k].expr for k in declared_uniform_names if k in IRIS_UNIFORM_MAP_V08}
+    uniform_expr_map = {k: active_uniform_map[k].expr for k in declared_uniform_names if k in active_uniform_map}
+    for k in declared_uniform_names & (property_bindings or {}).keys():
+        uniform_expr_map[k], _ = _replace_identifier_map(uniform_expr_map[k], option_expr_map)
     body, _ = _replace_uniform_identifiers_safe(body, uniform_expr_map)
     body, _ = _rewrite_macro_rhs_symbols(body, uniform_expr_map)
     body = _neutralize_ubo_field_macros(body, uniform_expr_map)
@@ -781,6 +792,8 @@ def patch_vertex_pass(
     seen_attr_fb: set[str] = set()
     body_attr_scan = _strip_comments_keep_newlines(body)
     for aname in sorted(set(custom_attr_types.keys()) | {"mc_Entity", "mc_midTexCoord", "at_tangent", "at_midBlock"}):
+        if aname == "at_tangent" and pull_triangles:
+            continue
         if aname in _IRIS_VERT_INPUT_NAMES and aname not in ("mc_Entity", "mc_midTexCoord", "at_tangent", "at_midBlock"):
             continue
         if aname in ("a_color0", "a_position", "a_texcoord0", "a_texcoord1") or aname in seen_attr_fb:
@@ -807,16 +820,11 @@ def patch_vertex_pass(
         wrapper_lines = [
             "",
             "void main() {",
-            "    _mrtx_dec_uv0 = (a_texcoord0 - step(vec2(0.5), a_texcoord0) * 0.5) * 2.0;",
-            "    vec2 _mrtx_lm = a_texcoord1;",
+            *(["    _mrtx_load_triangle();"] if pull_triangles else []),
+            "    _mrtx_dec_uv0 = vec2(uvec2(round(a_texcoord0 * 65535.0)) & uvec2(32767u)) / 32768.0;",
+            "    vec2 _mrtx_lm = round(a_texcoord1 * 65535.0);",
             "    float _mrtx_lm_max = max(_mrtx_lm.x, _mrtx_lm.y);",
-            "    if (_mrtx_lm_max > 0.0 && _mrtx_lm_max < 0.0003) {",
-            "        _mrtx_lm *= (65535.0 / 15.0);",
-            "    } else if (_mrtx_lm_max >= 0.0003 && _mrtx_lm_max < 0.005) {",
-            "        _mrtx_lm *= (65535.0 / 240.0);",
-            "    } else if (_mrtx_lm_max > 1.001) {",
-            "        _mrtx_lm /= (_mrtx_lm_max > 15.5 ? 240.0 : 15.0);",
-            "    }",
+            "    _mrtx_lm /= _mrtx_lm_max <= 15.0 ? 15.0 : (_mrtx_lm_max <= 240.0 ? 240.0 : 65535.0);",
             "    _mrtx_dec_lm = clamp(_mrtx_lm, vec2(0.0), vec2(1.0));",
             "    _mrtx_v_viewPos = (_mrtx_rc.u_modelView * vec4(a_position, 1.0)).xyz;",
             "    _mrtx_v_uv0 = _mrtx_dec_uv0;",
@@ -931,7 +939,9 @@ def patch_vertex_pass(
         header_parts.extend(["", shu_vert_glsl])
 
     # Verified Standard Bedrock 26.70 RenderChunk attributes (stride 20, bufferIndex 1).
-    header_parts.extend([
+    if pull_triangles:
+        header_parts.insert(1, "#extension GL_EXT_shader_16bit_storage : require")
+    header_parts.extend([TRIANGLE_INPUTS] if pull_triangles else [
         "",
         "layout(location = 0) in vec4 a_color0;",
         "layout(location = 1) in vec3 a_position;",
@@ -1772,6 +1782,7 @@ def patch_fragment_pass(
     prior_buffer_outputs: dict[str, str],
     *,
     fallback_sampler3d: bool = True,
+    property_bindings: dict[str, UniformMapping] | None = None,
     pack_constants: dict[str, tuple[str, str]] | None = None,
     runtime_target: str = DEFAULT_RUNTIME_TARGET,
     vsh_rel_path: str | None = None,
@@ -1789,6 +1800,8 @@ def patch_fragment_pass(
     is_compute_deferred = False
     use_v08_ubos = runtime_target != "v0.4"
     active_uniform_map = IRIS_UNIFORM_MAP_V08 if use_v08_ubos else IRIS_UNIFORM_MAP
+    if runtime_target == "universal" and property_bindings:
+        active_uniform_map = {**active_uniform_map, **property_bindings}
 
     raw_src = expanded_source.replace("\r\n", "\n").replace("\r", "\n")
     drawbuffers = _parse_drawbuffers(raw_src)
@@ -2010,7 +2023,7 @@ def patch_fragment_pass(
             # Built-in Iris uniform?
             unmapped_names: list[str] = []
             for uname in names:
-                if uname in IRIS_UNIFORM_MAP:
+                if uname in active_uniform_map:
                     declared_uniform_names.add(uname)
                 else:
                     unmapped_names.append(uname)
@@ -2464,6 +2477,8 @@ def patch_fragment_pass(
     # Replace ONLY declared Iris built-in uniforms with MRTX UBO expressions (eu/shu/u),
     # including RHS of non-conditional #define macros (e.g. #define FRAME_TIME frameTimeCounter * ...).
     uniform_expr_map = {k: active_uniform_map[k].expr for k in declared_uniform_names if k in active_uniform_map}
+    for k in declared_uniform_names & (property_bindings or {}).keys():
+        uniform_expr_map[k], _ = _replace_identifier_map(uniform_expr_map[k], option_expr_map)
     body, used_iris_uniforms = _replace_uniform_identifiers_safe(body, uniform_expr_map)
     body, used_macro_uniforms = _rewrite_macro_rhs_symbols(body, uniform_expr_map)
     body = _neutralize_ubo_field_macros(body, uniform_expr_map)

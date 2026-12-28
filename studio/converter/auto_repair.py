@@ -24,8 +24,17 @@ from .contract import (
 MAX_REPAIR_ITERATIONS = 4
 
 _ERR_LINE_RE = re.compile(
-    r"ERROR:\s*(?:[^:\r\n]+):(\d+):\s*(?:'([^']*)'\s*:\s*)?(.+)"
+    r"ERROR:\s*[^\r\n]+?:(\d+):\s*(?:'([^']*)'\s*:\s*)?(.+)"
 )
+
+
+def diagnostic_context(source: str, diagnostics: str) -> str:
+    """Resolve only lines glslang rejected, excluding inactive preprocessor branches."""
+    lines = source.splitlines()
+    numbers = dict.fromkeys(int(m.group(1)) for m in _ERR_LINE_RE.finditer(diagnostics))
+    return "\n".join(f"line {n}: {lines[n - 1][:240]}" for n in numbers if 0 < n <= len(lines))
+
+
 _UNDECLARED_RE = re.compile(r"^undeclared identifier\s*$", re.IGNORECASE)
 _REDEF_RE = re.compile(r"^redefinition\s*$", re.IGNORECASE)
 _BINDING_RE = re.compile(r"requires\s+layout\s*\(\s*binding\s*=\s*X\s*\)", re.IGNORECASE)

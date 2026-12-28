@@ -7,6 +7,7 @@
 #import "MRTXPackManager.h"
 #import "MetalRTXMenu.h"
 #import "MetalRTXShaders.h"
+#include "MetalRTXPlanBPipeline.h"
 
 #import <CoreGraphics/CoreGraphics.h>
 #import <QuartzCore/QuartzCore.h>
@@ -1206,26 +1207,32 @@ static id<MTLTexture> makePackPrivateTexture(id<MTLDevice> device,
 
 static NSInteger parseColortexIndex(NSString *name) {
     if (![name isKindOfClass:[NSString class]] || !name.length) return -1;
-    NSString *low = name.lowercaseString;
-    if ([low isEqualToString:@"gcolor"]) return 0;
-    if ([low isEqualToString:@"gdepth"]) return 1;
-    if ([low isEqualToString:@"gnormal"]) return 2;
-    if ([low isEqualToString:@"composite"]) return 3;
-    if ([low isEqualToString:@"gaux1"]) return 4;
-    if ([low isEqualToString:@"gaux2"]) return 5;
-    if ([low isEqualToString:@"gaux3"]) return 6;
-    if ([low isEqualToString:@"gaux4"]) return 7;
-    if ([low hasPrefix:@"colortex"]) {
-        NSString *rest = [low substringFromIndex:8];
-        // Support both "colortex3" and "colortex3_composite1".
-        NSRange under = [rest rangeOfString:@"_"];
-        NSString *numPart = (under.location != NSNotFound) ? [rest substringToIndex:under.location] : rest;
-        if (numPart.length > 0) {
-            NSInteger idx = [numPart integerValue];
-            if (idx >= 0 && idx < 16) return idx;
-        }
+    return planb::parseSlot(name.lowercaseString.UTF8String ?: "");
+}
+
+// Explicit false needs a separate bit. An empty list of forced flips still
+// means the default swap for each attachment written by a fullscreen pass.
+static void readFlipOverrides(NSString *properties, NSString *program, NSDictionary *overrides,
+                              uint32_t &force, uint32_t &disable) {
+    NSString *prefix = [NSString stringWithFormat:@"flip.%@.", program.lowercaseString];
+    auto setOverride = [&](NSString *key, BOOL enabled) {
+        uint32_t bit = planb::slotBit((int)parseColortexIndex(key));
+        force = enabled ? force | bit : force & ~bit;
+        disable = enabled ? disable & ~bit : disable | bit;
+    };
+    NSCharacterSet *space = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    for (NSString *line in [properties componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+        NSString *entry = [line.lowercaseString stringByTrimmingCharactersInSet:space];
+        if (![entry hasPrefix:prefix]) continue;
+        NSArray<NSString *> *parts = [[entry substringFromIndex:prefix.length] componentsSeparatedByString:@"="];
+        if (parts.count != 2) continue;
+        NSString *value = [parts[1] stringByTrimmingCharactersInSet:space];
+        if ([value isEqualToString:@"false"] || [value isEqualToString:@"true"])
+            setOverride([parts[0] stringByTrimmingCharactersInSet:space], value.boolValue);
     }
-    return -1;
+    for (NSString *key in overrides) {
+        if ([overrides[key] respondsToSelector:@selector(boolValue)]) setOverride(key, [overrides[key] boolValue]);
+    }
 }
 
 static NSArray<NSNumber *> *parseMRTColorSlotsFromSource(NSString *src,
@@ -2196,9 +2203,9 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                         hashKey = fnv1aBytes(&fv, sizeof(fv), hashKey);
                     }
                 }
-                const BOOL hasCutoutConstSlot = (info.formatVersion >= 2 ||
-                                                 [[info.runtimeTarget lowercaseString] isEqualToString:@"universal"]) &&
-                                                ((usedConstMask & (1ULL << 63)) == 0);
+                const BOOL isUniversalPack = info.formatVersion >= 2 || [info.runtimeTarget.lowercaseString isEqualToString:@"universal"];
+                const BOOL hasCutoutConstSlot = isUniversalPack && ((usedConstMask & (1ULL << 63)) == 0);
+                NSUInteger materialSites = 0;
                 if (hasCutoutConstSlot) {
                     bool cutoutOff = false;
                     [fcv setConstantValue:&cutoutOff type:MTLDataTypeBool atIndex:63];
@@ -2226,6 +2233,16 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                         writePackErrorLog(info.packId, [NSString stringWithFormat:@"Missing shader file '%@' (bypassing pass)", shaderFile]);
                         [failedShaderFiles addObject:shaderFile];
                         continue;
+                    }
+                    if (isUniversalPack && [src containsString:@"_mrtx_atlas_samp"]) {
+                        ++materialSites;
+                    } else if (isUniversalPack && [src containsString:@"_mrtx_tex_gtexture"]) {
+                        std::string material = src.UTF8String;
+                        const size_t sites = planb::isolateAtlasSampler(material);
+                        if (sites) {
+                            materialSites += sites;
+                            src = [NSString stringWithUTF8String:material.c_str()];
+                        }
                     }
                     NSData *srcData = [src dataUsingEncoding:NSUTF8StringEncoding];
                     hashKey = fnv1aBytes(srcData.bytes, srcData.length, hashKey);
@@ -2276,13 +2293,14 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                 uint32_t explicitClearTrueMask = 0;
                 uint32_t colortexMipmapsMask = 0;
                 BOOL needsSynthGBuffer = NO;
-                BOOL isUniversalPack = (info.formatVersion >= 2 || [[info.runtimeTarget lowercaseString] isEqualToString:@"universal"]);
+                BOOL usesOpaqueDepth = NO, usesShadowDepth = NO, usesShadowColor = NO;
+                BOOL hasTerrain = NO;
 
                 MTLPixelFormat packColortexFormats[16];
                 MTLClearColor packColortexClearColors[16];
                 uint16_t explicitClearColorMask = 0;
                 for (int i = 0; i < 16; ++i) {
-                    packColortexFormats[i] = MTLPixelFormatRGBA16Float;
+                    packColortexFormats[i] = isUniversalPack ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatRGBA16Float;
                     packColortexClearColors[i] = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
                 }
                 NSUInteger shadowResolution = 1024;
@@ -2422,6 +2440,7 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                     BOOL isFinal = [pdDict[@"is_final"] boolValue];
                     NSString *stage = inferPassStage(pdDict, passName, isFinal);
                     BOOL isGeomStage = isUniversalPack && ([stage isEqualToString:@"gbuffers"] || [stage isEqualToString:@"shadow"]);
+                    BOOL trianglePull = isGeomStage && [pdDict[@"triangle_pull"] boolValue];
                     NSString *sourceProgram = [pdDict[@"source_program"] isKindOfClass:[NSString class]]
                         ? pdDict[@"source_program"] : passName;
                     NSString *vertName = [pdDict[@"vertex_function"] isKindOfClass:[NSString class]]
@@ -2457,6 +2476,18 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                         }
                     }
 
+                    uint32_t noFlipMask = 0;
+                    if (isUniversalPack) {
+                        NSDictionary *overrides = [pdDict[@"flip_buffers"] isKindOfClass:[NSDictionary class]]
+                            ? pdDict[@"flip_buffers"] : nil;
+                        readFlipOverrides(propsText, passName, overrides, flipBuffersMask, noFlipMask);
+                        if ([pdDict[@"no_flip_buffers"] isKindOfClass:[NSArray class]]) {
+                            for (id slot in pdDict[@"no_flip_buffers"]) {
+                                if ([slot isKindOfClass:[NSString class]]) noFlipMask |= planb::slotBit((int)parseColortexIndex(slot));
+                                else if ([slot isKindOfClass:[NSNumber class]]) noFlipMask |= planb::slotBit([slot intValue]);
+                            }
+                        }
+                    }
                     if (!fragName.length) {
                         NSString *msg = [NSString stringWithFormat:@"Pass '%@' missing fragment_function (bypassed)", passName];
                         [compileErrors addObject:msg];
@@ -2489,7 +2520,13 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                     }
 
                     NSError *fnErr = nil;
+                    const bool explicitCutout = hasCutoutConstSlot && [passName.lowercaseString isEqualToString:@"gbuffers_terrain_cutout"];
+                    if (explicitCutout) [fcv setConstantValue:&explicitCutout type:MTLDataTypeBool atIndex:63];
                     id<MTLFunction> fs = [lib newFunctionWithName:fragName constantValues:fcv error:&fnErr];
+                    if (explicitCutout) {
+                        const bool off = false;
+                        [fcv setConstantValue:&off type:MTLDataTypeBool atIndex:63];
+                    }
                     if (!fs) {
                         fs = [lib newFunctionWithName:fragName];
                     }
@@ -2524,7 +2561,7 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                     }
                     BOOL isVoidFrag = NO;
                     NSArray<NSNumber *> *parsedSlots = parseMRTColorSlotsFromSource(srcText, fragName, outTargets.count, &isVoidFrag);
-                    BOOL shaderUsesMRT = (parsedSlots.count >= 2);
+                    BOOL shaderUsesMRT = planb::usesAttachmentList((unsigned)parsedSlots.count, parsedSlots.firstObject.unsignedIntValue);
                     if (!isGeomStage && srcText.length > 0 &&
                         [srcText containsString:[NSString stringWithFormat:@"fragment MRTXFragOut %@(", fragName]]) {
                         shaderUsesMRT = YES;
@@ -2567,10 +2604,27 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                     NSMutableArray<NSString *> *fmtLogNames = isGeomStage ? [NSMutableArray array] : nil;
 
                     if (isGeomStage) {
-                        rpd.vertexDescriptor = renderChunkVD;
+                        rpd.vertexDescriptor = trianglePull ? nil : renderChunkVD;
                         rpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
                     }
 
+                    uint32_t blendedMask = 0;
+                    auto configureBlend = [&](NSUInteger sl, NSUInteger targetIdx, MTLPixelFormat fmt) {
+                        NSString *target = targetIdx < outTargets.count ? outTargets[targetIdx] : nil;
+                        NSDictionary *cfg = target && [blendBuffersDict[target] isKindOfClass:[NSDictionary class]]
+                            ? blendBuffersDict[target] : nil;
+                        BOOL enabled = [cfg[@"enabled"] respondsToSelector:@selector(boolValue)]
+                            ? [cfg[@"enabled"] boolValue] : blendEnabled;
+                        auto att = rpd.colorAttachments[sl];
+                        att.blendingEnabled = enabled && !isFloat32PixelFormat(fmt);
+                        if (!att.blendingEnabled) return;
+                        NSInteger slot = parseColortexIndex(target);
+                        blendedMask |= planb::slotBit(slot < 0 ? (int)sl : (int)slot);
+                        att.sourceRGBBlendFactor = parseBlendFactor(cfg[@"src_rgb"], blendSrcRGB);
+                        att.destinationRGBBlendFactor = parseBlendFactor(cfg[@"dst_rgb"], blendDstRGB);
+                        att.sourceAlphaBlendFactor = parseBlendFactor(cfg[@"src_alpha"], blendSrcAlpha);
+                        att.destinationAlphaBlendFactor = parseBlendFactor(cfg[@"dst_alpha"], blendDstAlpha);
+                    };
                     if (isVoidFrag) {
                         // Depth-only geometry pass (e.g. gbuffers_clouds void / shadow depth-only): 0 color attachments.
                     } else if (isMRT) {
@@ -2580,26 +2634,7 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                             if (sl < 8) {
                                 MTLPixelFormat attFmt = formatForTargetSlot(targetIdx, (NSInteger)sl);
                                 rpd.colorAttachments[sl].pixelFormat = attFmt;
-                                BOOL attBlend = blendEnabled;
-                                if (blendBuffersDict && targetIdx < outTargets.count) {
-                                    NSDictionary *bufCfg = [blendBuffersDict[outTargets[targetIdx]] isKindOfClass:[NSDictionary class]]
-                                        ? blendBuffersDict[outTargets[targetIdx]] : nil;
-                                    if (bufCfg && [bufCfg[@"enabled"] respondsToSelector:@selector(boolValue)]) {
-                                        attBlend = [bufCfg[@"enabled"] boolValue];
-                                    }
-                                }
-                                if (attBlend && isFloat32PixelFormat(attFmt)) {
-                                    attBlend = NO;
-                                }
-                                rpd.colorAttachments[sl].blendingEnabled = attBlend;
-                                if (attBlend) {
-                                    rpd.colorAttachments[sl].sourceRGBBlendFactor = blendSrcRGB;
-                                    rpd.colorAttachments[sl].destinationRGBBlendFactor = blendDstRGB;
-                                    rpd.colorAttachments[sl].rgbBlendOperation = MTLBlendOperationAdd;
-                                    rpd.colorAttachments[sl].sourceAlphaBlendFactor = blendSrcAlpha;
-                                    rpd.colorAttachments[sl].destinationAlphaBlendFactor = blendDstAlpha;
-                                    rpd.colorAttachments[sl].alphaBlendOperation = MTLBlendOperationAdd;
-                                }
+                                configureBlend(sl, targetIdx, attFmt);
                                 if (fmtLogNames) [fmtLogNames addObject:pixelFormatLogName(attFmt)];
                             }
                             targetIdx++;
@@ -2607,26 +2642,7 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                     } else {
                         MTLPixelFormat attFmt = (isGeomStage && isUniversalPack) ? formatForTargetSlot(0, 0) : passFmt;
                         rpd.colorAttachments[0].pixelFormat = attFmt;
-                        BOOL attBlend = isGeomStage ? blendEnabled : NO;
-                        if (attBlend && blendBuffersDict && outTargets.count > 0) {
-                            NSDictionary *bufCfg = [blendBuffersDict[outTargets[0]] isKindOfClass:[NSDictionary class]]
-                                ? blendBuffersDict[outTargets[0]] : nil;
-                            if (bufCfg && [bufCfg[@"enabled"] respondsToSelector:@selector(boolValue)]) {
-                                attBlend = [bufCfg[@"enabled"] boolValue];
-                            }
-                        }
-                        if (attBlend && isFloat32PixelFormat(attFmt)) {
-                            attBlend = NO;
-                        }
-                        rpd.colorAttachments[0].blendingEnabled = attBlend;
-                        if (attBlend) {
-                            rpd.colorAttachments[0].sourceRGBBlendFactor = blendSrcRGB;
-                            rpd.colorAttachments[0].destinationRGBBlendFactor = blendDstRGB;
-                            rpd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
-                            rpd.colorAttachments[0].sourceAlphaBlendFactor = blendSrcAlpha;
-                            rpd.colorAttachments[0].destinationAlphaBlendFactor = blendDstAlpha;
-                            rpd.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
-                        }
+                        if (isGeomStage || (isUniversalPack && !isFinal)) configureBlend(0, 0, attFmt);
                         if (fmtLogNames) [fmtLogNames addObject:pixelFormatLogName(attFmt)];
                         passFmt = attFmt;
                     }
@@ -2683,10 +2699,21 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
 
                     // Track referenced colortex0..15 slots for lazy ping-pong allocation.
                     // Keep geometry writes in geomWrittenMask until M5 wires replay so seedColorMask stays safe.
-                    for (NSString *inName in inNames) {
+                    uint32_t passReads = 0, passWrites = 0;
+                    BOOL readsDepth0 = NO;
+                    NSArray<NSString *> *allInputs = vertInputs.count ? [inNames arrayByAddingObjectsFromArray:vertInputs] : inNames;
+                    for (NSString *inName in allInputs) {
+                        NSString *input = inName.lowercaseString;
+                        const auto depth = planb::depthSource(input.UTF8String ?: "", planb::Stage::Composite);
+                        if (depth == planb::DepthSource::Synced) readsDepth0 = YES;
+                        if (depth == planb::DepthSource::Opaque || [input hasPrefix:@"dhdepthtex"]) usesOpaqueDepth = YES;
+                        if ([input hasPrefix:@"shadowtex"] || [input isEqualToString:@"shadow"] || [input isEqualToString:@"watershadow"])
+                            usesShadowDepth = YES;
+                        if ([input hasPrefix:@"shadowcolor"] || [input isEqualToString:@"watershadowcolor"]) usesShadowColor = YES;
                         NSInteger ci = parseColortexIndex(inName);
                         if (ci >= 0 && ci < 16) {
                             uint32_t bit = (1u << (uint32_t)ci);
+                            passReads |= bit;
                             referencedColortexMask |= bit;
                             if (!isGeomStage && (writtenSoFarMask & bit) == 0) {
                                 seedColorMask |= bit;
@@ -2705,6 +2732,7 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                         NSInteger ci = parseColortexIndex(otName);
                         if (ci >= 0 && ci < 16) {
                             uint32_t bit = (1u << (uint32_t)ci);
+                            passWrites |= bit;
                             referencedColortexMask |= bit;
                             if (isGeomStage) geomWrittenMask |= bit;
                             else writtenSoFarMask |= bit;
@@ -2718,6 +2746,7 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                             BOOL overridden = (slotIdx < outTargets.count && parseColortexIndex(outTargets[slotIdx]) >= 0);
                             if (sl >= 0 && sl < 16 && !overridden && ![stage isEqualToString:@"shadow"]) {
                                 uint32_t bit = (1u << (uint32_t)sl);
+                                passWrites |= bit;
                                 referencedColortexMask |= bit;
                                 if (isGeomStage) geomWrittenMask |= bit;
                                 else writtenSoFarMask |= bit;
@@ -2757,6 +2786,15 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                     cp.depthWriteEnabled = depthWriteEnabled;
                     cp.cullMode = cullMode;
                     cp.flipBuffersMask = flipBuffersMask;
+                    cp.noFlipMask = noFlipMask;
+                    cp.trianglePull = trianglePull;
+                    cp.writeMask = passWrites;
+                    cp.readMask = passReads;
+                    cp.readsDepth0 = readsDepth0;
+                    cp.blendedMask = blendedMask;
+                    cp.usesPool = isUniversalPack && writesColortexPool;
+                    if (isGeomStage && [passName.lowercaseString isEqualToString:@"gbuffers_terrain"]) hasTerrain = YES;
+                    if (isUniversalPack && !isGeomStage) referencedColortexMask |= flipBuffersMask;
                     cp.pipelineState = pso;
 
                     if (isGeomStage) {
@@ -2784,26 +2822,12 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                                 }
                             }
                             if (!hasExplicitCutout) {
-                                MTLFunctionConstantValues *fcvCutout = [[MTLFunctionConstantValues alloc] init];
-                                for (MRTXPackOption *opt in info.options) {
-                                    if (![opt.binding isEqualToString:@"constant"] || opt.slot < 0) continue;
-                                    id val = optionValues[opt.optionId] ?: opt.defaultVal;
-                                    NSUInteger idx = (NSUInteger)opt.slot;
-                                    if ([opt.type isEqualToString:@"bool"]) {
-                                        bool b = [val boolValue];
-                                        [fcvCutout setConstantValue:&b type:MTLDataTypeBool atIndex:idx];
-                                    } else if ([opt.type isEqualToString:@"int"] || [opt.type isEqualToString:@"enum"]) {
-                                        int32_t iv = [val intValue];
-                                        [fcvCutout setConstantValue:&iv type:MTLDataTypeInt atIndex:idx];
-                                    } else {
-                                        float fv = [val floatValue];
-                                        [fcvCutout setConstantValue:&fv type:MTLDataTypeFloat atIndex:idx];
-                                    }
-                                }
                                 bool cutoutOn = true;
-                                [fcvCutout setConstantValue:&cutoutOn type:MTLDataTypeBool atIndex:63];
+                                [fcv setConstantValue:&cutoutOn type:MTLDataTypeBool atIndex:63];
                                 NSError *cutFnErr = nil;
-                                id<MTLFunction> fsCutout = [lib newFunctionWithName:fragName constantValues:fcvCutout error:&cutFnErr];
+                                id<MTLFunction> fsCutout = [lib newFunctionWithName:fragName constantValues:fcv error:&cutFnErr];
+                                cutoutOn = false;
+                                [fcv setConstantValue:&cutoutOn type:MTLDataTypeBool atIndex:63];
                                 if (fsCutout) {
                                     rpd.fragmentFunction = fsCutout;
                                     rpd.label = [NSString stringWithFormat:@"MRTX_Pack_%@_gbuffers_terrain_cutout", info.packId];
@@ -2852,6 +2876,12 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                                         cutCP.depthWriteEnabled = depthWriteEnabled;
                                         cutCP.cullMode = cullMode;
                                         cutCP.flipBuffersMask = flipBuffersMask;
+                                        cutCP.noFlipMask = noFlipMask;
+                                        cutCP.trianglePull = trianglePull;
+                                        cutCP.writeMask = passWrites;
+                                        cutCP.readMask = passReads;
+                                        cutCP.readsDepth0 = readsDepth0;
+                                        cutCP.blendedMask = blendedMask;
                                         cutCP.pipelineState = psoCutout;
                                         [compiledGeometryPasses addObject:cutCP];
                                         MRTXPackManagerLogDebug([NSString stringWithFormat:
@@ -2891,7 +2921,7 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
 
                 // Always allocate synthetic G-buffer contract slots (sceneColor/lightmap/normal/material)
                 // when a converted pack reads G-buffer channels.
-                BOOL useSynth = (needsSynthGBuffer && ![info.packType isEqualToString:@"native_metal"]);
+                BOOL useSynth = !hasTerrain && needsSynthGBuffer && ![info.packType isEqualToString:@"native_metal"];
                 if (useSynth) {
                     referencedColortexMask |= 0x07u;
                     MRTXGBufferContract *gcRef = info.gbufferContract;
@@ -2976,7 +3006,9 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                     }
                 }
                 uint32_t autoFeedbackMask = (seedColorMask & writtenSoFarMask) & ~contractMask;
-                uint32_t persistentColortexMask = ((explicitClearFalseMask | autoFeedbackMask) & ~explicitClearTrueMask) & ~contractMask;
+                uint32_t persistentColortexMask = hasTerrain
+                    ? planb::persistentSlots(referencedColortexMask, explicitClearFalseMask, explicitClearTrueMask)
+                    : ((explicitClearFalseMask | autoFeedbackMask) & ~explicitClearTrueMask) & ~contractMask;
                 persistentColortexMask &= referencedColortexMask;
                 uint32_t colortexClearMask = (0xFFFFu & ~explicitClearFalseMask) | explicitClearTrueMask;
 
@@ -2984,6 +3016,9 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                 compiled.info = info;
                 compiled.formatVersion = info.formatVersion;
                 compiled.isUniversalPack = isUniversalPack;
+                compiled.usesOpaqueDepth = usesOpaqueDepth;
+                compiled.usesShadowDepth = usesShadowDepth;
+                compiled.usesShadowColor = usesShadowColor;
                 compiled.explicitClearColorMask = explicitClearColorMask;
                 compiled.passes = compiledPasses;
                 compiled.geometryPasses = compiledGeometryPasses;
@@ -3179,7 +3214,9 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                                           [cp.outputTargets componentsJoinedByString:@", "],
                                           cp.pipelineState ? @"OK" : @"NIL"];
                     }
-                    MRTXSessionLogAppend(blk);
+                if (hasTerrain) [blk appendFormat:@"  [PLANB_MATERIAL] isolatedAtlasSites=%lu opaqueDepth=%d shadowDepth=%d shadowColor=%d\n",
+                    (unsigned long)materialSites, usesOpaqueDepth, usesShadowDepth, usesShadowColor];
+                MRTXSessionLogAppend(blk);
 
                     [self emitStatus:formatTelemetryStatus(compiled, profLabel) compiling:NO hasError:NO];
                 }
@@ -3201,13 +3238,13 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
     BOOL needPassRTs = (pack.baseW != baseW || pack.baseH != baseH);
     if (!needPassRTs) {
         for (MRTXCompiledPass *cp in pack.passes) {
-            if (!cp.isMRT && !cp.renderTargetTex) { needPassRTs = YES; break; }
+            if (!cp.isMRT && !cp.usesPool && !cp.renderTargetTex) { needPassRTs = YES; break; }
         }
     }
     if (needPassRTs) {
         for (MRTXCompiledPass *cp in pack.passes) {
-            if (cp.isMRT) {
-                cp.renderTargetTex = nil; // MRT passes write directly into the lazy colortex ping-pong pool.
+            if (cp.isMRT || cp.usesPool) {
+                cp.renderTargetTex = nil; // Both single and multiple attachments use the same pool.
                 continue;
             }
             NSUInteger tw = (NSUInteger)((double)baseW * (double)cp.scale + 0.5);

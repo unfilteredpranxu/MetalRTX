@@ -7,6 +7,10 @@
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
 - **Hard rules:** see [`AGENTS.md`](AGENTS.md) — never violate the 7 architecture rules.
 
+## Windows Studio
+
+The standalone universal pack converter and rolling Windows release workflow are implemented. All 35 existing Studio tests and the new updater test passed. See the [Windows Studio build log](docs/agent_logs/2026-12-28_060_studio_windows.md).
+
 ## Phase 0 — RE & Mapping (COMPLETE ✅)
 
 ### Prompt 001 — Bootstrap + material inspection
@@ -709,7 +713,17 @@
 - Moved the meaningful MetalFX status to the Standard target allocation stage. Native resolution and disabled scaling are explicit states.
 - [Gate 2 implementation and remaining A16 checks](docs/agent_logs/2026-12-28_058_gate2_planb.md). No pack regeneration required.
 
+### Prompt 059 — Standard 26.70 universal replay and Studio conversion
+
+Frame 3995 on `d44c842` verified the sky, normalized depth and scaled MetalFX. The supplied pack inspection identifies missing terrain sunlight, a fixed vertex basis and jitter, and filtered atlas seams. Composite intentionally squares C0. The new runtime and Studio changes preserve that transfer, lower live custom uniforms, reconstruct per-triangle normals and tangents, separate atlas sampling, restore P03 cutout routing and run deferred before water. See the [audit, limits and acceptance checks](docs/agent_logs/2026-12-28_059_planb_runtime_audit.md).
+
+The three C++ suites passed. All 35 Studio cases passed across the initial run and the targeted rerun of three corrected cases. Gate 2 still needs device validation. The exact Java source pack and an Apple SDK were unavailable locally.
+
 ## Exact Next Step
+
+Reconvert the original Java pack with the updated Studio, pair it with a new `universal-gbuffers` runtime and capture one comparable Standard A16 frame. Confirm live solar lighting and jitter, clean block edges, visible foliage, P03/cutout agreement, depthSync=1, no binding hazards and scaled MetalFX timing. The old compiled pack contains folded constants. Neutral shadow maps still provide unoccluded lighting.
+
+### Prior test plan for d44c842
 
 **Gate 2 — Verify Depth Reconstruction + Clean BSL Daylight:**
 1. Build the updated `MetalRTX.dylib` with manual macOS CI on `universal-gbuffers` and transfer it via LocalSend to LiveContainer Tweaks with the existing universal pack.

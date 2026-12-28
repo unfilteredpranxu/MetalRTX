@@ -1,0 +1,102 @@
+name: Build MetalRTX Studio for Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [universal-gbuffers]
+    paths: ['studio/**']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: studio-latest
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    if: github.ref == 'refs/heads/universal-gbuffers'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+
+      # Studio itself uses the Python standard library.
+      - name: Install build dependencies
+        run: python -m pip install "PyInstaller>=6.12,<7"
+
+      - name: Install official Vulkan SDK shader compilers
+        shell: pwsh
+        run: |
+          $version = '1.4.313.2'
+          $installer = Join-Path $env:RUNNER_TEMP "vulkansdk-windows-X64-$version.exe"
+          $sdk = Join-Path $env:RUNNER_TEMP "VulkanSDK-$version"
+          Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$version/windows/vulkansdk-windows-X64-$version.exe" -OutFile $installer
+          $expected = '34a921d951858274ca8e470e9d0a3b7624db41216b3908ccea9f73c8a1b7500e'
+          if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne $expected) {
+            throw 'The Vulkan SDK installer checksum did not match.'
+          }
+          $process = Start-Process $installer -Wait -PassThru -ArgumentList @(
+            '--root', ('"{0}"' -f $sdk), '--accept-licenses', '--default-answer',
+            '--confirm-command', 'install', 'copy_only=1'
+          )
+          if ($process.ExitCode -ne 0) { throw "Vulkan SDK installation failed: $($process.ExitCode)" }
+          New-Item -ItemType Directory -Path studio/bin -Force | Out-Null
+          foreach ($tool in 'glslangValidator.exe', 'spirv-cross.exe', 'spirv-opt.exe') {
+            $binary = Join-Path $sdk "Bin/$tool"
+            if ($tool -eq 'glslangValidator.exe' -and -not (Test-Path $binary)) {
+              $binary = Join-Path $sdk 'Bin/glslang.exe'
+            }
+            Copy-Item -LiteralPath $binary -Destination "studio/bin/$tool"
+          }
+          Copy-Item -LiteralPath "$sdk/Licenses/LICENSE.txt" -Destination studio/bin/Vulkan-SDK-LICENSE.txt
+          (Resolve-Path studio/bin).Path | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Test Studio
+        shell: pwsh
+        run: |
+          python -m unittest discover -s studio/tests -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "import studio.gui_app"
+
+      - name: Build standalone EXE
+        shell: pwsh
+        env:
+          STUDIO_SHA: ${{ github.sha }}
+        run: ./studio/build_exe.ps1 -BuildSha $env:STUDIO_SHA -RequireTools
+
+      - name: Smoke-test frozen Studio
+        shell: pwsh
+        run: |
+          $process = Start-Process (Resolve-Path dist/MetalRTX-Studio.exe) -ArgumentList '--smoke-test' -Wait -PassThru
+          exit $process.ExitCode
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MetalRTX-Studio-Windows
+          path: |
+            dist/MetalRTX-Studio.exe
+            dist/version.json
+          if-no-files-found: error
+
+      - name: Publish rolling Studio release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STUDIO_SHA: ${{ github.sha }}
+        run: |
+          $notes = "Windows Studio build from $env:STUDIO_SHA."
+          gh release view studio-latest *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload studio-latest dist/MetalRTX-Studio.exe --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release upload studio-latest dist/version.json --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit studio-latest --notes $notes --latest=false
+          } else {
+            gh release create studio-latest dist/MetalRTX-Studio.exe dist/version.json --target $env:STUDIO_SHA --title "MetalRTX Studio for Windows" --notes $notes --latest=false
+          }
+          exit $LASTEXITCODE

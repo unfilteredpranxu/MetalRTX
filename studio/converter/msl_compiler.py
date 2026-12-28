@@ -7,10 +7,12 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
-from .auto_repair import MAX_REPAIR_ITERATIONS, repair_glsl_errors
+from .auto_repair import MAX_REPAIR_ITERATIONS, diagnostic_context, repair_glsl_errors
 from .contract import (
+    ATLAS_SAMPLER_SLOT,
     DEFAULT_RUNTIME_TARGET,
     EXTENDED_UNIFORMS_BUFFER_SLOT,
     FRAME_UNIFORMS_BUFFER_SLOT,
@@ -174,14 +176,26 @@ class CompileError(Exception):
 
 
 def detect_toolchain() -> ToolchainInfo:
-    glslang_path = shutil.which("glslangValidator") or shutil.which("glslang")
-    spirv_opt_path = shutil.which("spirv-opt")
-    spirv_cross_path = shutil.which("spirv-cross")
+    def locate(name: str) -> str | None:
+        if getattr(sys, "frozen", False):
+            bundled = Path(sys._MEIPASS) / f"{name}.exe"
+            if bundled.is_file():
+                return str(bundled)
+        return shutil.which(name)
+
+    glslang_path = locate("glslangValidator") or locate("glslang")
+    spirv_opt_path = locate("spirv-opt")
+    spirv_cross_path = locate("spirv-cross")
     return ToolchainInfo(
         glslang_path=glslang_path,
         spirv_opt_path=spirv_opt_path,
         spirv_cross_path=spirv_cross_path,
     )
+
+
+def _run_tool(command: list[str]) -> subprocess.CompletedProcess[str]:
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    return subprocess.run(command, capture_output=True, text=True, errors="replace", creationflags=flags)
 
 
 def _find_matching_brace(text: str, open_idx: int) -> int:
@@ -699,13 +713,13 @@ def compile_pass_to_msl(
             frag_path.write_text(active_glsl, encoding="utf-8")
             if spv_raw_path.exists():
                 spv_raw_path.unlink()
-            proc = subprocess.run(glsl_cmd, capture_output=True, text=True)
+            proc = _run_tool(glsl_cmd)
             if proc.returncode == 0 and spv_raw_path.exists():
                 break
             detail = (proc.stdout + "\n" + proc.stderr).strip()
             is_profile_error = bool(re.search(r"['\"]#error['\"]\s*:|\B#error\b", detail))
             if not enable_auto_repair or is_profile_error or attempt >= MAX_REPAIR_ITERATIONS:
-                raise CompileError(f"glslang failed for pass '{patch.pass_name}':\n{detail}")
+                raise CompileError(f"glslang failed for pass '{patch.pass_name}':\n{detail}\n{diagnostic_context(active_glsl, detail)}")
             outcome = repair_glsl_errors(
                 active_glsl,
                 detail,
@@ -714,7 +728,7 @@ def compile_pass_to_msl(
                 prior_buffer_outputs=prior_buffer_outputs,
             )
             if not outcome.changed:
-                raise CompileError(f"glslang failed for pass '{patch.pass_name}':\n{detail}")
+                raise CompileError(f"glslang failed for pass '{patch.pass_name}':\n{detail}\n{diagnostic_context(active_glsl, detail)}")
             active_glsl = outcome.glsl_source
             next_binding = outcome.next_binding
             for tag in outcome.tags:
@@ -736,7 +750,7 @@ def compile_pass_to_msl(
         # Stage 2: Lossless SPIR-V optimization (-O)
         if enable_spirv_opt and toolchain.spirv_opt_path:
             opt_cmd = [toolchain.spirv_opt_path, "-O", str(spv_raw_path), "-o", str(spv_opt_path)]
-            opt_proc = subprocess.run(opt_cmd, capture_output=True, text=True)
+            opt_proc = _run_tool(opt_cmd)
             if opt_proc.returncode == 0 and spv_opt_path.exists():
                 active_spv_path = spv_opt_path
                 spv_opt_bytes = spv_opt_path.stat().st_size
@@ -759,7 +773,7 @@ def compile_pass_to_msl(
             "--output",
             str(raw_msl_path),
         ]
-        cross_proc = subprocess.run(cross_cmd, capture_output=True, text=True)
+        cross_proc = _run_tool(cross_cmd)
         if cross_proc.returncode != 0 or not raw_msl_path.exists():
             detail = (cross_proc.stdout + "\n" + cross_proc.stderr).strip()
             raise CompileError(f"spirv-cross failed for pass '{patch.pass_name}':\n{detail}")
@@ -838,7 +852,7 @@ def _run_glsl_to_msl_raw(
             src_path.write_text(active_glsl, encoding="utf-8")
             if spv_raw_path.exists():
                 spv_raw_path.unlink()
-            proc = subprocess.run(cmd, capture_output=True, text=True)
+            proc = _run_tool(cmd)
             if proc.returncode == 0 and spv_raw_path.exists():
                 break
             detail = (proc.stdout + "\n" + proc.stderr).strip()
@@ -874,11 +888,7 @@ def _run_glsl_to_msl_raw(
         spv_opt_bytes = spv_raw_bytes
         spirv_opt_used = False
         if enable_spirv_opt and toolchain.spirv_opt_path:
-            opt_proc = subprocess.run(
-                [toolchain.spirv_opt_path, "-O", str(spv_raw_path), "-o", str(spv_opt_path)],
-                capture_output=True,
-                text=True,
-            )
+            opt_proc = _run_tool([toolchain.spirv_opt_path, "-O", str(spv_raw_path), "-o", str(spv_opt_path)])
             if opt_proc.returncode == 0 and spv_opt_path.exists():
                 active_spv = spv_opt_path
                 spv_opt_bytes = spv_opt_path.stat().st_size
@@ -886,7 +896,7 @@ def _run_glsl_to_msl_raw(
             else:
                 warnings.append(f"spirv-opt skipped for '{label}' ({stage_flag}).")
 
-        cross_proc = subprocess.run(
+        cross_proc = _run_tool(
             [
                 toolchain.spirv_cross_path,
                 "--msl",
@@ -898,8 +908,6 @@ def _run_glsl_to_msl_raw(
                 "--output",
                 str(raw_msl_path),
             ],
-            capture_output=True,
-            text=True,
         )
         if cross_proc.returncode != 0 or not raw_msl_path.exists():
             detail = (cross_proc.stdout + "\n" + cross_proc.stderr).strip()
@@ -970,7 +978,9 @@ def _normalize_geometry_vertex_msl(
                     if svar and svar.endswith("Smplr"):
                         base_tex = svar[: -len("Smplr")]
                         meta = vtex_lookup.get(base_tex)
-                        if meta and meta[1]:
+                        if base_tex == "_mrtx_vtex_gtexture":
+                            sampler_rewrites[svar] = "_mrtx_vatlas_samp"
+                        elif meta and meta[1]:
                             sampler_rewrites[svar] = "_mrtx_vnear_samp"
                             need_near = True
                         else:
@@ -978,6 +988,8 @@ def _normalize_geometry_vertex_msl(
                             need_lin = True
                         continue
                 new_params.append(p)
+            if "_mrtx_vatlas_samp" in sampler_rewrites.values():
+                new_params.append(f"sampler _mrtx_vatlas_samp [[sampler({ATLAS_SAMPLER_SLOT})]]")
             if need_lin:
                 new_params.append(f"sampler _mrtx_vlin_samp [[sampler({LINEAR_SAMPLER_SLOT})]]")
             if need_near:
@@ -1095,7 +1107,9 @@ def _normalize_geometry_fragment_msl(
             if svar and svar.endswith("Smplr"):
                 base_tex = svar[: -len("Smplr")]
                 meta = tex_slot_lookup.get(base_tex)
-                if meta and meta[2]:
+                if base_tex == "_mrtx_tex_gtexture":
+                    sampler_rewrites[svar] = "_mrtx_atlas_samp"
+                elif meta and meta[2]:
                     sampler_rewrites[svar] = "_mrtx_near_samp"
                     need_near_samp = True
                 else:
@@ -1106,6 +1120,8 @@ def _normalize_geometry_fragment_msl(
 
     if not has_stage_in and f"struct {fin_struct}" in code:
         new_params.insert(0, f"{fin_struct} in [[stage_in]]")
+    if "_mrtx_atlas_samp" in sampler_rewrites.values():
+        new_params.append(f"sampler _mrtx_atlas_samp [[sampler({ATLAS_SAMPLER_SLOT})]]")
     if need_lin_samp:
         new_params.append(f"sampler _mrtx_lin_samp [[sampler({LINEAR_SAMPLER_SLOT})]]")
     if need_near_samp:

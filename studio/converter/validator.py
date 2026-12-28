@@ -645,12 +645,12 @@ def validate_mclpack(pack_dir: str | Path) -> ValidationResult:
                     f"'{bound_by_slot[idx]}', expected '{expected_kind}'."
                 )
 
-        # Validate sampler slots stay within Runtime contract (0 = linear, 1 = nearest).
+        # Geometry owns a third sampler exclusively for the material atlas.
         for s_slot_str in re.findall(r"\[\[sampler\((\d+)\)\]\]", sig):
             s_slot = int(s_slot_str)
-            if s_slot not in (0, 1):
+            if s_slot not in (0, 1) and not (is_geom_pass and s_slot == 2):
                 errors.append(
-                    f"{sf}: pass '{pass_name}' uses unsupported [[sampler({s_slot})]]; runtime binds 0 and 1 only."
+                    f"{sf}: pass '{pass_name}' uses unsupported [[sampler({s_slot})]]."
                 )
 
         # Validate declared function constants exist in manifest options with binding == "constant".

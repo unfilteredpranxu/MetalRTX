@@ -1,0 +1,144 @@
+// Standard Bedrock Plan B. Shared by the pack loader, replay and host tests.
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <string>
+#include <string_view>
+
+namespace planb {
+
+enum class Stage { BeforeTerrain, Deferred, Composite, All };
+
+constexpr uint32_t slotBit(int slot) {
+    return slot >= 0 && slot < 16 ? 1u << slot : 0u;
+}
+
+// A suffix such as "_composite3" identifies an earlier pass. Never coerce
+// malformed names to colortex0 via NSString.integerValue.
+inline int parseSlot(std::string_view name) {
+    constexpr std::string_view legacy[] = {"gcolor", "gdepth", "gnormal", "composite",
+                                           "gaux1", "gaux2", "gaux3", "gaux4"};
+    if (name.substr(0, 8) != "colortex") {
+        for (int i = 0; i < 8; ++i) if (name == legacy[i]) return i;
+        return -1;
+    }
+    name.remove_prefix(8);
+    name = name.substr(0, name.find('_'));
+    if (name.empty() || name.size() > 2) return -1;
+    int slot = 0;
+    for (char c : name) {
+        if (c < '0' || c > '9') return -1;
+        slot = 10 * slot + c - '0';
+    }
+    return slot < 16 ? slot : -1;
+}
+
+constexpr bool usesAttachmentList(unsigned count, unsigned first) {
+    return count > 1 || (count == 1 && first != 0);
+}
+
+constexpr uint32_t persistentSlots(uint32_t referenced, uint32_t clearFalse, uint32_t clearTrue) {
+    return referenced & clearFalse & ~clearTrue & 0xffffu;
+}
+
+constexpr uint32_t flipsAfterPass(uint32_t written, uint32_t forced, uint32_t disabled) {
+    return (written | forced) & ~disabled & 0xffffu;
+}
+
+constexpr bool startOnB(uint32_t bit, uint32_t persistent, uint32_t initialized, uint32_t lastB) {
+    return (bit & persistent & initialized & lastB) != 0;
+}
+
+constexpr bool canReuseHistory(uint64_t token, uint64_t previous, unsigned width, unsigned height,
+                               unsigned oldWidth, unsigned oldHeight, int dimension, int oldDimension) {
+    return token == previous && width == oldWidth && height == oldHeight && dimension == oldDimension;
+}
+
+enum class DepthSource { None, Opaque, Replay, Synced, World };
+constexpr DepthSource depthSource(std::string_view name, Stage stage) {
+    // No hand is replayed before composition. Both exclude P10.
+    if (name == "depthtex1" || name == "depthtex2") return DepthSource::Opaque;
+    if (name != "depthtex0" && name != "gdepthtex") return DepthSource::None;
+    if (stage == Stage::Deferred) return DepthSource::Replay;
+    return stage == Stage::Composite ? DepthSource::Synced : DepthSource::World;
+}
+
+inline float shadowRadius(float distance) {
+    return std::isfinite(distance) && distance > 0.0f ? distance : 128.0f;
+}
+
+inline bool validCamera(const float *p) {
+    return std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]) &&
+           std::fabs(p[0]) <= 3.1e7f && std::fabs(p[1]) <= 3.1e7f && std::fabs(p[2]) <= 3.1e7f;
+}
+
+inline float luma(const float *p) {
+    return 0.2126f * p[0] + 0.7152f * p[1] + 0.0722f * p[2];
+}
+
+inline double srgbDecode(double x) {
+    return x <= 0.04045 ? x / 12.92 : std::pow((x + 0.055) / 1.055, 2.4);
+}
+
+// Diagnostic only. Compare matching finite, non-sky pixels in C0, before
+// computing the mean, so spatial variance cannot imitate a gamma change.
+struct TransferErrors {
+    unsigned count = 0;
+    double same = 0, square = 0, gamma22 = 0, srgb = 0;
+    void add(const float *before, const float *after) {
+        if (!(before[3] < 1.0f && after[3] < 1.0f)) return;
+        for (int c = 0; c < 3; ++c) {
+            double a = before[c], b = after[c];
+            if (!std::isfinite(a) || !std::isfinite(b) || a < 0 || a > 1) continue;
+            ++count;
+            same += std::fabs(b - a);
+            square += std::fabs(b - a*a);
+            gamma22 += std::fabs(b - std::pow(a, 2.2));
+            srgb += std::fabs(b - srgbDecode(a));
+        }
+    }
+};
+
+// The converter folds texture samplers into shared slots. Specialize only
+// direct material sample calls, leaving lightmaps, LUTs, gradients, LOD
+// operands and the pack's vertex/fragment binding layout unchanged.
+inline size_t isolateAtlasSampler(std::string &source) {
+    constexpr std::string_view token = "_mrtx_tex_gtexture";
+    constexpr std::string_view sampler = "mrtx_planb_atlas_sampler";
+    constexpr std::string_view include = "#include <metal_stdlib>";
+    const auto header = source.find(include);
+    if (header == std::string::npos || source.find(sampler) != std::string::npos) return 0;
+    auto identifier = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9') || c == '_';
+    };
+    size_t replacements = 0, pos = 0;
+    while ((pos = source.find(token, pos)) != std::string::npos) {
+        size_t start = pos;
+        pos += token.size();
+        if (start && identifier(source[start - 1])) continue;
+        size_t p = source.find_first_not_of(" \t\r\n", pos);
+        if (p == std::string::npos || source.compare(p, 7, ".sample") != 0) continue;
+        p = source.find_first_not_of(" \t\r\n", p + 7);
+        if (p == std::string::npos || source[p] != '(') continue;
+        p = source.find_first_not_of(" \t\r\n", p + 1);
+        if (p == std::string::npos) continue;
+        size_t end = p;
+        while (end < source.size() && identifier(source[end])) ++end;
+        const auto comma = source.find_first_not_of(" \t\r\n", end);
+        if (p == end || comma == std::string::npos || source[comma] != ',') continue;
+        source.replace(p, end - p, sampler.data(), sampler.size());
+        pos = p + sampler.size();
+        ++replacements;
+    }
+    if (replacements) {
+        source.insert(header + include.size(),
+            "\nconstexpr metal::sampler mrtx_planb_atlas_sampler(metal::mag_filter::nearest, "
+            "metal::min_filter::nearest, metal::mip_filter::linear, metal::address::clamp_to_edge);\n");
+    }
+    return replacements;
+}
+
+} // namespace planb
