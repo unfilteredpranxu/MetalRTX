@@ -7035,7 +7035,7 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
         }
         id<MTLRenderCommandEncoder> enc =
             reinterpret_cast<id<MTLRenderCommandEncoder> (*)(id, SEL, MTLRenderPassDescriptor *)>(origEncImp)(cmdBuf, encSel, rpd);
-        if (!enc) return false;
+        if (!enc) return nil;
         NSString *label = @"MRTX_ShadowOpaque";
         enc.label = label;
         // Forward depth. Bound slope bias to two shadow texels.
