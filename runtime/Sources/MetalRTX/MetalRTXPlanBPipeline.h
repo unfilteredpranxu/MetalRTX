@@ -1,6 +1,7 @@
 // Standard Bedrock Plan B. Shared by the pack loader, replay and host tests.
 #pragma once
 
+#include "MetalRTXPlanBClassifier.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -21,12 +22,12 @@ enum class ShadowInput { None, Depth, Color };
 
 // Only the three verified Bedrock RenderChunk layers carry pack material IDs.
 struct LayerIDs { int32_t solid, cutout, translucent; };
-constexpr int32_t layerMaterial(unsigned passNumber, LayerIDs ids) {
-    return passNumber == 2 ? ids.solid : passNumber == 3 ? ids.cutout :
-           passNumber == 10 ? ids.translucent : -1;
+constexpr int32_t layerMaterial(Route route, LayerIDs ids) {
+    return route == Route::Solid ? ids.solid : route == Route::Cutout ? ids.cutout :
+           route == Route::Water ? ids.translucent : -1;
 }
-constexpr bool isShadowCaster(unsigned passNumber) {
-    return passNumber >= 2 && passNumber <= 5;
+constexpr bool isShadowCaster(Route route) {
+    return route == Route::Solid || route == Route::Cutout || route == Route::Actor;
 }
 
 constexpr ShadowInput shadowInput(std::string_view name) {

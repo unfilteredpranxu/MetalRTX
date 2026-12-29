@@ -9,15 +9,10 @@ static bool closeEnough(float a, float b) { return std::fabs(a - b) < 0.002f; }
 
 static void layers() {
     constexpr planb::LayerIDs ids{25099,10500,20000};
-    for (bool blend : {false, true}) {
-        auto solid = planBLayerNumber(planBClassifyPassKind(blend, 2));
-        auto cut = planBLayerNumber(planBClassifyPassKind(blend, 3));
-        auto water = planBLayerNumber(planBClassifyPassKind(blend, 9));
-        assert(solid == 2 && cut == 3 && water == 10);
-        assert(planb::layerMaterial(solid, ids) == ids.solid && planb::isShadowCaster(solid));
-        assert(planb::layerMaterial(cut, ids) == ids.cutout && planb::isShadowCaster(cut));
-        assert(!planb::isShadowCaster(water));
-    }
+    using namespace planb;
+    static_assert(layerMaterial(Route::Solid,ids)==ids.solid && isShadowCaster(Route::Solid));
+    static_assert(layerMaterial(Route::Cutout,ids)==ids.cutout && isShadowCaster(Route::Cutout));
+    static_assert(layerMaterial(Route::Water,ids)==ids.translucent && !isShadowCaster(Route::Water));
 }
 
 static void actors() {
@@ -25,7 +20,7 @@ static void actors() {
     assert(planBActorStream(5,24,a) && !planBActorStream(5,20,a));
     a[1].buffer = 2;
     assert(!planBActorStream(5,24,a));
-    static_assert(planb::isShadowCaster(4) && planb::isShadowCaster(5));
+    static_assert(planb::isShadowCaster(planb::Route::Actor));
     // Synthetic vertex in the captured layout. VB1 itself is absent from the dump.
     const unsigned char bytes[] = {0,60,0,64,0,66,0,60, 0,128,255,255, 129,0,127,0,
                                     253,101,54,255, 3,0,0,0};

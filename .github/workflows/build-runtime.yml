@@ -24,6 +24,17 @@ jobs:
           xcodebuild -version
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
 
+      - name: Run Standard Plan B C++ regressions and ABI checks
+        if: github.ref_name == 'universal-gbuffers'
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          for test in runtime/tests/test_*.cpp; do
+            exe="build/$(basename "$test" .cpp)"
+            xcrun --sdk macosx clang++ -std=c++17 "$test" -o "$exe"
+            "$exe"
+          done
+
       - name: Compile all embedded runtime shaders for iOS
         run: |
           set -euo pipefail

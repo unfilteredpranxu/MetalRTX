@@ -76,14 +76,16 @@ static inline float4 _mrtx_powr(float4 a, float4 b) { return exp2(clamp(_mrtx_cl
 static inline float2 _mrtx_powr(float2 a, float b)  { return exp2(clamp(float2(_mrtx_clean1(b)) * log2(clamp(_mrtx_clean2(a), float2(1e-5f), float2(65000.0f))), float2(-80.0f), float2(15.0f))); }
 static inline float3 _mrtx_powr(float3 a, float b)  { return exp2(clamp(float3(_mrtx_clean1(b)) * log2(clamp(_mrtx_clean3(a), float3(1e-5f), float3(65000.0f))), float3(-80.0f), float3(15.0f))); }
 static inline float4 _mrtx_powr(float4 a, float b)  { return exp2(clamp(float4(_mrtx_clean1(b)) * log2(clamp(_mrtx_clean4(a), float4(1e-5f), float4(65000.0f))), float4(-80.0f), float4(15.0f))); }
-static inline float  _mrtx_exp(float x)   { return exp(clamp(_mrtx_clean1(x), -80.0f, 10.0f)); }
-static inline float2 _mrtx_exp(float2 x)  { return exp(clamp(_mrtx_clean2(x), float2(-80.0f), float2(10.0f))); }
-static inline float3 _mrtx_exp(float3 x)  { return exp(clamp(_mrtx_clean3(x), float3(-80.0f), float3(10.0f))); }
-static inline float4 _mrtx_exp(float4 x)  { return exp(clamp(_mrtx_clean4(x), float4(-80.0f), float4(10.0f))); }
-static inline float  _mrtx_exp2(float x)  { return exp2(clamp(_mrtx_clean1(x), -80.0f, 15.0f)); }
-static inline float2 _mrtx_exp2(float2 x) { return exp2(clamp(_mrtx_clean2(x), float2(-80.0f), float2(15.0f))); }
-static inline float3 _mrtx_exp2(float3 x) { return exp2(clamp(_mrtx_clean3(x), float3(-80.0f), float3(15.0f))); }
-static inline float4 _mrtx_exp2(float4 x) { return exp2(clamp(_mrtx_clean4(x), float4(-80.0f), float4(15.0f))); }
+// Preserve signed infinity for optical depth: exp(-infinity) tends to
+// zero. Sanitize NaNs only after bounding the exponent, including vector lanes.
+static inline float  _mrtx_exp(float x)   { return exp(_mrtx_clean1(clamp(x, -80.0f, 10.0f))); }
+static inline float2 _mrtx_exp(float2 x)  { return exp(_mrtx_clean2(clamp(x, float2(-80.0f), float2(10.0f)))); }
+static inline float3 _mrtx_exp(float3 x)  { return exp(_mrtx_clean3(clamp(x, float3(-80.0f), float3(10.0f)))); }
+static inline float4 _mrtx_exp(float4 x)  { return exp(_mrtx_clean4(clamp(x, float4(-80.0f), float4(10.0f)))); }
+static inline float  _mrtx_exp2(float x)  { return exp2(_mrtx_clean1(clamp(x, -80.0f, 15.0f))); }
+static inline float2 _mrtx_exp2(float2 x) { return exp2(_mrtx_clean2(clamp(x, float2(-80.0f), float2(15.0f)))); }
+static inline float3 _mrtx_exp2(float3 x) { return exp2(_mrtx_clean3(clamp(x, float3(-80.0f), float3(15.0f)))); }
+static inline float4 _mrtx_exp2(float4 x) { return exp2(_mrtx_clean4(clamp(x, float4(-80.0f), float4(15.0f)))); }
 static inline float  _mrtx_sqrt(float x)   { return sqrt(max(_mrtx_clean1(x), 0.0f)); }
 static inline float2 _mrtx_sqrt(float2 x)  { return sqrt(max(_mrtx_clean2(x), float2(0.0f))); }
 static inline float3 _mrtx_sqrt(float3 x)  { return sqrt(max(_mrtx_clean3(x), float3(0.0f))); }
@@ -621,11 +623,10 @@ def _normalize_function_signature(
     return final_msl, depth0_var_names, is_mrt, mrt_color_slots
 
 
-def compact_texture_bindings(msl: str, entry: str, names: list[str], *, reserved: int = 0) -> str:
+def compact_texture_bindings(msl: str, entry: str, names: list[str]) -> str:
     """Keep the manifest and this entry's Metal texture indices in lockstep.
 
-    Only geometry fragments have fixed lightmap and atlas bindings. Each
-    other binding must survive optimization, including vertex-stage reads.
+    Geometry and fullscreen inputs are resolved by name at runtime.
     """
     fn = re.search(rf"\b{re.escape(entry)}\s*\((.*?)\)\s*\{{", msl, re.DOTALL)
     if not fn:
@@ -646,7 +647,7 @@ def compact_texture_bindings(msl: str, entry: str, names: list[str], *, reserved
         var, slot = match[1], int(match[2])
         if slot >= len(names):
             raise CompileError(f"{entry} has no manifest input for texture({slot})")
-        if slot < reserved or (not var.startswith("_mrtx_unused_tex_") and re.search(rf"\b{var}\b", body)):
+        if not var.startswith("_mrtx_unused_tex_") and re.search(rf"\b{var}\b", body):
             by_slot[slot] = var, param
 
     compact: list[str] = []
@@ -663,7 +664,14 @@ def compact_texture_bindings(msl: str, entry: str, names: list[str], *, reserved
         compact.append(name)
     names[:] = compact
     signature = "\n    " + ",\n    ".join(kept) + "\n"
-    return msl[:fn.start(1)] + signature + msl[fn.end(1):fn.end()] + body + msl[end:]
+    result = msl[:fn.start(1)] + signature + msl[fn.end(1):fn.end()] + body + msl[end:]
+    # SPIRV-Cross can leave anonymous zero aggregates behind after folding
+    # an unreachable branch. Only remove unreferenced generated constants.
+    return re.sub(
+        r"^constant\s+\w+\s+(_\d+)\s*=\s*\{\};[ \t]*\n",
+        lambda m: "" if len(re.findall(rf"\b{m[1]}\b", result)) == 1 else m[0],
+        result, flags=re.MULTILINE,
+    )
 
 
 def _postprocess_msl_bindings(

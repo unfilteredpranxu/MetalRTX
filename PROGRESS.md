@@ -1,11 +1,17 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
 - **Active phase:** Gate 3 — Standard Plan B replay and pack parity, pending A16 validation
-- **Last updated:** 2026-12-29 (Prompt 062)
+- **Last updated:** 2026-12-29 (Prompt 063)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
 - **Hard rules:** see [`AGENTS.md`](AGENTS.md) — never violate the 7 architecture rules.
+
+## Gate 3 · Dec 29 Standard capture
+
+The [063 handoff](docs/agent_logs/2026-12-29_063_codex_standard_world.md) records structural draw routing, live celestial and weather inputs, screen projection and atmospheric fixes, and local actor light. The fixture replays identically with or without the selection line. Its 30 cutout draws comprise 29 RenderChunks and one native sprite. Install both artifacts together because optimized geometry texture slots now follow the manifest.
+
+Six host C++ suites and 44 Studio tests passed. Apple Metal compiled 22 High, four embedded and 16 family fixture shaders. The iPad acceptance run is pending. Validate daytime upper sky, time jumps, actor and cutout coverage, and weather at native and MetalFX resolution.
 
 ## Windows Studio
 

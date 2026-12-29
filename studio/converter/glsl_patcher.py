@@ -1713,13 +1713,39 @@ def _wrap_noisetex_repeat_coords(code: str, noise_var: str = "_mrtx_tex_noisetex
     return "".join(parts), changed
 
 
+def _initialize_lifted_globals(body: str, varyings: set[str]) -> str:
+    """Run lifted vertex code before globals that consume its outputs.
+
+    GLSL initializes globals before main. Guard each possible first consumer
+    so conditional branches still evaluate the vertex helper exactly once.
+    Leave the ordinary main entry call for shaders without such globals.
+    """
+    decl = re.compile(r"^\s*(?:const\s+)?(?:float|int|uint|bool|[biu]?vec[234]|mat[234])\s+\w+\s*=\s*(.*)")
+    use = re.compile(r"(?<![.\w])(?:" + "|".join(map(re.escape, sorted(varyings))) + r")\b")
+    depth = 0
+    result = []
+    for line, clean in zip(body.split("\n"), _strip_comments_keep_newlines(body).split("\n")):
+        if not depth and (match := decl.match(clean)) and use.search(match[1]):
+            result.extend((
+                "#ifndef MRTX_VSH_INITIALIZED",
+                "#define MRTX_VSH_INITIALIZED",
+                "void _mrtx_eval_vsh_varyings();",
+                "bool _mrtx_vsh_ready = (_mrtx_eval_vsh_varyings(), true);",
+                "#endif",
+            ))
+        result.append(line)
+        if not clean.lstrip().startswith("#"):
+            depth += clean.count("{") - clean.count("}")
+    return "\n".join(result)
+
+
 def _inject_vsh_eval_call(body: str) -> str:
     """Inject `_mrtx_eval_vsh_varyings();` right at the start of fragment `void main() {`."""
     m = re.search(r"\bvoid\s+main\s*\(\s*(?:void)?\s*\)\s*\{", body)
     if not m:
         return body
     ins = m.end()
-    return body[:ins] + "\n    _mrtx_eval_vsh_varyings();\n" + body[ins:]
+    return body[:ins] + "\n#ifndef MRTX_VSH_INITIALIZED\n    _mrtx_eval_vsh_varyings();\n#endif\n" + body[ins:]
 
 
 def _split_top_level_args(arg_str: str) -> list[str]:
@@ -2190,6 +2216,8 @@ def patch_fragment_pass(
             main_pos = re.search(r"\bvoid\s+main\s*\(\s*(?:void)?\s*\)\s*\{", body)
             if main_pos:
                 body = body[: main_pos.start()] + vsh_helper_lowered + "\n\n" + body[main_pos.start() :]
+                if runtime_target == "universal":
+                    body = _initialize_lifted_globals(body, vsh_computed_varyings)
                 body = _inject_vsh_eval_call(body)
             else:
                 vsh_computed_varyings.clear()
@@ -2585,7 +2613,7 @@ def patch_fragment_pass(
 
     used_canons = set(used_orig_to_canon.values())
     if is_geometry:
-        # Lock texture(0)=lightmap and texture(1)=gtexture (Bedrock RenderChunk contract).
+        # Stable pre-optimization order. Final Metal indices follow the live manifest inputs.
         ordered_canons = ["lightmap", "gtexture"]
         for opt_g in ("normals", "specular"):
             if opt_g in used_canons:

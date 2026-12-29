@@ -105,14 +105,11 @@ static void shadowCamera() {
 int main() {
     shadowCamera();
     constexpr LayerIDs packIDs{21, 96, 145};
-    static_assert(layerMaterial(2, packIDs) == 21 && isShadowCaster(2));
-    static_assert(layerMaterial(3, packIDs) == 96 && isShadowCaster(3));
-    static_assert(layerMaterial(10, packIDs) == 145 && !isShadowCaster(10));
-    static_assert(layerMaterial(7, packIDs) == -1 && !isShadowCaster(7));
-    static_assert(layerMaterial(3, {-1, -1, -1}) == -1);
-    assert(planBClassifyPassKind(true, 1) == 2);
-    assert(planBClassifyPassKind(false, 2) == 0);
-    assert(planBClassifyPassKind(false, 9) == 2);
+    static_assert(layerMaterial(Route::Solid, packIDs) == 21 && isShadowCaster(Route::Solid));
+    static_assert(layerMaterial(Route::Cutout, packIDs) == 96 && isShadowCaster(Route::Cutout));
+    static_assert(layerMaterial(Route::Water, packIDs) == 145 && !isShadowCaster(Route::Water));
+    static_assert(layerMaterial(Route::Ignore, packIDs) == -1 && !isShadowCaster(Route::Ignore));
+    static_assert(layerMaterial(Route::Cutout, {-1, -1, -1}) == -1);
     static_assert(drawProgram(0,true,true,true)==DrawProgram::Terrain);
     static_assert(drawProgram(1,true,true,true)==DrawProgram::Cutout);
     static_assert(drawProgram(2,true,true,true)==DrawProgram::Water);

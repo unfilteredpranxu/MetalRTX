@@ -349,6 +349,33 @@ kernel void mrtx_planb_material_probe(
     samples[8] = float4(st, float(atlas.get_num_mip_levels()), 1.0f);
 }
 
+// One threadgroup, no CPU wait. Use only native clear-depth pixels as
+// sky, and the unlit-by-blocks column of the 16x16 Bedrock lightmap.
+kernel void mrtx_planb_daylight(
+    texture2d<float, access::read> scene [[texture(0)]],
+    depth2d<float, access::read> depth [[texture(1)]],
+    texture2d<float, access::read> lightmap [[texture(2)]],
+    device float2 *outValue [[buffer(0)]],
+    constant uint &reverseZ [[buffer(1)]],
+    uint i [[thread_index_in_threadgroup]]
+) {
+    threadgroup float2 sums[64];
+    const float3 luma = float3(.2126f,.7152f,.0722f);
+    float2 total = 0;
+    for (uint k=i;k<192;k+=64) {
+        uint2 xy = (uint2(k%16,k/16)*2u+1u) * uint2(scene.get_width(),scene.get_height()) / uint2(32,24);
+        float z = depth.read(xy);
+        if (z == (reverseZ ? 0.f : 1.f)) total += float2(dot(scene.read(xy).rgb,luma),1.f);
+    }
+    sums[i] = total;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!i) {
+        float2 sum = 0;
+        for (uint j=0;j<64;++j) sum += sums[j];
+        *outValue = float2(sum.y ? sum.x/sum.y : -1.f,dot(lightmap.read(uint2(0,15)).rgb,luma));
+    }
+}
+
 kernel void mrtx_probe_cs(
     texture2d<float, access::read> srcTex [[texture(0)]],
     depth2d<float, access::read> depthTex [[texture(1)]],

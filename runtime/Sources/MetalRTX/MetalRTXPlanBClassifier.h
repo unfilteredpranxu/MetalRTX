@@ -98,4 +98,75 @@ struct PlanBActorVertex {
 };
 static_assert(sizeof(PlanBActorVertex) == 24, "Actor stream stride changed");
 
+namespace planb {
+
+enum class Stream { Unknown, Chunk, Actor, Textured, Dome, CloudMask };
+enum class Route : uint8_t {
+    Solid, Cutout, Water, Actor, Overlay, Weather, CutoutSprite,
+    Background, Clouds, Sky, Sun, Moon, Stars, Ignore
+};
+
+struct TextureSize {
+    uint32_t width = 0, height = 0;
+    bool is(unsigned w, unsigned h) const { return width == w && height == h; }
+};
+
+struct Draw {
+    Stream stream = Stream::Unknown;
+    bool triangle = false, blend = false, writesDepth = false;
+    unsigned src = 0, dst = 0, compare = 0, textureMask = 0;
+    TextureSize tex[3] = {};
+    uint64_t pipeline = 0, count = 0;
+};
+
+// The two RGB-only opaque RenderChunk descriptors have identical attributes,
+// LessEqual depth and atlas sizes. Standard submits solid then alpha-tested
+// chunks with distinct PSOs. Only matching draws participate in this sequence.
+// PSO hashes are process-local, never compare them against a recorded address.
+struct ChunkPipelines {
+    uint64_t solid = 0, cutout = 0;
+    Route classify(uint64_t hash) {
+        if (!hash) return Route::Ignore;
+        if (!solid) solid = hash;
+        if (solid == hash) return Route::Solid;
+        if (!cutout) cutout = hash;
+        return cutout == hash ? Route::Cutout : Route::Ignore;
+    }
+};
+
+inline Route classify(const Draw &d, ChunkPipelines &chunks) {
+    if (!d.triangle || !d.count || d.count % 3 || !d.pipeline) return Route::Ignore;
+    const auto &a = d.tex[0], &b = d.tex[1];
+    if (d.stream == Stream::Chunk && d.textureMask == 3 && a.is(16,16) &&
+        isStandardTerrainAtlasSize(b.width,b.height)) {
+        if (d.blend) return Route::Water;
+        if (d.writesDepth && d.compare == 3) return chunks.classify(d.pipeline);
+    }
+    if (d.stream == Stream::Actor && !d.blend && d.writesDepth && d.compare == 1 &&
+        d.textureMask == 1 && a.width && a.height) return Route::Actor;
+    if (d.stream == Stream::CloudMask && !d.blend && !d.textureMask &&
+        !d.writesDepth && d.compare == 1) return Route::Clouds;
+    if (d.stream == Stream::Dome && d.blend && d.src == 6 && d.dst == 0 &&
+        !d.textureMask && !d.writesDepth && d.compare == 7) return Route::Sky;
+    if (d.stream != Stream::Textured || d.compare != 1) return Route::Ignore;
+    if (!d.blend && d.writesDepth && d.textureMask == 3 && a.is(128,128) &&
+        isStandardTerrainAtlasSize(b.width,b.height)) return Route::CutoutSprite;
+    if (d.writesDepth) return Route::Ignore;
+    if (!d.blend && !d.textureMask) return Route::Background;
+    if (!d.blend) return Route::Ignore;
+    if (d.src == 4 && d.dst == 1 && d.textureMask == 1 && d.count == 6) {
+        if (a.is(128,64)) return Route::Moon; // eight phases
+        if (a.is(32,32)) return Route::Sun;
+    }
+    if (d.src == 1 && d.dst == 1 && d.count > 6) return Route::Stars;
+    if (d.src == 4 && d.dst == 5) {
+        if (d.textureMask == 7 && a.is(16,16) && b.is(64,64) && d.tex[2].is(32,32))
+            return Route::Weather;
+        if ((d.textureMask == 1 || d.textureMask == 3) && a.width && a.height)
+            return Route::Overlay;
+    }
+    return Route::Ignore;
+}
+} // namespace planb
+
 #endif /* METALRTX_PLANB_CLASSIFIER_H */

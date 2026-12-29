@@ -483,7 +483,7 @@ def convert_pack(
                 compiled.msl_source, compiled.vertex_function, vpatch.input_manifest_names
             )
             compiled.msl_source = compact_texture_bindings(
-                compiled.msl_source, compiled.fragment_function, patch.input_manifest_names, reserved=2
+                compiled.msl_source, compiled.fragment_function, patch.input_manifest_names
             )
             msl_path = pack_dir / compiled.shader_rel_path
             msl_path.write_text(compiled.msl_source, encoding="utf-8")
@@ -573,7 +573,7 @@ def convert_pack(
             pass_tags.append("directive_sanitized")
         pass_warnings = list(exp.warnings) + list(patch.warnings)
 
-        if dp.vsh_rel_path:
+        if dp.vsh_rel_path and not patch.vsh_varyings_lifted:
             pass_warnings.append(
                 f"Custom vertex shader '{dp.vsh_rel_path}' ignored; fullscreen pass uses mrtx_fullscreen_vs."
             )

@@ -80,7 +80,8 @@ void _mrtx_load_triangle() {
     if (_mrtx_pose_count() != 0u) {
         a_color0 = unpackUnorm4x8(_mrtx_stream.words[self + 4u]);
         a_texcoord0 = _mrtx_tile(self);
-        a_texcoord1 = clamp(mrtx_eu.eyeBrightness.xy / 240.0, 0.0, 1.0);
+        // Synthetic actor globals carry the nearest terrain light levels.
+        a_texcoord1 = clamp(_mrtx_rc.MeshContext.xy / 240.0, 0.0, 1.0);
     } else
 #endif
     {

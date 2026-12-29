@@ -312,18 +312,6 @@ static inline bool planBExtractLiveCamera(const float *vertBuf0Floats,
     return true;
 }
 
-// The redirected Clear+Clear encoder is index 0. The leading sky draw
-// occupies index 1. Keep logical P10 for the transparent layer at index 9.
-static inline uint8_t planBClassifyPassKind(bool blendingEnabled, uint32_t worldPassIndex) {
-    if (worldPassIndex == 2u) return 0;
-    if (worldPassIndex == 3u) return 1;
-    return blendingEnabled || worldPassIndex == 9u ? 2 : 0;
-}
-
-static inline uint32_t planBLayerNumber(uint8_t kind) {
-    return kind == 2 ? 10 : (kind == 1 ? 3 : 2);
-}
-
 // Standard camera-relative chunks translate by sectionOrigin - camera.
 // The 16-block grid identifies position modulo 16, independent of draw
 // order. Unwrap to the nearest section of the last continuous position.
@@ -342,7 +330,99 @@ static inline bool planBSectionCamera(const float *mv, const float *viewInverse,
     return true;
 }
 
-// The P08 additive star sphere rotates in the XY plane about +Z.
+// Invert the same eased solar arc used by planBSunAngle.
+static inline float planBTicksFromSun(float x, float y) {
+    double turn = std::atan2(double(-x), double(y)) / 6.283185307179586;
+    if (turn < 0.0) turn += 1.0;
+    double lo = 0.0, hi = 1.0;
+    for (int i = 0; i < 24; ++i) {
+        const double mid = (lo + hi) * 0.5;
+        if ((2.0*mid + 0.5 - 0.5*std::cos(mid * 3.141592653589793)) / 3.0 < turn)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    return float(std::fmod(6000.0 + 12000.0 * (lo + hi), 24000.0));
+}
+
+// A disc is a scaled affine transform. Translation points along its local
+// +Y column. Use the world model at byte 0x90, or undo the camera rotation
+// on the model-view at 0x40 when only the MVP and MV prefix was captured.
+static inline bool planBDiscTime(const float *vb, size_t floats, const float *view,
+                                 bool moon, float &ticks) {
+    if (!vb || floats < 32 || !planBIsFinite16(vb) || !planBIsFinite16(vb+16)) return false;
+    const float *mv = vb + 16;
+    if (std::fabs(vb[15] + mv[14]) > .01f || std::fabs(mv[15]-1.f) > .001f) return false;
+    float world[3] = {};
+    if (floats >= 52) {
+        const float *model = vb + 36;
+        if (!planBIsFinite16(model) || std::fabs(model[15]-1.f) > .001f) return false;
+        std::memcpy(world,model+12,sizeof(world));
+    } else if (planBIsFinite16(view)) {
+        for (int i=0;i<3;++i)
+            for (int k=0;k<3;++k) world[i] += view[4*i+k] * mv[12+k];
+    } else return false;
+    const float r = std::hypot(world[0],world[1]);
+    const float scale = std::sqrt(mv[4]*mv[4]+mv[5]*mv[5]+mv[6]*mv[6]);
+    if (!std::isfinite(r) || r < .001f || std::fabs(world[2]) > .001f*r ||
+        !std::isfinite(scale) || scale < .001f) return false;
+    for (int i=0;i<3;++i) {
+        if (std::fabs(mv[12+i] - r * mv[4+i]/scale) > .001f*r) return false;
+        if (view) {
+            const float projected = view[i]*world[0] + view[i+4]*world[1] + view[i+8]*world[2];
+            if (!std::isfinite(projected) || std::fabs(projected-mv[12+i]) > .001f*r) return false;
+        }
+    }
+    const float sign = moon ? -1.f : 1.f;
+    ticks = planBTicksFromSun(sign*world[0], sign*world[1]);
+    return true;
+}
+
+// Only classify the bright and dark endpoints observed in the Standard
+// sky probes. A gray horizon is not a clock. Sky input is asynchronous and
+// cannot reverse a newly captured disc when a command jumps across noon.
+struct PlanBSolarSample {
+    float ticks;
+    const char *source;
+};
+
+inline PlanBSolarSample planBSelectTime(float disc, const char *name, float stars,
+                                       float sky, float lightmap, float previous) {
+    const bool day = sky >= .512f && lightmap >= .843f;
+    const bool night = sky > 0.f && sky <= .046f && lightmap >= 0.f && lightmap < .843f;
+    auto matches = [&](float t) {
+        const float angle = planBSunAngle(t);
+        return (day && angle < .5f) || (night && angle >= .5f);
+    };
+    if (disc >= 0.f && name) {
+        if (stars >= 0.f && !matches(disc) && matches(stars)) return {stars,"stars"};
+        return {disc,name};
+    }
+    if (stars >= 0.f) return {stars,"stars"};
+    if (previous >= 0.f && (matches(previous) || (!day && !night))) return {previous,"held"};
+    // Luminance alone identifies a half-cycle, never an exact tick.
+    if (night) return {18000.f,"dark-sky"};
+    if (day) return {6000.f,"bright-sky"};
+    return {6000.f,"unobserved"};
+}
+
+// Space is unchanged except for the camera basis. Compute the three
+// pack vectors from one unit orbit so the shadow camera uses the same body.
+inline void planBCelestialView(const float world[3], const float view[16],
+                               float sun[3], float moon[3], float shadow[3]) {
+    for (int i=0; i<3; ++i) {
+        sun[i] = (view[i]*world[0]+view[i+4]*world[1]+view[i+8]*world[2])*100.f;
+        moon[i] = -sun[i];
+        shadow[i] = world[1] >= 0.f ? sun[i] : moon[i];
+    }
+}
+
+static inline float planBApproachWeather(float current, float target, float rate, float dt) {
+    const float value = target + (current - target) * std::exp(-rate * dt);
+    return std::fabs(value-target) < 0.0001f ? target : value;
+}
+
+// The additive star sphere rotates in the XY plane about +Z.
 // Its first column carries the eased angle from solar noon, scaled by
 // the sphere radius. Reject translated discs and non-rigid transforms.
 static inline bool planBStarTime(const float *model, float &ticks) {
@@ -353,17 +433,7 @@ static inline bool planBStarTime(const float *model, float &ticks) {
         std::fabs(std::hypot(model[0], model[1]) - r) > 0.001f) return false;
     for (int i : {2,3,6,7,8,9,11,12,13,14})
         if (std::fabs(model[i]) > 0.001f) return false;
-    double turn = std::atan2(double(model[1]), double(model[0])) / 6.283185307179586;
-    if (turn < 0.0) turn += 1.0;
-    double lo = 0.0, hi = 1.0;
-    for (int i = 0; i < 24; ++i) {
-        const double mid = (lo + hi) * 0.5;
-        if ((2.0*mid + 0.5 - 0.5*std::cos(mid * 3.141592653589793)) / 3.0 < turn)
-            lo = mid;
-        else
-            hi = mid;
-    }
-    ticks = float(std::fmod(6000.0 + 12000.0 * (lo + hi), 24000.0));
+    ticks = planBTicksFromSun(-model[1], model[0]);
     return true;
 }
 
@@ -372,7 +442,7 @@ constexpr size_t kActorPose = 0x90;
 constexpr size_t kActorVertexGlobals = 1504;
 
 // Only expose a consecutive, finite affine palette, never the rest of
-// the ring buffer. The P04/P05 global block begins with a Metal MVP.
+// the ring buffer. The actor global block begins with a Metal MVP.
 static inline unsigned planBActorPoseCount(const float *block, size_t bytes) {
     if (!block || bytes < kActorPose + 64 ||
         !planBIsFinite16(block + kActorMVP / sizeof(float))) return 0;
@@ -405,6 +475,19 @@ static inline bool planBActorMatrices(const float *metalMVP, const float *glInve
     modelView[3] = modelView[7] = modelView[11] = 0;
     modelView[15] = 1;
     return planBIsFinite16(modelView);
+}
+
+// Invert an orthonormal section view at the eye or an actor origin.
+// Both native translations are in the same camera-relative view space.
+inline float planBSectionPoint(const float *mv, const float *viewPosition, float local[3]) {
+    float lowerBound = 0.f;
+    for (int i=0;i<3;++i) {
+        local[i] = 0.f;
+        for (int k=0;k<3;++k) local[i] += mv[4*i+k] * (viewPosition[k]-mv[12+k]);
+        const float outside = local[i] - std::clamp(local[i],0.f,16.f);
+        lowerBound += outside*outside;
+    }
+    return lowerBound;
 }
 
 // Convert raw RenderChunk lightmap UVs to normalized block and sky.

@@ -276,17 +276,6 @@ int main() {
     writeBuf(buf, uView, uMVP, uMV);
     assert(!planBExtractLiveCamera(buf, kPlanBVertMinFloats, out));
 
-    // 8. P01 is counter zero. Blended draws stay translucent.
-    assert(planBClassifyPassKind(true, 0u) == 2u);
-    assert(planBClassifyPassKind(true, 2u) == 0u);
-    assert(planBClassifyPassKind(true, 3u) == 1u);
-    assert(planBClassifyPassKind(true, 9u) == 2u);
-    assert(planBClassifyPassKind(false, 1u) == 0u);
-    assert(planBClassifyPassKind(false, 2u) == 0u);
-    assert(planBClassifyPassKind(false, 3u) == 1u);
-    assert(planBClassifyPassKind(false, 0u) == 0u);
-    assert(planBClassifyPassKind(false, 9u) == 2u);
-
     // 9. Phase 2B: lightmap UV decoding (live ushort2Normalized 0..15 / 0..240 / 65535, int 0..15 / 0..240, norm [0,1]).
     float bl = 0.0f, sl = 0.0f;
     planBDecodeLightmapUV(0.0f, 15.0f / 65535.0f, bl, sl);
