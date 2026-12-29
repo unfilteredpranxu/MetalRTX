@@ -23,8 +23,8 @@ int main() {
     assert(!planBMatchesStream(20, 15, 19, 16, 19, 12));
     assert(!planBMatchesStream(24, 15, 19, 12, 19, 16));
     assert(planBClassifyPassKind(false, 1) == 0);
-    assert(planBClassifyPassKind(false, 2) == 1);
-    assert(planBClassifyPassKind(true, 2) == 1);
+    assert(planBClassifyPassKind(false, 2) == 0);
+    assert(planBClassifyPassKind(true, 2) == 0);
     assert(planBClassifyPassKind(false, 9) == 2);
 
     const auto uv = [](unsigned raw) { return (raw & 32767u) / 32768.0f; };

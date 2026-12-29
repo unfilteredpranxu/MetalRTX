@@ -16,19 +16,33 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Compile-check kPostProcessMSL with Apple xcrun metal
+      - name: Select Xcode 16.4 for the Standard runtime
+        if: github.ref_name == 'universal-gbuffers'
+        run: |
+          set -euo pipefail
+          export DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer
+          xcodebuild -version
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+
+      - name: Compile all embedded runtime shaders for iOS
         run: |
           set -euo pipefail
           mkdir -p build
           python3 - <<'PY'
-          src = open("runtime/Sources/MetalRTX/MetalRTXShaders.h", encoding="utf-8").read()
-          tag = 'static const char *const kPostProcessMSL = R"MSL('
-          start = src.index(tag) + len(tag)
-          end = src.index(')MSL";', start)
-          open("build/kPostProcessMSL_check.metal", "w", encoding="utf-8").write(src[start:end])
+          from pathlib import Path
+          import subprocess
+          root = Path("runtime/Sources/MetalRTX")
+          src = (root / "MetalRTXShaders.h").read_text(encoding="utf-8")
+          src += (root / "MRTXPackManager.mm").read_text(encoding="utf-8")
+          for name in ("kPostProcessMSL", "kPlanBRenderChunkMSL", "kPlanBGBufferMSL", "kRefCinemaShadersMSL"):
+              tag = f'static const char *const {name} = R"MSL('
+              start = src.index(tag) + len(tag)
+              end = src.index(')MSL";', start)
+              shader = Path(f"build/{name}_check.metal")
+              shader.write_text(src[start:end], encoding="utf-8")
+              subprocess.run(["xcrun", "--sdk", "iphoneos", "metal", "-std=ios-metal2.4", "-Wall",
+                              "-Wno-unused-function", "-c", shader, "-o", shader.with_suffix(".air")], check=True)
           PY
-          xcrun --sdk iphoneos metal -std=ios-metal2.4 -Wall -Wno-unused-function -c \
-            build/kPostProcessMSL_check.metal -o build/kPostProcessMSL_check.air
 
       - name: Build MetalRTX.dylib (arm64, iOS 16+)
         run: |

@@ -278,7 +278,13 @@ fragment float4 mrtx_copy_fs(
         c *= max(u.exposure, 0.005);
         if (u.vignetteSharpen > 0.5) {
             float peak = max(c.r, max(c.g, c.b));
-            if (peak > 0.85) {
+            if (u.vignetteSharpen > 1.5 && peak > 0.85) {
+                // A universal pack already did its exposure and bloom. Fit
+                // the display shoulder once, preserving RGB ratios and a
+                // continuous unit slope at the knee.
+                float shoulder = 1.0 - 0.0225 / (peak - 0.70);
+                c *= shoulder / peak;
+            } else if (peak > 0.85) {
                 // Continuous smooth HDR shoulder (zero discontinuity at peak=1.0; leaves LDR <= 0.85 untouched).
                 float3 aces = clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0);
                 float tAces = smoothstep(0.85, 2.0, peak);
@@ -313,6 +319,18 @@ kernel void mrtx_planb_material_probe(
     uint tid [[thread_position_in_grid]]
 ) {
     if (tid != 0u) return;
+    // Sample an interior texel. A single vertex lies on an atlas tile
+    // boundary and may address the transparent neighbour instead.
+    float2 center = float2(0);
+    for (uint i = 0; i < 3; ++i) {
+        uint at = rangeInfo.x + i * rangeInfo.y;
+        uint ix = uint(indices[at]);
+        if (rangeInfo.y == 2u) ix |= uint(indices[at+1u]) << 16;
+        ix += rangeInfo.z;
+        if (ix >= rangeInfo.w) return;
+        uint packedUV = stream[ix*5u + 3u];
+        center += float2(uint2(packedUV, packedUV >> 16) & uint2(32767u)) / (3.f * 32768.f);
+    }
     uint idx = uint(indices[rangeInfo.x]);
     if (rangeInfo.y == 2u) idx |= uint(indices[rangeInfo.x + 1u]) << 16;
     idx += rangeInfo.z;
@@ -320,7 +338,7 @@ kernel void mrtx_planb_material_probe(
     uint word = idx * 5u;
     uint2 uv = uint2(stream[word + 3u] & 65535u, stream[word + 3u] >> 16);
     uint2 lm = uint2(stream[word + 4u] & 65535u, stream[word + 4u] >> 16);
-    float2 st = float2(uv & uint2(32767u)) / 32768.0f;
+    float2 st = center;
     uint lmMax = max(lm.x, lm.y);
     float2 levels = float2(lm) / (lmMax <= 15u ? 15.0f : (lmMax <= 240u ? 240.0f : 65535.0f));
     uint2 size = uint2(atlas.get_width(), atlas.get_height());

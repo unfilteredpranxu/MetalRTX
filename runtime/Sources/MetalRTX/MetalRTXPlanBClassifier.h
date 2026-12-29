@@ -71,4 +71,31 @@ static inline bool planBMatchesStream(uint64_t stride, uint32_t indexMask,
            uv0Format == 19 && uv0Offset == 12 && uv1Format == 19 && uv1Offset == 16;
 }
 
+// Standard opaque actor stream. Use the vertex descriptor, not skin size,
+// index count, PSO address or a model-specific hash.
+struct PlanBAttribute {
+    uint32_t format;
+    uint64_t offset;
+    uint64_t buffer;
+};
+
+inline bool planBActorStream(uint32_t count, uint64_t stride, const PlanBAttribute *attrs) {
+    constexpr uint32_t format[] = {9, 13, 12, 27, 19};
+    constexpr uint64_t offset[] = {16, 20, 12, 0, 8};
+    if (count != 5 || stride != 24 || !attrs) return false;
+    for (unsigned i = 0; i < 5; ++i)
+        if (attrs[i].format != format[i] || attrs[i].offset != offset[i] || attrs[i].buffer != 1)
+            return false;
+    return true;
+}
+
+struct PlanBActorVertex {
+    uint16_t position[4];
+    uint16_t uv[2];
+    int8_t normal[4];
+    uint8_t color[4];
+    uint16_t indices[2];
+};
+static_assert(sizeof(PlanBActorVertex) == 24, "Actor stream stride changed");
+
 #endif /* METALRTX_PLANB_CLASSIFIER_H */

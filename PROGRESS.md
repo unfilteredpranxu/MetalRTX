@@ -1,7 +1,7 @@
 # PROGRESS.md — MetalRTX Live Tracker
 
-- **Active phase:** Gate 1B — `depth2d::sample()` Fix + CI MSL Check + Unified `metalrtx_full_report.txt` Logger + CI Forward-Decl Fix (DONE — pushed on `universal-gbuffers`)
-- **Last updated:** 2026-12-25 (Prompt 057)
+- **Active phase:** Gate 3 — Standard Plan B replay and pack parity, pending A16 validation
+- **Last updated:** 2026-12-29 (Prompt 062)
 - **Target game build:** MCPE 26.70 (`material.json` version 26, format iteration 2)
 - **Target devices:** non-jailbroken iOS/iPadOS (A13–A17 Pro / M-series); 45–60 FPS on A16 Bionic at 7–8 chunks
 - **Delivery workflow:** Local `.ipa` files in `build/` → **LocalSend** → **LiveContainer** (no USB auto-install)
@@ -719,9 +719,9 @@ Frame 3995 on `d44c842` verified the sky, normalized depth and scaled MetalFX. T
 
 The three C++ suites passed. All 35 Studio cases passed across the initial run and the targeted rerun of three corrected cases. Gate 2 still needs device validation. The exact Java source pack and an Apple SDK were unavailable locally.
 
-## Exact Next Step
+## Next device check
 
-Reconvert the original Java pack with the updated Studio, pair it with a new `universal-gbuffers` runtime and capture one comparable Standard A16 frame. Confirm live solar lighting and jitter, clean block edges, visible foliage, P03/cutout agreement, depthSync=1, no binding hazards and scaled MetalFX timing. The old compiled pack contains folded constants. Neutral shadow maps still provide unoccluded lighting.
+Pair the new runtime and reconverted High pack in LiveContainer. Capture a comparable Standard world frame with opaque and cutout terrain, actors, water, a visible overlay and the sun in view. Compare replay counts, actor poses, damage tint, sky, history, depth and GPU timing at native and scaled resolution. See [Gate 3 implementation and limits](docs/agent_logs/2026-12-29_062_gate3_standard.md).
 
 ### Prior test plan for d44c842
 
@@ -737,3 +737,10 @@ Reconvert the original Java pack with the updated Studio, pair it with a new `un
 - P02 and P03 generate the shared shadow depth and shadow color. P02, P03 and P10 receive layer IDs from block.properties. Other world draws gain capture-only signatures for later identification. No new entity, hand or sky routes.
 - Four C++ suites and 38 Studio tests passed. The High pack converted and compiled to iOS AIR for all 22 selected programs. A macOS runtime build and live A16 confirmation are pending, including scaled MetalFX and the next frame dump.
 - [Engineering log](docs/agent_logs/2026-12-28_061_gate2c_planb.md)
+
+### Prompt 062 · 2026-12-29 · Standard 26.70 Gate 3
+
+- Corrected the P02/P03 layer mapping, added P04/P05 geometry and shadow replay, and kept late textured overlays separate from water. Procedural sky runs at far depth. The native hand and HUD follow presentation.
+- Studio compacts optimized texture signatures, preserves explicit blending rules and supplies actor, tile midpoint and material debug inputs. The runtime snapshots geometry feedback, retains forward depth after water, batches initial clears and avoids unnecessary mip generation.
+- Camera motion is continuous relative to a section anchor. The capture does not establish an absolute world origin. Celestial time uses the star transform when available. Live status effects and per-block identities remain unverified.
+- Five host suites and 40 Studio tests passed. High converted 22 selected programs with zero repairs or failures. Apple Metal compiled 22 pack and four embedded sources for iOS. Rebuild both components together. [Engineering log](docs/agent_logs/2026-12-29_062_gate3_standard.md).

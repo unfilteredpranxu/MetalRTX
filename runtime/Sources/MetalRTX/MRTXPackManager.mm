@@ -1225,7 +1225,14 @@ static NSArray<NSString *> *liveTextureInputs(NSArray<NSString *> *names, NSStri
     if ([signature containsString:@"[[id("] || [signature containsString:@"[[texture ("]) return names;
     NSMutableArray<NSString *> *live = [names mutableCopy];
     for (NSUInteger i = 0; i < names.count; ++i) {
-        if (![signature containsString:[NSString stringWithFormat:@"[[texture(%lu)]]", (unsigned long)i]])
+        NSString *token = [NSString stringWithFormat:@"[[texture(%lu)]]", (unsigned long)i];
+        NSRange slot = [signature rangeOfString:token];
+        NSRange separator = [signature rangeOfString:@"," options:NSBackwardsSearch
+                                               range:NSMakeRange(0, slot.location == NSNotFound ? 0 : slot.location)];
+        NSUInteger start = separator.location == NSNotFound ? 0 : NSMaxRange(separator);
+        if (slot.location == NSNotFound ||
+            [signature rangeOfString:@"_mrtx_unused_tex_" options:0
+                               range:NSMakeRange(start, slot.location - start)].location != NSNotFound)
             live[i] = @"";
     }
     return live;
@@ -2843,6 +2850,10 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                     cp.flipBuffersMask = flipBuffersMask;
                     cp.noFlipMask = noFlipMask;
                     cp.trianglePull = trianglePull;
+                    cp.actorStream = trianglePull && [pdDict[@"actor_stream"] boolValue];
+                    cp.materialView = [pdDict[@"material_view"] boolValue];
+                    cp.baseLevelOnly = isUniversalPack && !isGeomStage && sc == 1.0f &&
+                        planb::baseLevelPostReads(srcText.UTF8String ?: "");
                     cp.writeMask = passWrites;
                     cp.readMask = passReads;
                     cp.readsDepth0 = readsDepth0;
@@ -2933,6 +2944,7 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                                         cutCP.flipBuffersMask = flipBuffersMask;
                                         cutCP.noFlipMask = noFlipMask;
                                         cutCP.trianglePull = trianglePull;
+                                        cutCP.materialView = cp.materialView;
                                         cutCP.writeMask = passWrites;
                                         cutCP.readMask = passReads;
                                         cutCP.readsDepth0 = readsDepth0;
@@ -3064,6 +3076,8 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                     }
                 }
                 uint32_t autoFeedbackMask = (seedColorMask & writtenSoFarMask) & ~contractMask;
+                // A clear=false history may have no surviving sampler in the current profile.
+                if (isUniversalPack) referencedColortexMask |= explicitClearFalseMask & ~explicitClearTrueMask;
                 uint32_t persistentColortexMask = isUniversalPack
                     ? planb::persistentSlots(referencedColortexMask, explicitClearFalseMask, explicitClearTrueMask)
                     : ((explicitClearFalseMask | autoFeedbackMask) & ~explicitClearTrueMask) & ~contractMask;

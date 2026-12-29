@@ -110,8 +110,8 @@ int main() {
     static_assert(layerMaterial(10, packIDs) == 145 && !isShadowCaster(10));
     static_assert(layerMaterial(7, packIDs) == -1 && !isShadowCaster(7));
     static_assert(layerMaterial(3, {-1, -1, -1}) == -1);
-    assert(planBClassifyPassKind(true, 1) == 0);
-    assert(planBClassifyPassKind(false, 2) == 1);
+    assert(planBClassifyPassKind(true, 1) == 2);
+    assert(planBClassifyPassKind(false, 2) == 0);
     assert(planBClassifyPassKind(false, 9) == 2);
     static_assert(drawProgram(0,true,true,true)==DrawProgram::Terrain);
     static_assert(drawProgram(1,true,true,true)==DrawProgram::Cutout);

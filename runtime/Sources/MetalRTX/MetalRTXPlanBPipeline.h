@@ -26,7 +26,7 @@ constexpr int32_t layerMaterial(unsigned passNumber, LayerIDs ids) {
            passNumber == 10 ? ids.translucent : -1;
 }
 constexpr bool isShadowCaster(unsigned passNumber) {
-    return passNumber == 2 || passNumber == 3;
+    return passNumber >= 2 && passNumber <= 5;
 }
 
 constexpr ShadowInput shadowInput(std::string_view name) {
@@ -83,6 +83,35 @@ inline int parseSlot(std::string_view name) {
     return slot < 16 ? slot : -1;
 }
 
+// Full-size post passes reading the screen at 1:1 or explicit LOD zero
+// can use the non-mip sampler. Any indirect or unrecognized use keeps mips.
+inline bool baseLevelPostReads(std::string_view msl) {
+    constexpr std::string_view prefix = "_mrtx_tex_colortex";
+    bool sampled = false;
+    size_t pos = 0;
+    while ((pos = msl.find(prefix, pos)) != std::string_view::npos) {
+        pos += prefix.size();
+        while (pos < msl.size() && msl[pos] >= '0' && msl[pos] <= '9') ++pos;
+        const auto tail = msl.substr(pos);
+        if (tail.substr(0, 11) == " [[texture(") continue;
+        if (tail.substr(0, 8) != ".sample(") return false;
+        int depth = 1;
+        size_t end = 8;
+        while (end < tail.size() && depth) {
+            if (tail[end] == '(') ++depth;
+            if (tail[end] == ')') --depth;
+            ++end;
+        }
+        if (depth) return false;
+        auto call = tail.substr(0, end);
+        constexpr std::string_view zero = ", level(0.0))";
+        if (call != ".sample(_mrtx_lin_samp, in.uv)" &&
+            (call.size() < zero.size() || call.substr(call.size() - zero.size()) != zero)) return false;
+        sampled = true;
+    }
+    return sampled;
+}
+
 constexpr bool usesAttachmentList(unsigned count, unsigned first) {
     return count > 1 || (count == 1 && first != 0);
 }
@@ -103,6 +132,11 @@ constexpr bool canReuseHistory(uint64_t token, uint64_t previous, unsigned width
                                unsigned oldWidth, unsigned oldHeight, int dimension, int oldDimension) {
     return token == previous && width == oldWidth && height == oldHeight && dimension == oldDimension;
 }
+
+// A geometry pass must see a frozen copy of its own inputs, including
+// reads in the vertex stage. Other reads stay on the current side.
+constexpr uint32_t snapshotMask(uint32_t reads, uint32_t writes) { return reads & writes; }
+constexpr bool snapshotOnB(bool currentB) { return !currentB; }
 
 enum class DepthSource { None, Opaque, Replay, Synced, World };
 constexpr DepthSource depthSource(std::string_view name, Stage stage) {
@@ -159,6 +193,22 @@ inline void makeOrthoShadowMatrices(const float sunWorld[3], float distance, Sha
     shu.shadowProjectionInverse[0] = shu.shadowProjectionInverse[5] = r;
     shu.shadowProjectionInverse[10] = -z;
     shu.shadowProjection[15] = shu.shadowProjectionInverse[15] = 1.f;
+}
+
+template <typename Shadow>
+inline void snapShadowToTexels(Shadow &s, const float camera[3], unsigned resolution) {
+    if (!resolution || !camera) return;
+    for (int row = 0; row < 2; ++row) {
+        const double step = 2.0 * s.shadowProjectionInverse[row*5] / resolution;
+        if (!(step > 0)) continue;
+        double projected = 0;
+        for (int axis = 0; axis < 3; ++axis)
+            projected += double(s.shadowModelView[4*axis+row]) * camera[axis];
+        const float offset = float(projected - std::round(projected/step) * step);
+        s.shadowModelView[12+row] = offset;
+        for (int axis = 0; axis < 3; ++axis)
+            s.shadowModelViewInverse[12+axis] -= s.shadowModelView[4*axis+row] * offset;
+    }
 }
 
 constexpr bool useCasterMaps(bool enabled, unsigned draws, bool completed) {

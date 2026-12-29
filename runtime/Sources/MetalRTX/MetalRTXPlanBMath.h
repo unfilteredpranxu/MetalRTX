@@ -312,16 +312,102 @@ static inline bool planBExtractLiveCamera(const float *vertBuf0Floats,
     return true;
 }
 
-// P01 is index zero. Classify only after matching the RenderChunk signature.
+// The redirected Clear+Clear encoder is index 0. The leading sky draw
+// occupies index 1. Keep logical P10 for the transparent layer at index 9.
 static inline uint8_t planBClassifyPassKind(bool blendingEnabled, uint32_t worldPassIndex) {
-    if (worldPassIndex == 1u) return 0; // P02 opaque, even with an inherited blend descriptor.
-    if (worldPassIndex == 2u) return 1; // P03
-    if (blendingEnabled || worldPassIndex == 9u) return 2; // P10
-    return 0;
+    if (worldPassIndex == 2u) return 0;
+    if (worldPassIndex == 3u) return 1;
+    return blendingEnabled || worldPassIndex == 9u ? 2 : 0;
 }
 
-// Decode Bedrock Standard RenderChunk a_texcoord1 (blockLight, skyLight) to [0, 1].
-// Supports ushort2Normalized (0..15 or 0..240 / 65535.0), integer (0..15 or 0..240), and normalized [0, 1].
+static inline uint32_t planBLayerNumber(uint8_t kind) {
+    return kind == 2 ? 10 : (kind == 1 ? 3 : 2);
+}
+
+// Standard camera-relative chunks translate by sectionOrigin - camera.
+// The 16-block grid identifies position modulo 16, independent of draw
+// order. Unwrap to the nearest section of the last continuous position.
+static inline bool planBSectionCamera(const float *mv, const float *viewInverse,
+                                      const float *previous, float out[3]) {
+    if (!planBIsFinite16(mv) || !planBIsFinite16(viewInverse) ||
+        std::fabs(mv[15] - 1.f) > 0.001f) return false;
+    for (int i = 0; i < 3; ++i) {
+        const double camera = -(double(viewInverse[i]) * mv[12] +
+                                double(viewInverse[4+i]) * mv[13] +
+                                double(viewInverse[8+i]) * mv[14]);
+        if (!std::isfinite(camera) || std::fabs(camera) > 3.1e7) return false;
+        const double anchor = previous ? previous[i] : (i == 1 ? 64.0 : 0.0);
+        out[i] = float(camera + 16.0 * std::round((anchor - camera) / 16.0));
+    }
+    return true;
+}
+
+// The P08 additive star sphere rotates in the XY plane about +Z.
+// Its first column carries the eased angle from solar noon, scaled by
+// the sphere radius. Reject translated discs and non-rigid transforms.
+static inline bool planBStarTime(const float *model, float &ticks) {
+    if (!planBIsFinite16(model)) return false;
+    const float r = model[10];
+    if (r < 0.1f || r > 4.f || std::fabs(model[15] - 1.f) > 0.001f ||
+        std::fabs(model[0]-model[5]) + std::fabs(model[1]+model[4]) > 0.001f ||
+        std::fabs(std::hypot(model[0], model[1]) - r) > 0.001f) return false;
+    for (int i : {2,3,6,7,8,9,11,12,13,14})
+        if (std::fabs(model[i]) > 0.001f) return false;
+    double turn = std::atan2(double(model[1]), double(model[0])) / 6.283185307179586;
+    if (turn < 0.0) turn += 1.0;
+    double lo = 0.0, hi = 1.0;
+    for (int i = 0; i < 24; ++i) {
+        const double mid = (lo + hi) * 0.5;
+        if ((2.0*mid + 0.5 - 0.5*std::cos(mid * 3.141592653589793)) / 3.0 < turn)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    ticks = float(std::fmod(6000.0 + 12000.0 * (lo + hi), 24000.0));
+    return true;
+}
+
+constexpr size_t kActorMVP = 0x50;
+constexpr size_t kActorPose = 0x90;
+constexpr size_t kActorVertexGlobals = 1504;
+
+// Only expose a consecutive, finite affine palette, never the rest of
+// the ring buffer. The P04/P05 global block begins with a Metal MVP.
+static inline unsigned planBActorPoseCount(const float *block, size_t bytes) {
+    if (!block || bytes < kActorPose + 64 ||
+        !planBIsFinite16(block + kActorMVP / sizeof(float))) return 0;
+    unsigned n = 0;
+    while (kActorPose + (n+1)*64 <= std::min(bytes, kActorVertexGlobals)) {
+        const float *m = block + kActorPose / sizeof(float) + 16*n;
+        if (!planBIsFinite16(m) || std::fabs(m[15]-1.f) > 1e-4f ||
+            std::fabs(m[3]) + std::fabs(m[7]) + std::fabs(m[11]) > 1e-4f) break;
+        ++n;
+    }
+    return n;
+}
+
+static inline bool planBActorMatrices(const float *metalMVP, const float *glInverse,
+                                      bool reversed, float *forwardMVP, float *modelView) {
+    if (!planBIsFinite16(metalMVP) || !planBIsFinite16(glInverse)) return false;
+    for (int col = 0; col < 16; col += 4) {
+        for (int i = 0; i < 4; ++i) forwardMVP[col+i] = metalMVP[col+i];
+        if (reversed) forwardMVP[col+2] = metalMVP[col+3] - metalMVP[col+2];
+        for (int row = 0; row < 4; ++row) {
+            double sum = 0;
+            for (int i = 0; i < 4; ++i) {
+                const double value = i == 2 ? 2.0*forwardMVP[col+2] - forwardMVP[col+3] : forwardMVP[col+i];
+                sum += glInverse[i*4+row] * value;
+            }
+            modelView[col+row] = float(sum);
+        }
+    }
+    // Avoid amplifying depth quantization in w at long distances.
+    modelView[3] = modelView[7] = modelView[11] = 0;
+    modelView[15] = 1;
+    return planBIsFinite16(modelView);
+}
+
+// Convert raw RenderChunk lightmap UVs to normalized block and sky.
 static inline void planBDecodeLightmapUV(float rawU, float rawV, float &outBL, float &outSL) {
     float u = std::isfinite(rawU) ? rawU : 0.0f;
     float v = std::isfinite(rawV) ? rawV : 0.0f;

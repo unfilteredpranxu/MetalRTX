@@ -24,7 +24,7 @@ from .contract import (
 )
 from .gbuffer_analyzer import analyze_gbuffer_contract
 from .glsl_patcher import _eval_simple_if_expr, link_varying_interface, patch_fragment_pass, patch_vertex_pass
-from .msl_compiler import CompileError, compile_geometry_pair_to_msl, compile_pass_to_msl, detect_toolchain
+from .msl_compiler import CompileError, compact_texture_bindings, compile_geometry_pair_to_msl, compile_pass_to_msl, detect_toolchain
 from .preprocessor import PreprocessorError, expand_includes, extract_asset_bytes, load_pack_contents
 from .properties_parser import build_pack_config
 from .property_uniforms import property_uniforms
@@ -192,7 +192,9 @@ def _build_pass_pipeline_meta(pass_name: str, is_final: bool, config: Any) -> di
     pkey = pass_name.lower()
     stage = _infer_pass_stage(pass_name, is_final)
     vlayout = _infer_vertex_layout(stage, pass_name)
-    default_blend = {"enabled": False}
+    # Translucent geometry inherits source-over unless shaders.properties
+    # disables it. The pack can override individual draw buffers as well.
+    default_blend = {"enabled": pkey == "gbuffers_water"}
     default_alpha = {"enabled": False, "func": "always", "ref": 0.0}
     return {
         "stage": stage,
@@ -477,6 +479,12 @@ def convert_pack(
                 )
                 continue
 
+            compiled.msl_source = compact_texture_bindings(
+                compiled.msl_source, compiled.vertex_function, vpatch.input_manifest_names
+            )
+            compiled.msl_source = compact_texture_bindings(
+                compiled.msl_source, compiled.fragment_function, patch.input_manifest_names, reserved=2
+            )
             msl_path = pack_dir / compiled.shader_rel_path
             msl_path.write_text(compiled.msl_source, encoding="utf-8")
             if stage_guess != "shadow":
@@ -503,6 +511,8 @@ def convert_pack(
                     "name": dp.name,
                     "shader_file": compiled.shader_rel_path,
                     "triangle_pull": "MRTXTriangleDraw" in compiled.msl_source,
+                    "actor_stream": "MRTXActorPose" in compiled.msl_source,
+                    "material_view": "MRTXMaterialView" in compiled.msl_source,
                     "fragment_function": compiled.fragment_function,
                     "scale": 1.0,
                     "inputs": patch.input_manifest_names,
@@ -663,6 +673,10 @@ def convert_pack(
             )
             continue
 
+        if runtime_target == "universal":
+            compiled.msl_source = compact_texture_bindings(
+                compiled.msl_source, compiled.fragment_function, patch.input_manifest_names
+            )
         msl_path = pack_dir / compiled.shader_rel_path
         msl_path.write_text(compiled.msl_source, encoding="utf-8")
 

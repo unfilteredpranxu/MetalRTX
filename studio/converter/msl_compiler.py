@@ -621,6 +621,51 @@ def _normalize_function_signature(
     return final_msl, depth0_var_names, is_mrt, mrt_color_slots
 
 
+def compact_texture_bindings(msl: str, entry: str, names: list[str], *, reserved: int = 0) -> str:
+    """Keep the manifest and this entry's Metal texture indices in lockstep.
+
+    Only geometry fragments have fixed lightmap and atlas bindings. Each
+    other binding must survive optimization, including vertex-stage reads.
+    """
+    fn = re.search(rf"\b{re.escape(entry)}\s*\((.*?)\)\s*\{{", msl, re.DOTALL)
+    if not fn:
+        raise CompileError(f"Missing Metal entry point {entry}")
+    end = _find_matching_brace(msl, fn.end() - 1)
+    if end < 0:
+        raise CompileError(f"Unterminated Metal entry point {entry}")
+    body = msl[fn.end():end]
+    params = _split_top_level_args(fn.group(1))
+    pattern = re.compile(r"\b(\w+)\s+\[\[texture\((\d+)\)\]\]")
+    by_slot: dict[int, tuple[str, str]] = {}
+    kept = []
+    for param in params:
+        match = pattern.search(param)
+        if not match:
+            kept.append(param)
+            continue
+        var, slot = match[1], int(match[2])
+        if slot >= len(names):
+            raise CompileError(f"{entry} has no manifest input for texture({slot})")
+        if slot < reserved or (not var.startswith("_mrtx_unused_tex_") and re.search(rf"\b{var}\b", body)):
+            by_slot[slot] = var, param
+
+    compact: list[str] = []
+    first: dict[tuple[str, str], str] = {}
+    for slot, (var, param) in sorted(by_slot.items()):
+        name = names[slot]
+        # A versioned color input and a live alias read the same active side.
+        key = (re.sub(r"^(colortex\d+)_.*$", r"\1", name), param.split()[0])
+        if key in first:
+            body = re.sub(rf"\b{var}\b", first[key], body)
+            continue
+        first[key] = var
+        kept.append(param.replace(f"[[texture({slot})]]", f"[[texture({len(compact)})]]"))
+        compact.append(name)
+    names[:] = compact
+    signature = "\n    " + ",\n    ".join(kept) + "\n"
+    return msl[:fn.start(1)] + signature + msl[fn.end(1):fn.end()] + body + msl[end:]
+
+
 def _postprocess_msl_bindings(
     msl: str,
     frag_name: str,

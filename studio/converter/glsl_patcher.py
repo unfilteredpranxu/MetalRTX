@@ -776,7 +776,8 @@ def patch_vertex_pass(
         )
 
     # Rewrite Iris + OptiFine vertex built-ins & matrices.
-    pull_triangles = bool(re.search(r"\b(?:vaNormal|gl_Normal|at_tangent)\b", _strip_comments_keep_newlines(body)))
+    actor_stream = pass_name.lower() == "gbuffers_entities" or is_shadow
+    pull_triangles = actor_stream or bool(re.search(r"\b(?:vaNormal|gl_Normal|at_tangent|mc_midTexCoord)\b", _strip_comments_keep_newlines(body)))
     need_rigid_inv = False
     vert_map: dict[str, str] = {
         "vaPosition": f"{position}.xyz" if is_shadow else "a_position",
@@ -843,7 +844,9 @@ def patch_vertex_pass(
             atype = custom_attr_types.get(aname, "vec4" if aname in ("mc_Entity", "at_tangent", "at_midBlock") else "vec2")
             if atype in _BUILTIN_VARYING_TYPES:
                 seen_attr_fb.add(aname)
-                if aname == "mc_Entity" and vertex_layout == "renderchunk":
+                if aname == "mc_midTexCoord" and pull_triangles and atype in ("vec2", "vec3", "vec4"):
+                    attr_fallback_decls.append(f"#define mc_midTexCoord (vec4(_mrtx_midUV, 0.0, 1.0).{'xyzw'[:int(atype[-1])]})")
+                elif aname == "mc_Entity" and vertex_layout == "renderchunk":
                     # Separate from the seven locked uniform blocks. Shadow and
                     # terrain consume exactly the same per-layer material.
                     attr_fallback_decls.extend([
@@ -876,6 +879,7 @@ def patch_vertex_pass(
             "    float _mrtx_lm_max = max(_mrtx_lm.x, _mrtx_lm.y);",
             "    _mrtx_lm /= _mrtx_lm_max <= 15.0 ? 15.0 : (_mrtx_lm_max <= 240.0 ? 240.0 : 65535.0);",
             "    _mrtx_dec_lm = clamp(_mrtx_lm, vec2(0.0), vec2(1.0));",
+            *(["    if (_mrtx_pose_count() != 0u) { _mrtx_dec_uv0 = a_texcoord0; _mrtx_dec_lm = a_texcoord1; }"] if actor_stream else []),
             "    _mrtx_v_viewPos = (_mrtx_rc.u_modelView * vec4(a_position, 1.0)).xyz;",
             "    _mrtx_v_uv0 = _mrtx_dec_uv0;",
             "    _mrtx_v_lmUV = _mrtx_dec_lm;",
@@ -957,7 +961,7 @@ def patch_vertex_pass(
     if "_mrtx_vtex_noisetex" in body:
         body, _ = _wrap_noisetex_repeat_coords(body, "_mrtx_vtex_noisetex")
 
-    uses_eu = "mrtx_eu." in body
+    uses_eu = actor_stream or "mrtx_eu." in body
     uses_shu = "mrtx_shu." in body
     body = _strip_const_for_dynamic_exprs(body)
 
@@ -995,6 +999,8 @@ def patch_vertex_pass(
     # Verified Standard Bedrock 26.70 RenderChunk attributes (stride 20, bufferIndex 1).
     if pull_triangles:
         header_parts.insert(1, "#extension GL_EXT_shader_16bit_storage : require")
+    if actor_stream:
+        header_parts.append("#define MRTX_ACTOR_STREAM 1")
     header_parts.extend([TRIANGLE_INPUTS] if pull_triangles else [
         "",
         "layout(location = 0) in vec4 a_color0;",
@@ -2841,6 +2847,36 @@ def patch_fragment_pass(
             body = body[: main_m.end()] + cutout_stmt + body[main_m.end() :]
             if "cutout_fc63_discard" not in compat_tags:
                 compat_tags.append("cutout_fc63_discard")
+
+    # Forward packs need not store material inputs anywhere. A per-draw
+    # debug selector visualizes the actual interpolants in the first output.
+    if (is_geometry and runtime_target == "universal" and varying_link is not None
+            and 0 in out_slots and "gtexture" in input_logical_names
+            and pass_name.lower() in ("gbuffers_terrain", "gbuffers_terrain_cutout",
+                                       "gbuffers_water", "gbuffers_entities", "shadow")):
+        main_m = re.search(r"\bvoid\s+main\s*\(\s*(?:void)?\s*\)\s*\{", body)
+        if main_m:
+            in_decls.append("layout(std140, set=2, binding=3) uniform MRTXMaterialView { ivec4 draw; } _mrtx_view;")
+            if pass_name.lower() == "shadow":
+                stmt = "\n    if (_mrtx_view.draw.y != 0 && texture(_mrtx_tex_gtexture, _mrtx_v_uv0).a < 0.5) discard;\n"
+            else:
+                stmt = """
+    if (_mrtx_view.draw.x > 0) {
+        vec4 texel = texture(_mrtx_tex_gtexture, _mrtx_v_uv0);
+        vec3 n = _mrtx_geom_normal();
+        if (_mrtx_view.draw.y != 0 && texel.a < 0.5) discard;
+        vec3 rgb = texel.rgb;
+        if (_mrtx_view.draw.x == 2) rgb = vec3(_mrtx_v_lmUV, 0.0);
+        if (_mrtx_view.draw.x == 3) rgb = n * 0.5 + 0.5;
+        if (_mrtx_view.draw.x == 4) {
+            uint id = uint(_mrtx_view.draw.z);
+            rgb = vec3(uvec3(id, id >> 8, id >> 16) & 255u) / 255.0;
+        }
+        MRTX_DEBUG_OUTPUT = vec4(rgb, 1.0);
+        return;
+    }
+""".replace("MRTX_DEBUG_OUTPUT", out_slots[0])
+            body = body[:main_m.end()] + stmt + body[main_m.end():]
 
     # Determine whether [[buffer(1)]] MRTXExtendedUniforms & [[buffer(2)]] MRTXShadowUniforms are needed.
     uses_extended_uniforms = bool(use_v08_ubos and ("mrtx_eu." in body))

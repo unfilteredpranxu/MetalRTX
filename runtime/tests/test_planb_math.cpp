@@ -278,12 +278,12 @@ int main() {
 
     // 8. P01 is counter zero. Blended draws stay translucent.
     assert(planBClassifyPassKind(true, 0u) == 2u);
-    assert(planBClassifyPassKind(true, 2u) == 1u);
-    assert(planBClassifyPassKind(true, 3u) == 2u);
+    assert(planBClassifyPassKind(true, 2u) == 0u);
+    assert(planBClassifyPassKind(true, 3u) == 1u);
     assert(planBClassifyPassKind(true, 9u) == 2u);
     assert(planBClassifyPassKind(false, 1u) == 0u);
-    assert(planBClassifyPassKind(false, 2u) == 1u);
-    assert(planBClassifyPassKind(false, 3u) == 0u);
+    assert(planBClassifyPassKind(false, 2u) == 0u);
+    assert(planBClassifyPassKind(false, 3u) == 1u);
     assert(planBClassifyPassKind(false, 0u) == 0u);
     assert(planBClassifyPassKind(false, 9u) == 2u);
 
