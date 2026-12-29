@@ -182,7 +182,8 @@ jobs:
 
   verify-studio-metal:
     if: github.event_name == 'workflow_dispatch'
-    runs-on: macos-15
+    # Use the runtime's host and iPhoneOS toolchain for Standard verification.
+    runs-on: ${{ github.ref_name == 'universal-gbuffers' && 'macos-15-intel' || 'macos-15' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -194,6 +195,13 @@ jobs:
           brew list spirv-tools >/dev/null 2>&1 || brew install spirv-tools
           brew list spirv-cross >/dev/null 2>&1 || brew install spirv-cross
           which glslangValidator spirv-opt spirv-cross
+
+      - name: Select Xcode 16.4 for Standard shader fixtures
+        if: github.ref_name == 'universal-gbuffers'
+        run: |
+          export DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer
+          xcodebuild -version
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
 
       - name: Run MetalRTX Studio unit & regression tests
         run: |

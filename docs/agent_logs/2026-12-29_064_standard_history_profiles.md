@@ -12,6 +12,8 @@ Base `b396d5d` on `universal-gbuffers`. Bedrock 26.70, A16. The Dec 29 session, 
 
 ## Validation and limits
 
+GitHub twice cancelled the fixture job before assigning a macOS arm64 runner. Standard now runs that job on the runtime's macOS 15 Intel host with Xcode 16.4, preserving the iPhoneOS Metal target and all fixture checks.
+
 The independent profile and TAA conversions each compiled 22 source programs with no failed or repaired passes. Each optimized graph retains 21 programs. Apple's iOS Metal 2.4 compiler accepted 150 unique deployed sources, four embedded sources and 16 family fixtures. The binding audit found 1,778 live bindings and zero duplicate or unused bindings. Studio ran 48 tests. C++ cases include the Dec 29 fixture, history discontinuities, culling, snapping, surface hits and ABI assertions.
 
 Use a fresh pack with the matching dylib. Recheck a moving camera, water transitions, shadow borders, noon and sunset, weather, and GPU timing on the same route per profile. Cloud height uses relative coordinates. P10 surface detection requires readable geometry, and can miss a culled surface or misidentify a translucent shape. The capture does not contain per-block registry IDs, a live atlas dictionary, or a labeled hand/particle/emissive stream. Only pack-provided layer IDs are assigned. Java visual parity and 45–60 FPS remain device acceptance goals.
