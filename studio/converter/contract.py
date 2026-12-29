@@ -839,6 +839,7 @@ IRIS_UNIFORM_MAP_V08: dict[str, UniformMapping] = {
     "previousCameraPositionInt": UniformMapping("previousCameraPositionInt", "ivec3", "ivec3(floor(mrtx_eu.previousCameraPosition.xyz))"),
     "previousCameraPositionFract": UniformMapping("previousCameraPositionFract", "vec3", "fract(mrtx_eu.previousCameraPosition.xyz)"),
     "eyeAltitude": UniformMapping("eyeAltitude", "float", "mrtx_eu.cameraPosition.y"),
+    "cloudHeight": UniformMapping("cloudHeight", "float", "mrtx_eu.upPosition.w"),
     "worldTime": UniformMapping("worldTime", "int", "int(mrtx_eu.worldTime)"),
     "sunAngle": UniformMapping("sunAngle", "float", "mrtx_eu.sunAngle"),
     "shadowAngle": UniformMapping("shadowAngle", "float", "(mrtx_eu.sunAngle < 0.5 ? mrtx_eu.sunAngle : mrtx_eu.sunAngle - 0.5)"),

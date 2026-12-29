@@ -1086,7 +1086,10 @@ def build_pack_config(
                 selected_plan.append((ro, "constant"))
                 chosen_names.add(name)
     else:
-        for ro in numeric_candidates:
+        # Reserve continuously animated controls ahead of optional material features.
+        live = {"WATER_SPEED", "WATER_BUMP", "WATER_WAVE_SPEED", "WATER_WAVE_HEIGHT",
+                "WATER_OPACITY", "CLOUD_SPEED", "CLOUD_OPACITY", "CLOUD_THICKNESS"}
+        for ro in sorted(numeric_candidates, key=lambda r: r.name not in live):
             if not (ro.is_slider or ro.in_profile):
                 continue
             if sum(1 for _, b in selected_plan if b == "uniform") >= max_uniform_slots:

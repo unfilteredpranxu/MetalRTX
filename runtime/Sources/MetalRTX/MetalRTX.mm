@@ -432,6 +432,10 @@ struct ActiveWorldFrame {
     const char *timeSource = "unobserved";
     float skyLuma = -1.f, lightmapLuma = -1.f;
     unsigned weatherDraws = 0, cloudDraws = 0, domeDraws = 0;
+    float highestSectionTop = -4096.f;
+    bool eyeBelowFluid = false;
+    bool reusingHistory = false;
+    float fluidDistance = -1.f;
     float planBFog[4] = {};
     bool sectionRelative = false;
     uint32_t vvCamStaleFrames = 0;
@@ -487,9 +491,7 @@ struct ActiveWorldFrame {
 };
 
 struct LiveEnvTracker {
-    uint64_t historyToken = 0;
-    unsigned historyWidth = 0, historyHeight = 0;
-    int historyDimension = -1;
+    planb::TemporalHistory planBHistory;
     double lastUpdateTime = 0.0;
     double autoStartTime = 0.0;
     float lastSolarTicks = -1.f;
@@ -3346,7 +3348,7 @@ void populateFrameAndExtendedUniforms(ActiveWorldFrame &frame,
             ? std::clamp(frame.liveEyeBlock, 0.0f, 240.0f)
             : (planBPack ? 0.f : 190.f);
         float eyeRate = 1.0f - std::exp(-dt * 1.5f);
-        if (planBPack && !env.historyToken) {
+        if (planBPack && !env.planBHistory.token) {
             env.eyeSmooth[0] = targetBlockLight;
             env.eyeSmooth[1] = targetSkyLight;
         }
@@ -3356,32 +3358,29 @@ void populateFrameAndExtendedUniforms(ActiveWorldFrame &frame,
         eyeSmooth[1] = env.eyeSmooth[1];
 
         if (planBPack) {
-            const unsigned width = (unsigned)res.worldColor.width, height = (unsigned)res.worldColor.height;
-            if (!planb::canReuseHistory(planBPack.compileToken, env.historyToken, width, height,
-                                        env.historyWidth, env.historyHeight, frame.settings.dimensionOverride,
-                                        env.historyDimension) || !isPlanBProj) {
-                env.hasPrevMatrices = false;
+            auto &last = env.planBHistory;
+            const bool reuse = isPlanBProj && frame.hasLiveCamPos &&
+                last.matches(planBPack.compileToken, fc, (unsigned)res.worldColor.width,
+                             (unsigned)res.worldColor.height, frame.settings.dimensionOverride);
+            frame.reusingHistory = reuse;
+            if (!reuse) {
                 planBPack.persistentClearedMask = 0;
                 planBPack.persistentPingFlipMask = 0;
             }
-            env.historyToken = isPlanBProj ? planBPack.compileToken : 0;
-            env.historyWidth = width;
-            env.historyHeight = height;
-            env.historyDimension = frame.settings.dimensionOverride;
-        }
-        if (env.hasPrevMatrices) {
-            std::memcpy(prevProj, env.prevProj, sizeof(prevProj));
-            std::memcpy(prevMV, env.prevModelView, sizeof(prevMV));
-            std::memcpy(prevCamPos, env.prevCamPos, sizeof(prevCamPos));
+            std::memcpy(prevProj, reuse ? last.projection : proj, sizeof(prevProj));
+            std::memcpy(prevMV, reuse ? last.modelView : mv, sizeof(prevMV));
+            std::memcpy(prevCamPos, reuse ? last.camera : camPos, sizeof(prevCamPos));
+            eu.upPosition[3] = planb::cloudPlane(reuse ? last.cloudBase : 192.f, camPos[1],
+                                                frame.highestSectionTop);
         } else {
-            std::memcpy(prevProj, proj, sizeof(prevProj));
-            std::memcpy(prevMV, mv, sizeof(prevMV));
-            std::memcpy(prevCamPos, camPos, sizeof(prevCamPos));
+            std::memcpy(prevProj, env.hasPrevMatrices ? env.prevProj : proj, sizeof(prevProj));
+            std::memcpy(prevMV, env.hasPrevMatrices ? env.prevModelView : mv, sizeof(prevMV));
+            std::memcpy(prevCamPos, env.hasPrevMatrices ? env.prevCamPos : camPos, sizeof(prevCamPos));
+            std::memcpy(env.prevProj, proj, sizeof(proj));
+            std::memcpy(env.prevModelView, mv, sizeof(mv));
+            std::memcpy(env.prevCamPos, camPos, sizeof(camPos));
+            env.hasPrevMatrices = true;
         }
-        std::memcpy(env.prevProj, proj, sizeof(proj));
-        std::memcpy(env.prevModelView, mv, sizeof(mv));
-        std::memcpy(env.prevCamPos, camPos, sizeof(camPos));
-        env.hasPrevMatrices = true;
     }
 
     // 3. Physically consistent celestial vectors & sky/fog palette.
@@ -3522,7 +3521,7 @@ void populateFrameAndExtendedUniforms(ActiveWorldFrame &frame,
     eu.rainStrength = rain;
     eu.wetness = wetness;
     eu.thunderStrength = thunder;
-    eu.isEyeInWater = 0.0f;
+    eu.isEyeInWater = planBPack && frame.eyeBelowFluid ? 1.f : 0.f;
     eu.nightVision = 0.0f;
     eu.blindness = 0.0f;
     eu.frameTimeCounter = guaranteedTime;
@@ -3987,6 +3986,8 @@ static bool triangleRange(const PlanBRecordedDraw &d, uint32_t (&info)[4]) {
     if (d.primitiveType != MTLPrimitiveTypeTriangle || !d.indexCount || d.indexCount % 3u ||
         d.indexBufferOffset % bytes || d.indexBufferOffset > d.indexBuffer.length ||
         d.indexCount > (d.indexBuffer.length - d.indexBufferOffset) / bytes ||
+        d.baseVertex < INT32_MIN || d.baseVertex > INT32_MAX ||
+        d.indexBufferOffset / 2 + d.indexCount * (bytes / 2) > UINT32_MAX ||
         d.vb1Offset % 4u || d.vb1Offset > d.vb1.length || d.vb1.length - d.vb1Offset < stride) return false;
     info[0] = static_cast<uint32_t>(d.indexBufferOffset / 2);
     info[1] = static_cast<uint32_t>(bytes / 2) | (uint32_t(d.poseCount) << 8);
@@ -4021,8 +4022,7 @@ static bool samplePlanBLight(const std::vector<PlanBRecordedDraw> &draws, const 
         for (NSUInteger i=0; i<d.indexCount; i += std::max<NSUInteger>(1, d.indexCount / 32)) {
             uint32_t ix = 0;
             std::memcpy(&ix, indices + d.indexBufferOffset + i * 2 * range[1], 2 * range[1]);
-            ix += range[2];
-            if (ix >= range[3]) continue;
+            if (!planb::vertexIndex(ix, int32_t(d.baseVertex), range[3], ix)) continue;
             const uint8_t *v = vertices + d.vb1Offset + 20u*ix;
             __fp16 p[3];
             uint16_t lm[2];
@@ -4042,6 +4042,50 @@ static bool samplePlanBLight(const std::vector<PlanBRecordedDraw> &draws, const 
         }
     }
     return found;
+}
+
+static bool planBSectionEye(const PlanBRecordedDraw &d, float eye[3]) {
+    if (!d.vb0 || d.vb0.storageMode != MTLStorageModeShared ||
+        d.vb0Offset > d.vb0.length || d.vb0.length-d.vb0Offset < kPlanBVertMinBytes) return false;
+    const auto *data = static_cast<const uint8_t *>(d.vb0.contents);
+    if (!data) return false;
+    float mv[16], origin[3]{};
+    std::memcpy(mv, data + d.vb0Offset + kPlanBVertOffMV, sizeof(mv));
+    if (!planBIsFinite16(mv)) return false;
+    planBSectionPoint(mv, origin, eye);
+    return true;
+}
+
+static bool planBColumnHit(const PlanBRecordedDraw &d, const float eye[3], float &nearest) {
+    // Only inspect camera-column sections and CPU-readable indexed triangles.
+    if (eye[0] < 0 || eye[0] > 16 || eye[2] < 0 || eye[2] > 16 || eye[1] >= 16 ||
+        d.vb1.storageMode != MTLStorageModeShared || d.indexBuffer.storageMode != MTLStorageModeShared)
+        return false;
+    uint32_t range[4];
+    if (!triangleRange(d, range)) return false;
+    const auto *indices = static_cast<const uint8_t *>(d.indexBuffer.contents);
+    const auto *vertices = static_cast<const uint8_t *>(d.vb1.contents);
+    if (!indices || !vertices) return false;
+    const size_t width = (range[1] & 255u) * 2;
+    const bool fluid = d.route == planb::Route::Water;
+    bool hit = false;
+    for (NSUInteger tri = 0; tri < d.indexCount; tri += 3) {
+        float p[3][3], height;
+        for (int j = 0; j < 3; ++j) {
+            uint32_t i = 0;
+            std::memcpy(&i, indices + d.indexBufferOffset + (tri+j)*width, width);
+            if (!planb::vertexIndex(i, int32_t(d.baseVertex), range[3], i)) return false;
+            __fp16 xyz[3];
+            std::memcpy(xyz, vertices + d.vb1Offset + size_t(i)*20, sizeof(xyz));
+            for (int k = 0; k < 3; ++k) p[j][k] = float(xyz[k]);
+        }
+        if (planb::surfaceAboveEye(eye, p, fluid, height) && height-eye[1] < nearest) {
+            nearest = height-eye[1];
+            hit = true;
+            if (!fluid) break;
+        }
+    }
+    return hit;
 }
 
 static void planBDaylight(id<MTLCommandBuffer> cb, MRTXRenderResources *res, uint64_t token,
@@ -4196,6 +4240,27 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
     ActiveWorldFrame lightingFrame = frame;
     if (planBPack) {
         for (const auto &d : overlays) lightingFrame.weatherDraws += d.route == planb::Route::Weather;
+        float surface = INFINITY;
+        for (const auto &d : planBDraws) {
+            float eye[3];
+            if (d.route == planb::Route::Solid && planBSectionEye(d, eye))
+                lightingFrame.highestSectionTop = std::max(lightingFrame.highestSectionTop, 16.f-eye[1]);
+            if (d.route == planb::Route::Water && planBSectionEye(d, eye))
+                planBColumnHit(d, eye, surface);
+        }
+        if (std::isfinite(surface)) {
+            lightingFrame.fluidDistance = surface;
+            // An ocean above a solid cave ceiling is not a submerged eye.
+            lightingFrame.eyeBelowFluid = true;
+            for (const auto &d : planBDraws) {
+                float eye[3];
+                if (d.route == planb::Route::Solid && planBSectionEye(d, eye) &&
+                    -eye[1] < surface && planBColumnHit(d, eye, surface)) {
+                    lightingFrame.eyeBelowFluid = false;
+                    break;
+                }
+            }
+        }
         planBDaylight(cmdBuf, res, planBPack.compileToken, planBDraws, lightingFrame);
     }
     const float origin[3] = {};
@@ -4281,6 +4346,7 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
     if (!origEncImp) return NO;
 
     id<MTLTexture> finalSourceTex = nil;
+    bool fusedPresentation = false;
     uint32_t dirtyMips = 0;
     const uint32_t mipMask = pack.mipmappedColortexMask | pack.colortexMipmapsMask;
     auto encodeStage = [&](planb::Stage phase) -> BOOL {
@@ -4295,7 +4361,7 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                 encodeProbeCheckpoint(cmdBuf, res.probePSO, probeBuf, probeMeta,
                                       activeColortex[0], postDepth, @"univ_gbuffer", @"o0:C0");
         }
-        if (replay && frame.settings.gbufDebugView >= 1 && frame.settings.gbufDebugView <= 5 &&
+        if (replay && frame.settings.gbufDebugView >= 1 && frame.settings.gbufDebugView <= 6 &&
             res.gbufDebugViewPSO) return YES;
         auto postFu = fu;
         auto postEu = eu;
@@ -4375,9 +4441,12 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                 NSInteger singleCtx = (!cp.isFinal && cp.outputTargets.count == 1)
                     ? parseColortexSlotRuntime(cp.outputTargets.firstObject)
                     : -1;
-                if (directToPostOut) {
+                if (cp.fusedPresent && replay && !frame.isScaledDown && !probeBuf &&
+                    cp.outputPixelFormat == realDrawableColor.pixelFormat) {
+                    primaryTarget = realDrawableColor;
+                } else if (directToPostOut) {
                     primaryTarget = res.postOut;
-                } else if (!cp.isFinal && singleCtx >= 0 && singleCtx < 16 && !isNativePack) {
+                } else if (!cp.isFinal && !cp.transientOutput && singleCtx >= 0 && singleCtx < 16 && !isNativePack) {
                     id<MTLTexture> writeTex = pingFlip[singleCtx]
                         ? getPoolSlotTex(pack.colortexPingA, singleCtx)
                         : getPoolSlotTex(pack.colortexPingB, singleCtx);
@@ -4480,10 +4549,21 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
             [enc setFragmentBytes:&postFu length:sizeof(postFu) atIndex:0];
             [enc setFragmentBytes:&postEu length:sizeof(postEu) atIndex:1];
             [enc setFragmentBytes:&shu length:sizeof(shu) atIndex:2];
+            if (cp.fusedPresent) {
+                const float controls[2] = {frame.settings.packExposureGain, frame.settings.packSoftTonemap ? 1.f : 0.f};
+                [enc setFragmentBytes:controls length:sizeof(controls) atIndex:3];
+                fusedPresentation = true;
+            }
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [enc endEncoding];
             recordPassGraphDescriptor(rpd, enc.label, nil, true, 1);
 
+            if (replay && cp.transientOutput && cp.outputTargets.count == 1) {
+                NSInteger slot = parseColortexSlotRuntime(cp.outputTargets.firstObject);
+                if (slot < 0 || slot >= 16) return NO;
+                activeColortex[slot] = primaryTarget;
+                outputs[cp.outputName] = primaryTarget;
+            }
             uint32_t written = 0;
             for (int i = 0; i < writtenCount; ++i) {
                 const int slot = (int)writtenSlots[i];
@@ -4555,12 +4635,31 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
             bool loggedOpaque = false;
             unsigned solid = 0, actors = 0, water = 0, sprites = 0;
             for (const auto &d : overlays) sprites += d.route == planb::Route::CutoutSprite;
+            unsigned sampled = 0;
             for (const PlanBRecordedDraw &d : planBDraws) {
                 if (!d.vb0 || !d.vb1 || !d.indexBuffer || !d.tex1 || d.indexCount == 0) continue;
                 if (d.route == planb::Route::Cutout) ++snapUnivCutout;
                 solid += d.route == planb::Route::Solid;
                 actors += d.route == planb::Route::Actor;
                 water += d.route == planb::Route::Water;
+                const unsigned route = unsigned(d.route);
+                if (route <= unsigned(planb::Route::Water) && !(sampled & (1u << route)) &&
+                    d.indexBuffer.storageMode == MTLStorageModeShared && d.vb1.storageMode == MTLStorageModeShared) {
+                    uint32_t range[4], ix = 0;
+                    if (triangleRange(d, range) && d.indexBuffer.contents && d.vb1.contents) {
+                        std::memcpy(&ix, static_cast<const uint8_t *>(d.indexBuffer.contents) + d.indexBufferOffset,
+                                    2 * (range[1] & 255u));
+                        if (planb::vertexIndex(ix, int32_t(d.baseVertex), range[3], ix)) {
+                            uint16_t uv[4];
+                            std::memcpy(uv, static_cast<const uint8_t *>(d.vb1.contents) +
+                                        d.vb1Offset + 20u * size_t(ix) + 12, sizeof(uv));
+                            [probeHeader appendFormat:@"[PLANB_LAYER] route=%u atlas=%@ uvRaw=(%u,%u) block=%u sky=%u\n",
+                                route, d.tex1.label ?: @"unlabeled", unsigned(uv[0]), unsigned(uv[1]),
+                                unsigned(uv[2]), unsigned(uv[3])];
+                            sampled |= 1u << route;
+                        }
+                    }
+                }
                 if (!loggedOpaque && d.route == planb::Route::Solid) {
                     loggedOpaque = true;
                     uint32_t info[4];
@@ -4595,6 +4694,10 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                 eu.previousCameraPosition[0], eu.previousCameraPosition[1], eu.previousCameraPosition[2],
                 measuredLight ? @"nearby-vertex" : @"estimate", eu.eyeBrightness[0], eu.eyeBrightness[1],
                 eu.eyeBrightnessSmooth[0], eu.eyeBrightnessSmooth[1], eu.frameTime, eu.frameTimeCounter];
+            [probeHeader appendFormat:@"[PLANB_TEMPORAL] reuse=%d serial=%u persistent=0x%x sideB=0x%x cloudBase=%.2f sectionTop=%.2f waterDistance=%.3f submerged=%d\n",
+                int(lightingFrame.reusingHistory), eu.frameCounter, unsigned(pack.persistentClearedMask),
+                unsigned(pack.persistentPingFlipMask), eu.upPosition[3], lightingFrame.highestSectionTop,
+                lightingFrame.fluidDistance, int(lightingFrame.eyeBelowFluid)];
             [probeHeader appendFormat:@"[PLANB_REPLAY] solid=%u cutout=%u sprites=%u actors=%u water=%u clouds=%u sky=%u weather=%u variant=%d trianglePull=%d timeSource=%s disc=%.1f stars=%.1f skyLuma=%.3f lightmap=%.3f sunView=(%.3f,%.3f,%.3f) frameMs=%.2f fps=%.1f MetalFX=%@\n",
                 solid, snapUnivCutout, sprites, actors, water, frame.cloudDraws, frame.domeDraws, lightingFrame.weatherDraws,
                 pack.gbuffersTerrainCutoutPass.pipelineState != nil, pack.gbuffersTerrainPass.trianglePull,
@@ -4859,9 +4962,11 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
     // Rebuilt packs write the selected material input into C0. Legacy packs show raw slots or linearized
     // depthtex0 directly to the final post-process output (before MetalFX upscale / hand / HUD).
     const int gbufDbgMode = frame.settings.gbufDebugView;
-    if (gbufDbgMode >= 1 && gbufDbgMode <= 5 && res.gbufDebugViewPSO) {
+    if (gbufDbgMode >= 1 && gbufDbgMode <= 6 && res.gbufDebugViewPSO) {
         id<MTLTexture> dbgColorTex = nil;
-        if (gbufDbgMode <= 4) {
+        if (gbufDbgMode == 6) {
+            dbgColorTex = pack.casterMapsReady ? pack.casterDepthOpaque : res.shadowWhiteTex;
+        } else if (gbufDbgMode <= 4) {
             const int dbgSlot = didUniversalReplay && pack.gbuffersTerrainPass.materialView
                 ? 0 : gbufDbgMode - 1;
             dbgColorTex = activeColortex[dbgSlot] ?: getPoolSlotTex(pack.colortexPingA, dbgSlot);
@@ -4932,6 +5037,13 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
     }
 
     if (!encodeStage(didUniversalReplay ? planb::Stage::Composite : planb::Stage::All)) return NO;
+    if (didUniversalReplay && lightingFrame.hasLiveCamPos &&
+        std::strcmp(lightingFrame.projSrc, "planB") == 0) {
+        std::lock_guard<std::mutex> lock(renderMutex());
+        envTracker().planBHistory.publish(pack.compileToken, eu.frameCounter,
+            (unsigned)res.worldColor.width, (unsigned)res.worldColor.height, frame.settings.dimensionOverride,
+            eu.gbufferProjection, eu.gbufferModelView, eu.cameraPosition, eu.upPosition[3]);
+    }
 
     if (!isNativePack && pack.persistentColortexMask != 0) {
         uint16_t mask = pack.persistentPingFlipMask;
@@ -4951,7 +5063,7 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
     // Apply global Pack Exposure & optional Reinhard soft tonemap ONLY on final presentation
     // of converted .mclpack packs (never double-tonemap native_metal packs or raw copies).
     metalrtx::PostProcessUniforms presentU{};
-    if (!isNativePack) {
+    if (!isNativePack && !fusedPresentation) {
         presentU.fogIntensity = 1.0f;
         presentU.exposure = frame.settings.packExposureGain;
         presentU.vignetteSharpen = frame.settings.packSoftTonemap ? (didUniversalReplay ? 2.f : 1.f) : 0.f;
@@ -5014,9 +5126,14 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                     appliedToPostOut = YES;
                 }
                 if (!drawOverlays(res.postOut)) return NO;
-                if (!res.upscaleOut || res.upscaleOut.width != realDrawableColor.width ||
+                const bool direct = didUniversalReplay && (appliedToPostOut || fusedPresentation) &&
+                    !realDrawableColor.framebufferOnly &&
+                    (realDrawableColor.usage & scaler.outputTextureUsage) == scaler.outputTextureUsage &&
+                    realDrawableColor.pixelFormat == res.postOut.pixelFormat &&
+                    realDrawableColor.width == scaler.outputWidth && realDrawableColor.height == scaler.outputHeight;
+                if (!direct && (!res.upscaleOut || res.upscaleOut.width != realDrawableColor.width ||
                     res.upscaleOut.height != realDrawableColor.height ||
-                    res.upscaleOut.pixelFormat != realDrawableColor.pixelFormat) {
+                    res.upscaleOut.pixelFormat != realDrawableColor.pixelFormat)) {
                     MTLTextureUsage upUsage = scaler.outputTextureUsage |
                                               MTLTextureUsageShaderWrite |
                                               MTLTextureUsageShaderRead |
@@ -5028,15 +5145,15 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
                                                         upUsage,
                                                         @"MRTX_UpscaleOut");
                 }
-                if (res.upscaleOut) {
+                if (direct || res.upscaleOut) {
                     scaler.colorTexture = res.postOut;
-                    scaler.outputTexture = res.upscaleOut;
+                    scaler.outputTexture = direct ? realDrawableColor : res.upscaleOut;
                     scaler.inputContentWidth = res.renderW;
                     scaler.inputContentHeight = res.renderH;
                     [scaler encodeToCommandBuffer:cmdBuf];
 
                     metalrtx::PostProcessUniforms rawCopyU{};
-                    encodeFullscreenPass(cmdBuf, realDrawableColor, res.quadCopyPSO,
+                    if (!direct) encodeFullscreenPass(cmdBuf, realDrawableColor, res.quadCopyPSO,
                                          res.upscaleOut, nil, nil,
                                          res.linearSampler, nil,
                                          appliedToPostOut ? rawCopyU : presentU,
@@ -5051,10 +5168,10 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
         }
 #endif
     } else if (finalSourceTex && res.quadCopyPSO) {
-        // Final presentation ALWAYS routes through mrtx_copy_fs (safeFinalRGB NaN/Inf clamp + optional pack gain/tonemap).
         id<MTLTexture> target = hasOverlays && frame.isScaledDown ? res.worldColor : realDrawableColor;
-        if (!encodeFullscreenPass(cmdBuf, target, res.quadCopyPSO, finalSourceTex, nil, nil,
-                                  res.linearSampler, nil, presentU, @"MRTX_PackFinalPresent") ||
+        if ((target != finalSourceTex &&
+             !encodeFullscreenPass(cmdBuf, target, res.quadCopyPSO, finalSourceTex, nil, nil,
+                                   res.linearSampler, nil, presentU, @"MRTX_PackFinalPresent")) ||
             !drawOverlays(target)) return NO;
         if (target != realDrawableColor) {
             metalrtx::PostProcessUniforms raw{};
@@ -5074,7 +5191,7 @@ BOOL executePackOnCommandBuffer(id<MTLCommandBuffer> cmdBuf,
         }
         const float gainSnapshot = isNativePack ? 1.0f : frame.settings.packExposureGain;
         const bool tmSnapshot = (!isNativePack && frame.settings.packSoftTonemap);
-        const bool isNativeSnap = isNativePack ? true : false;
+        const bool isNativeSnap = isNativePack || fusedPresentation;
         attachProbeReadbackHandler(cmdBuf, probeBuf, depthProbeBuf, probeMeta,
                                    probeHeader, probePackLabel, probeProfileLabel,
                                    gainSnapshot, tmSnapshot, isNativeSnap);
@@ -6912,6 +7029,7 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
     constexpr NSUInteger kRenderChunkGlobalBytes = 0x3e0;
     uint32_t opCount = 0, atCount = 0, trCount = 0;
     uint32_t casterCount = 0;
+    std::vector<uint8_t> casts(draws.size(), 0);
     for (const PlanBRecordedDraw &d : draws) {
         if (!d.vb0 || !d.vb1 || !d.indexBuffer || !d.tex1 || d.indexCount == 0) continue;
         if (d.route == planb::Route::Actor) {
@@ -6919,7 +7037,6 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
             uint32_t info[4];
             if (!triangleRange(d, info)) return NO;
             ++actorCount;
-            if (pack.shadowPass.actorStream) ++casterCount;
             continue;
         }
         if (!actorLightmap && d.tex0) actorLightmap = d.tex0;
@@ -6934,7 +7051,14 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
             MRTXFullReportError(@"planb", @"RenderChunk triangle stream out of bounds or unsupported topology");
             return NO;
         }
-        if (planb::isShadowCaster(d.route)) ++casterCount;
+        float eye[3];
+        if (!pack.shadowsDisabled && planb::isShadowCaster(d.route) && planBSectionEye(d, eye)) {
+            float center[3] = {8.f-eye[0], 8.f-eye[1], 8.f-eye[2]};
+            if (planb::visibleCaster(d.route, !pack.skipCutoutCasters, center, shu)) {
+                casts[&d - draws.data()] = 1;
+                ++casterCount;
+            }
+        }
         if (d.route == planb::Route::Water) ++trCount;
         else if (d.route == planb::Route::Cutout) ++atCount;
         else ++opCount;
@@ -7152,6 +7276,8 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
             else if (readOverrides && ctxSlot >= 0 && ctxSlot < 16 && readOverrides[ctxSlot]) tex = readOverrides[ctxSlot];
             else if (planb::depthSource(low.UTF8String ?: "", planb::Stage::Composite) == planb::DepthSource::Synced)
                 tex = res.planBSyncedDepthTex;
+            else if (gp == waterPass && planb::depthSource(low.UTF8String ?: "", planb::Stage::Composite) == planb::DepthSource::Opaque)
+                tex = res.opaqueDepthTex;
             else if (gp != waterPass && [low hasPrefix:@"depthtex"]) tex = res.depthWhiteTex;
             else tex = resolvePackInputTexture(inName, res, pack, activeColortex, nil, NO, NO, YES, YES);
             if (isOutputTexture(tex, outTex, outCount)) {
@@ -7179,6 +7305,8 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
             else if (readOverrides && vCtxSlot >= 0 && vCtxSlot < 16 && readOverrides[vCtxSlot]) vTex = readOverrides[vCtxSlot];
             else if (planb::depthSource(low.UTF8String ?: "", planb::Stage::Composite) == planb::DepthSource::Synced)
                 vTex = res.planBSyncedDepthTex;
+            else if (gp == waterPass && planb::depthSource(low.UTF8String ?: "", planb::Stage::Composite) == planb::DepthSource::Opaque)
+                vTex = res.opaqueDepthTex;
             else if (gp != waterPass && [low hasPrefix:@"depthtex"]) vTex = res.depthWhiteTex;
             else vTex = resolvePackInputTexture(vName, res, pack, activeColortex, nil, NO, NO, YES, YES);
             if (isOutputTexture(vTex, outTex, outCount)) {
@@ -7218,7 +7346,7 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
         for (const PlanBRecordedDraw &d : draws) {
             if (static_cast<uint8_t>(d.route) != wantKind) continue;
             if (!d.vb0 || !d.vb1 || !d.indexBuffer || !d.tex1 || d.indexCount == 0) continue;
-            if (gp == pack.shadowPass && !planb::isShadowCaster(d.route)) continue;
+            if (gp == pack.shadowPass && !casts[&d - draws.data()]) continue;
             if (d.route == planb::Route::Actor && !gp.actorStream) continue;
             const int32_t layer = planb::layerMaterial(d.route, layerIDs);
             if (previousLayer != layer) {
@@ -7343,7 +7471,8 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
         }
     };
 
-    // Solid, cutout and verified actor draws share the opaque shadow map.
+    // Only confirmed world sections cast. Posed first-person and world meshes
+    // share a stream signature, so pose alone cannot qualify a caster.
     // shadowtex0 and shadowtex1 refer to the same opaque depth snapshot.
     auto encodeCasters = [&]() -> NSString * {
         MRTXCompiledPass *sp = pack.shadowPass;
@@ -7354,7 +7483,7 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
         if (sp.trianglePull) {
             for (const auto &d : draws) {
                 uint32_t info[4];
-                if (planb::isShadowCaster(d.route) && d.indexCount && !triangleRange(d, info))
+                if (casts[&d - draws.data()] && d.indexCount && !triangleRange(d, info))
                     return @"Shadow triangle stream out of bounds";
             }
         }
@@ -7402,10 +7531,10 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
         NSString *label = @"MRTX_ShadowOpaque";
         enc.label = label;
         // Forward depth. Bound slope bias to two shadow texels.
-        [enc setDepthBias:1.f slopeScale:1.f clamp:2.f / float(size)];
+        // Limit the offset to a single map texel in projected depth.
+        [enc setDepthBias:1.f slopeScale:1.5f clamp:1.f / float(size)];
         if (opCount) replayKind(enc, sp, 0, colors, int(n), nullptr);
-        if (atCount) replayKind(enc, sp, 1, colors, int(n), nullptr);
-        if (actorCount && sp.actorStream) replayKind(enc, sp, 3, colors, int(n), nullptr);
+        if (atCount && !pack.skipCutoutCasters) replayKind(enc, sp, 1, colors, int(n), nullptr);
         [enc endEncoding];
         if (inputConflict) return @"Shadow input conflict";
         recordPassGraphDescriptor(rpd, label, nil, true, casterCount);
@@ -7428,7 +7557,8 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
         enc.label = @"MRTX_InitialDepth";
         [enc endEncoding];
     }
-    if (pack.usesShadowDepth || pack.usesShadowColor) {
+    if (pack.shadowsDisabled) pack.casterMapsReady = NO;
+    else if (pack.usesShadowDepth || pack.usesShadowColor) {
         NSString *failure = encodeCasters();
         pack.casterMapsReady = planb::useCasterMaps(pack.cameraRelativeShadow, casterCount, !failure);
         if (failure) notePlanBSubstitution(pack, @"shadow", [failure stringByAppendingString:@", using full-size white maps"]);
@@ -7534,7 +7664,10 @@ BOOL encodeUniversalGBufferReplay(id<MTLCommandBuffer> cmdBuf,
     if (actorCount && !mergeActors && !geometryPass(actorPass, 3, maskActor, actorCount, @"MRTX_Entities")) return NO;
 
     // Step C: Copy pre-water opaque D32F depth into opaqueDepthTex (depthtex1, R32Float).
-    if (pack.usesOpaqueDepth || probeFrame) {
+    const bool waterNeedsOpaque = trCount && ([waterPass.inputNames containsObject:@"depthtex1"] ||
+        [waterPass.inputNames containsObject:@"depthtex2"] || [waterPass.vertexInputSlots containsObject:@"depthtex1"] ||
+        [waterPass.vertexInputSlots containsObject:@"depthtex2"]);
+    if (pack.usesOpaqueDepth || waterNeedsOpaque || probeFrame) {
         if (!res.opaqueDepthTex || !res.depthCopyPSO) return NO;
         metalrtx::PostProcessUniforms dummy{};
         if (!encodeFullscreenPass(cmdBuf, res.opaqueDepthTex, res.depthCopyPSO,

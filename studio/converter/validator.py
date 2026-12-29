@@ -575,12 +575,19 @@ def validate_mclpack(pack_dir: str | Path) -> ValidationResult:
                             f"{sf}: struct {MRTX_MRT_STRUCT_NAME} contains color slot >= {MAX_METAL_COLOR_ATTACHMENTS}."
                         )
             _check_fragment_safety(clean_msl, sig, fm.end() - 1, sf, pass_name, errors)
-        if f"[[buffer({FRAME_UNIFORMS_BUFFER_SLOT})]]" not in sig:
+        # A specialized universal entry may have no frame/shadow dependencies.
+        # Check the actual stage, not declarations belonging to its vertex pair.
+        body_end = _find_matching_brace(clean_msl, fm.end() - 1)
+        fragment = clean_msl[fm.end():body_end]
+        rt_target = str(manifest.get("runtime_target", ""))
+        specialized = rt_target == "universal" and body_end >= 0
+        if ((not specialized or re.search(r"\bmrtx_u\b", fragment))
+                and f"[[buffer({FRAME_UNIFORMS_BUFFER_SLOT})]]" not in sig):
             errors.append(f"{sf}: pass '{pass_name}' missing MRTXFrameUniforms [[buffer({FRAME_UNIFORMS_BUFFER_SLOT})]].")
 
         # Require [[buffer(2)]] MRTXShadowUniforms for v0.8+ passes that sample shadow maps.
-        rt_target = str(manifest.get("runtime_target", ""))
-        if rt_target != "v0.4" and any(in_name in SHADOW_TRIGGER_SAMPLERS for in_name in inputs):
+        if (rt_target != "v0.4" and any(in_name in SHADOW_TRIGGER_SAMPLERS for in_name in inputs)
+                and (not specialized or re.search(r"\bmrtx_shu\b", fragment))):
             if f"[[buffer({SHADOW_UNIFORMS_BUFFER_SLOT})]]" not in sig:
                 errors.append(
                     f"{sf}: pass '{pass_name}' samples shadow maps but is missing "

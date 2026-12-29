@@ -58,21 +58,23 @@ def _property_globals(mapping, bindings, options):
     return "".join(declarations)
 
 _MRTX_SHADOW2D_HELPER_GLSL = """vec4 _mrtx_shadow2D(sampler2D _s, vec3 _c, bool _filter) {
-    if (_c.x < 0.0 || _c.x > 1.0 || _c.y < 0.0 || _c.y > 1.0 || _c.z <= 0.0) return vec4(1.0);
+    if (_c.x < 0.0 || _c.x > 1.0 || _c.y < 0.0 || _c.y > 1.0 || _c.z <= 0.0 || _c.z >= 1.0) return vec4(1.0);
     // R32 is a software comparison sampler. Filter visibility, never depth.
     ivec2 size = textureSize(_s, 0);
     ivec2 hi = size - 1;
     vec2 p = _c.xy * vec2(size) - 0.5;
+    vec2 border = min(_c.xy, 1.0 - _c.xy) * vec2(size);
+    float coverage = smoothstep(0.5, 3.0, min(border.x, border.y));
     if (!_filter) {
         float d = texelFetch(_s, clamp(ivec2(floor(p + 0.5)), ivec2(0), hi), 0).r;
-        return vec4(vec3(step(_c.z, d)), 1.0);
+        return vec4(vec3(mix(1.0, step(_c.z, d), coverage)), 1.0);
     }
     ivec2 a = clamp(ivec2(floor(p)), ivec2(0), hi);
     ivec2 b = clamp(ivec2(floor(p)) + 1, ivec2(0), hi);
     vec4 v = step(vec4(_c.z), vec4(texelFetch(_s, a, 0).r, texelFetch(_s, ivec2(b.x, a.y), 0).r,
                                   texelFetch(_s, ivec2(a.x, b.y), 0).r, texelFetch(_s, b, 0).r));
     vec2 f = fract(p);
-    return vec4(vec3(mix(mix(v.x, v.y, f.x), mix(v.z, v.w, f.x), f.y)), 1.0);
+    return vec4(vec3(mix(1.0, mix(mix(v.x, v.y, f.x), mix(v.z, v.w, f.x), f.y), coverage)), 1.0);
 }"""
 
 _CORE_IN_450_EXTENSIONS = {
@@ -261,7 +263,7 @@ class LinkedVarying:
 
 @dataclass
 class VaryingLinkResult:
-    internal_varyings: list[LinkedVarying]  # loc 0, 1, 2 (_mrtx_v_viewPos, _mrtx_v_uv0, _mrtx_v_lmUV)
+    internal_varyings: list[LinkedVarying]  # view position, UV, light and pulled face normal
     linked: list[LinkedVarying]             # loc >= 3 declared in VSH (matched to FSH where used)
     fsh_only: list[tuple[str, str]]         # (glsl_type, name) read by FSH but not written by VSH
     uses_gl_color: bool = False
@@ -451,8 +453,9 @@ def link_varying_interface(vsh_expanded: str, fsh_expanded: str) -> VaryingLinkR
         LinkedVarying(0, "", "vec3", "_mrtx_v_viewPos"),
         LinkedVarying(1, "", "vec2", "_mrtx_v_uv0"),
         LinkedVarying(2, "", "vec2", "_mrtx_v_lmUV"),
+        LinkedVarying(3, "flat", "vec3", "_mrtx_v_face"),
     ]
-    next_loc = 3
+    next_loc = 4
     linked: list[LinkedVarying] = []
     fsh_only: list[tuple[str, str]] = []
 
@@ -869,20 +872,28 @@ def patch_vertex_pass(
     main_re = re.compile(r"\bvoid\s+main\s*\(\s*(?:void)?\s*\)\s*\{")
     if main_re.search(body):
         body = main_re.sub("void _mrtx_user_main() {", body)
+        # View-space clip Y is up. Post passes use Metal's top-left origin and a
+        # mirrored projection. Reflect just the subpixel displacement, once.
+        body = re.sub(
+            r"\bgl_Position\.xy\s*=\s*(\w*jitter\w*)\s*\(\s*gl_Position\.xy\s*,\s*gl_Position\.w\s*\)\s*;",
+            r"{ vec2 baseXY = gl_Position.xy; vec2 deltaXY = \1(baseXY, gl_Position.w) - baseXY; "
+            r"gl_Position.xy = baseXY + deltaXY * vec2(1.0,-1.0); }", body, flags=re.I)
         wrapper_lines = [
             "",
             "void main() {",
-            *(["    _mrtx_load_triangle();"] if pull_triangles else []),
+            *(["    if (!_mrtx_load_triangle()) { gl_Position = vec4(0,0,2,1); return; }"] if pull_triangles else []),
             *([entity_init] if entity_init else []),
             "    _mrtx_dec_uv0 = vec2(uvec2(round(a_texcoord0 * 65535.0)) & uvec2(32767u)) / 32768.0;",
             "    vec2 _mrtx_lm = round(a_texcoord1 * 65535.0);",
-            "    float _mrtx_lm_max = max(_mrtx_lm.x, _mrtx_lm.y);",
-            "    _mrtx_lm /= _mrtx_lm_max <= 15.0 ? 15.0 : (_mrtx_lm_max <= 240.0 ? 240.0 : 65535.0);",
+            "    _mrtx_lm /= 15.0;" if pull_triangles else
+            "    _mrtx_lm /= max(_mrtx_lm.x, _mrtx_lm.y) <= 15.0 ? 15.0 : (max(_mrtx_lm.x, _mrtx_lm.y) <= 240.0 ? 240.0 : 65535.0);",
             "    _mrtx_dec_lm = clamp(_mrtx_lm, vec2(0.0), vec2(1.0));",
             *(["    if (_mrtx_pose_count() != 0u) { _mrtx_dec_uv0 = a_texcoord0; _mrtx_dec_lm = a_texcoord1; }"] if actor_stream else []),
             "    _mrtx_v_viewPos = (_mrtx_rc.u_modelView * vec4(a_position, 1.0)).xyz;",
             "    _mrtx_v_uv0 = _mrtx_dec_uv0;",
             "    _mrtx_v_lmUV = _mrtx_dec_lm;",
+            ("    _mrtx_v_face = mat3(_mrtx_rc.u_modelView) * _mrtx_face;"
+             if pull_triangles else "    _mrtx_v_face = vec3(0.0);"),
             "    _mrtx_user_main();",
         ]
         if is_shadow:
@@ -2891,7 +2902,7 @@ def patch_fragment_pass(
                 stmt = """
     if (_mrtx_view.draw.x > 0) {
         vec4 texel = texture(_mrtx_tex_gtexture, _mrtx_v_uv0);
-        vec3 n = _mrtx_geom_normal();
+        vec3 n = dot(_mrtx_v_face, _mrtx_v_face) > 1e-12 ? normalize(_mrtx_v_face) : _mrtx_geom_normal();
         if (_mrtx_view.draw.y != 0 && texel.a < 0.5) discard;
         vec3 rgb = texel.rgb;
         if (_mrtx_view.draw.x == 2) rgb = vec3(_mrtx_v_lmUV, 0.0);

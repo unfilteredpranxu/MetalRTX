@@ -1084,6 +1084,7 @@ fragment float4 mrtx_gbuf_debug_view_frag(
 ) {
     int mode = int(u.exposure + 0.5);
     float2 uvC = clamp(in.uv, 0.0, 1.0);
+    if (mode == 6) return float4(float3(colortexTex.sample(nearSamp, uvC).r), 1.0);
     if (mode == 5) {
         float dRaw = clamp(normalizeDepth(worldDepth.sample(nearSamp, uvC), u.isDepthReversed), 0.0, 1.0);
         if (dRaw >= 1.0) {

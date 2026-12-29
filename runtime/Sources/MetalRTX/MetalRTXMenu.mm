@@ -1459,7 +1459,7 @@ typedef NS_ENUM(NSInteger, MRTXControlKind) {
         }
         if (match(@"GBuf Debug")) {
             [stack addArrangedSubview:[self makeEnumRowWithTitle:@"GBuf Debug" key:@"gbufDebugView"
-                                                        choices:@[@"OFF", @"Albedo", @"Lightmap", @"View normals", @"Material ID", @"Linear Depth"]
+                                                        choices:@[@"OFF", @"Albedo", @"Lightmap", @"View normals", @"Material ID", @"Linear Depth", @"Shadow"]
                                                    currentIndex:st.gbufDebugView]];
         }
     } else if ([key isEqualToString:@"quality"]) {

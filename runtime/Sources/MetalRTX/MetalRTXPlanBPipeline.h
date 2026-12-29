@@ -27,7 +27,7 @@ constexpr int32_t layerMaterial(Route route, LayerIDs ids) {
            route == Route::Water ? ids.translucent : -1;
 }
 constexpr bool isShadowCaster(Route route) {
-    return route == Route::Solid || route == Route::Cutout || route == Route::Actor;
+    return route == Route::Solid || route == Route::Cutout;
 }
 
 constexpr ShadowInput shadowInput(std::string_view name) {
@@ -134,6 +134,72 @@ constexpr bool canReuseHistory(uint64_t token, uint64_t previous, unsigned width
     return token == previous && width == oldWidth && height == oldHeight && dimension == oldDimension;
 }
 
+// Publish these as one snapshot, only after encoding the history writer.
+struct TemporalHistory {
+    uint64_t token = 0;
+    uint32_t serial = 0;
+    unsigned width = 0, height = 0;
+    int dimension = -1;
+    float projection[16]{}, modelView[16]{}, camera[4]{};
+    float cloudBase = 192.f;
+
+    bool matches(uint64_t pack, uint32_t frame, unsigned w, unsigned h, int dim) const {
+        return token && frame == serial + 1u &&
+               canReuseHistory(pack, token, w, h, width, height, dim, dimension);
+    }
+
+    void publish(uint64_t pack, uint32_t frame, unsigned w, unsigned h, int dim,
+                 const float *p, const float *v, const float *eye, float clouds) {
+        token = pack;
+        serial = frame;
+        width = w;
+        height = h;
+        dimension = dim;
+        std::copy_n(p, 16, projection);
+        std::copy_n(v, 16, modelView);
+        std::copy_n(eye, 4, camera);
+        cloudBase = clouds;
+    }
+};
+
+// The continuous section coordinate frame has no absolute world datum. Keep
+// the layer stationary in that frame and above the highest observed solid.
+inline float cloudPlane(float previous, float eyeY, float topRelative) {
+    return std::max(std::max(192.f, previous), eyeY + topRelative + 32.f);
+}
+
+inline bool vertexIndex(uint32_t index, int32_t base, uint32_t count, uint32_t &out) {
+    const int64_t vertex = int64_t(index) + base;
+    if (vertex < 0 || vertex >= count) return false;
+    out = uint32_t(vertex);
+    return true;
+}
+
+// A fractional-height fluid top is distinguishable from a complete translucent
+// cube. Test the projected triangle, not the section's axis-aligned bounds.
+inline bool surfaceAboveEye(const float eye[3], const float p[3][3], bool fluid, float &height) {
+    float minY = p[0][1], maxY = minY;
+    bool fractional = false;
+    for (int j = 0; j < 3; ++j) {
+        for (int k = 0; k < 3; ++k)
+            if (!std::isfinite(p[j][k]) || p[j][k] < 0 || p[j][k] > 16) return false;
+        const float y = p[j][1];
+        minY = std::min(minY, y);
+        maxY = std::max(maxY, y);
+        fractional |= y != std::floor(y);
+    }
+    if ((fluid && (!fractional || maxY - minY > 1.f)) || maxY <= eye[1]) return false;
+    const float ax = p[1][0]-p[0][0], az = p[1][2]-p[0][2];
+    const float bx = p[2][0]-p[0][0], bz = p[2][2]-p[0][2];
+    const float x = eye[0]-p[0][0], z = eye[2]-p[0][2];
+    const float det = ax*bz-az*bx;
+    if (std::abs(det) < 1e-6f) return false;
+    const float u = (x*bz-z*bx)/det, v = (ax*z-az*x)/det;
+    if (u < 0 || v < 0 || u+v > 1) return false;
+    height = p[0][1]+u*(p[1][1]-p[0][1])+v*(p[2][1]-p[0][1]);
+    return eye[1] < height;
+}
+
 // A geometry pass must see a frozen copy of its own inputs, including
 // reads in the vertex stage. Other reads stay on the current side.
 constexpr uint32_t snapshotMask(uint32_t reads, uint32_t writes) { return reads & writes; }
@@ -199,6 +265,7 @@ inline void makeOrthoShadowMatrices(const float sunWorld[3], float distance, Sha
 template <typename Shadow>
 inline void snapShadowToTexels(Shadow &s, const float camera[3], unsigned resolution) {
     if (!resolution || !camera) return;
+    std::fill_n(s.shadowModelViewInverse + 12, 3, 0.f);
     for (int row = 0; row < 2; ++row) {
         const double step = 2.0 * s.shadowProjectionInverse[row*5] / resolution;
         if (!(step > 0)) continue;
@@ -210,6 +277,21 @@ inline void snapShadowToTexels(Shadow &s, const float camera[3], unsigned resolu
         for (int axis = 0; axis < 3; ++axis)
             s.shadowModelViewInverse[12+axis] -= s.shadowModelView[4*axis+row] * offset;
     }
+}
+
+// Conservative 16^3 section sphere in the camera-centered light volume.
+// A skinned draw doesn't establish whether it is a first-person model.
+template <typename Shadow>
+inline bool visibleCaster(Route route, bool cutouts, const float center[3], const Shadow &s) {
+    if (route != Route::Solid && !(route == Route::Cutout && cutouts)) return false;
+    constexpr float extent = 14.f;
+    for (int row = 0; row < 3; ++row) {
+        float x = s.shadowModelView[12+row];
+        for (int k = 0; k < 3; ++k) x += center[k]*s.shadowModelView[4*k+row];
+        if (!std::isfinite(x) || std::abs(x) > std::abs(s.shadowProjectionInverse[5*row])+extent)
+            return false;
+    }
+    return true;
 }
 
 constexpr bool useCasterMaps(bool enabled, unsigned draws, bool completed) {

@@ -26,6 +26,7 @@ from .gbuffer_analyzer import analyze_gbuffer_contract
 from .glsl_patcher import _eval_simple_if_expr, link_varying_interface, patch_fragment_pass, patch_vertex_pass
 from .msl_compiler import CompileError, compact_texture_bindings, compile_geometry_pair_to_msl, compile_pass_to_msl, detect_toolchain
 from .preprocessor import PreprocessorError, expand_includes, extract_asset_bytes, load_pack_contents
+from .variants import specialize, optimize_graph, bundle_variants
 from .properties_parser import build_pack_config
 from .property_uniforms import property_uniforms
 from .validator import ValidationResult, validate_mclpack
@@ -291,6 +292,7 @@ def convert_pack(
     fallback_sampler3d: bool = True,
     enable_auto_repair: bool = True,
     profile: str | None = None,
+    _taa: bool | None = None,
     progress: Callable[[str, int, int], None] | None = None,
 ) -> ConversionResult:
     """Convert an Iris/OptiFine Java shader pack (.zip or dir) to a native .mclpack bundle."""
@@ -343,12 +345,21 @@ def convert_pack(
         all_files=contents.files,
     )
     global_warnings.extend(config.warnings)
+    if runtime_target == "universal" and profile is None and config.profiles:
+        profile = next((k for k in config.profiles if k.lower() == "high"), next(iter(config.profiles)))
+    settings = {}
     if profile is not None:
         if profile not in config.profiles:
             raise PreprocessorError(f"Unknown shader profile: {profile}")
+        settings = dict(config.profiles[profile])
+        if _taa is not None:
+            settings["taa"] = _taa
         for option in config.options:
             if option.option_id in config.profiles[profile]:
-                option.default_val = config.profiles[profile][option.option_id]
+                option.default_val = settings[option.option_id]
+    if runtime_target == "universal":
+        contents.files = {key: specialize(value, settings, profile or "")
+                          for key, value in contents.files.items()}
     live_uniforms = (property_uniforms(config.property_values, config.option_by_glsl, global_warnings)
                      if runtime_target == "universal" else {})
 
@@ -365,6 +376,8 @@ def convert_pack(
         if progress:
             progress(f"Converting {dp.name}", idx + 1, supported_total + 2)
         exp = expanded_by_pass[dp.name]
+        if runtime_target == "universal":
+            exp = expand_includes(dp.rel_path, specialize(dp.raw_source, settings, profile or ""), contents.files)
         stage_guess = _infer_pass_stage(dp.name, False)
         is_geom_stage = (runtime_target == "universal") and (stage_guess in ("shadow", "gbuffers")) and bool(dp.vsh_source and dp.vsh_rel_path)
 
@@ -376,7 +389,7 @@ def convert_pack(
         pass_scale = 1.0 if (is_final or is_geom_stage) else target_buf_scale
 
         if is_geom_stage:
-            vsh_exp = expand_includes(dp.vsh_rel_path, dp.vsh_source, contents.files)
+            vsh_exp = expand_includes(dp.vsh_rel_path, specialize(dp.vsh_source, settings, profile or ""), contents.files)
             vlink = link_varying_interface(vsh_exp.source, exp.source)
             vlayout = _infer_vertex_layout(stage_guess, dp.name)
             vpatch = patch_vertex_pass(
@@ -564,7 +577,8 @@ def convert_pack(
             pack_constants=config.optifine_constants,
             runtime_target=runtime_target,
             vsh_rel_path=dp.vsh_rel_path,
-            vsh_source=dp.vsh_source,
+            vsh_source=(specialize(dp.vsh_source, settings, profile or "")
+                        if dp.vsh_source and runtime_target == "universal" else dp.vsh_source),
             pack_files=contents.files,
             property_bindings=live_uniforms,
         )
@@ -863,6 +877,17 @@ def convert_pack(
     if runtime_target == "universal":
         block_props = next((s for path, s in contents.files.items() if path.lower() == "block.properties"), "")
         manifest["renderchunk_materials"] = _renderchunk_materials(block_props)
+        manifest["passes"] = optimize_graph(manifest_passes, pack_dir, profile or "",
+                                            config.colortex_clear, config.colortex_mipmaps)
+        if make_zip and config.profiles:
+            def compile_variant(root, name, taa):
+                return convert_pack(in_path, root, pack_id=resolved_pack_id,
+                                    enable_spirv_opt=enable_spirv_opt, strict=strict,
+                                    device_target=device_target, runtime_target=runtime_target,
+                                    fallback_sampler3d=fallback_sampler3d, enable_auto_repair=enable_auto_repair,
+                                    profile=name, _taa=taa, progress=progress)
+
+            bundle_variants(manifest, pack_dir, profile, compile_variant)
     (pack_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
     # Step 4: Validate generated .mclpack statically.

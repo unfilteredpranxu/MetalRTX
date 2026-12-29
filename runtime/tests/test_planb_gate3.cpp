@@ -20,7 +20,7 @@ static void actors() {
     assert(planBActorStream(5,24,a) && !planBActorStream(5,20,a));
     a[1].buffer = 2;
     assert(!planBActorStream(5,24,a));
-    static_assert(planb::isShadowCaster(planb::Route::Actor));
+    static_assert(!planb::isShadowCaster(planb::Route::Actor));
     // Synthetic vertex in the captured layout. VB1 itself is absent from the dump.
     const unsigned char bytes[] = {0,60,0,64,0,66,0,60, 0,128,255,255, 129,0,127,0,
                                     253,101,54,255, 3,0,0,0};

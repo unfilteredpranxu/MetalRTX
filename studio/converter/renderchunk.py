@@ -48,7 +48,11 @@ uint _mrtx_corner(uint corner) {
 #ifdef MRTX_ACTOR_STREAM
     if (_mrtx_pose_count() != 0u) stride = 6u;
 #endif
-    return min(ix + _mrtx_draw.rangeInfo.z, _mrtx_draw.rangeInfo.w - 1u) * stride;
+    uint base = _mrtx_draw.rangeInfo.z;
+    uint vertex = ix + base;
+    if ((int(base) < 0 ? vertex > ix : vertex < ix) ||
+        vertex >= _mrtx_draw.rangeInfo.w || vertex >= 0xffffffffu / stride) return 0xffffffffu;
+    return vertex * stride;
 }
 
 vec3 _mrtx_pos(uint word) {
@@ -68,12 +72,13 @@ vec2 _mrtx_tile(uint word) {
     return vec2(uvec2(uv, uv >> 16) & uvec2(32767u)) / 32768.0;
 }
 
-void _mrtx_load_triangle() {
+bool _mrtx_load_triangle() {
     uint corner = uint(gl_VertexIndex);
     uint first = corner - corner % 3u;
     uint a = _mrtx_corner(first);
     uint b = _mrtx_corner(first + 1u);
     uint c = _mrtx_corner(first + 2u);
+    if (a == 0xffffffffu || b == 0xffffffffu || c == 0xffffffffu) return false;
     uint self = corner == first ? a : (corner == first + 1u ? b : c);
     a_position = _mrtx_pos(self);
 #ifdef MRTX_ACTOR_STREAM
@@ -94,7 +99,8 @@ void _mrtx_load_triangle() {
     vec3 e1 = _mrtx_pos(b) - p, e2 = _mrtx_pos(c) - p;
     vec3 n = cross(e1, e2);
     float area2 = dot(n, n);
-    n = area2 > 1e-20 ? n * inversesqrt(area2) : vec3(0.0, 1.0, 0.0);
+    if (!(area2 > 1e-20) || isinf(area2)) return false;
+    n *= inversesqrt(area2);
     vec3 view = (_mrtx_rc.u_modelView * vec4(p, 1.0)).xyz;
     if (dot(mat3(_mrtx_rc.u_modelView) * n, -view) < 0.0) n = -n;
 #ifdef MRTX_ACTOR_STREAM
@@ -113,5 +119,6 @@ void _mrtx_load_triangle() {
     vec3 bdir = (e2*d1.x - e1*d2.x) * detSign;
     if (dot(t,t) < 1e-20) t = cross(abs(n.y) < 0.99 ? vec3(0,1,0) : vec3(1,0,0), n);
     _mrtx_tangent = vec4(normalize(t), dot(cross(n,t), bdir) < 0.0 ? -1.0 : 1.0);
+    return true;
 }
 """

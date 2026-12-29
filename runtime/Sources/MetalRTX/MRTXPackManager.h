@@ -100,9 +100,11 @@ void MRTXFullReportError(NSString *source, NSString *message);
 @property (nonatomic, strong) NSArray<NSString *> *vertexInputSlots; // manifest vertex_inputs (e.g. ["noisetex"])
 @property (nonatomic, strong) NSString *fragmentFunction;
 @property (nonatomic, assign) float scale;
+@property (nonatomic, assign) BOOL transientOutput;
 @property (nonatomic, strong) NSArray<NSString *> *inputNames;
 @property (nonatomic, strong) NSString *outputName;
 @property (nonatomic, strong) NSArray<NSString *> *outputTargets;
+@property (nonatomic, assign) BOOL fusedPresent;
 @property (nonatomic, strong) NSArray<NSNumber *> *mrtColorSlots;
 @property (nonatomic, assign) BOOL isMRT;
 @property (nonatomic, assign) BOOL isVoidFragment;          // true for depth-only geometry passes (0 color attachments)
@@ -159,6 +161,8 @@ void MRTXFullReportError(NSString *source, NSString *message);
 @property (nonatomic, assign) uint32_t persistentClearedMask;  // bits 0..15 already initialized once
 @property (nonatomic, assign) uint16_t persistentPingFlipMask; // persisted ping-pong read side per slot 0..15
 @property (nonatomic, assign) NSUInteger shadowResolution;
+@property (nonatomic, assign) BOOL shadowsDisabled;
+@property (nonatomic, assign) BOOL skipCutoutCasters;
 @property (nonatomic, assign) float shadowDistance;
 @property (nonatomic, assign) float sunPathRotation;
 @property (nonatomic, assign) BOOL shadowHardwareFiltering0;

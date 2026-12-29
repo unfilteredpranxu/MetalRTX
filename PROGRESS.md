@@ -750,3 +750,10 @@ Pair the new runtime and reconverted High pack in LiveContainer. Capture a compa
 - Studio compacts optimized texture signatures, preserves explicit blending rules and supplies actor, tile midpoint and material debug inputs. The runtime snapshots geometry feedback, retains forward depth after water, batches initial clears and avoids unnecessary mip generation.
 - Camera motion is continuous relative to a section anchor. The capture does not establish an absolute world origin. Celestial time uses the star transform when available. Live status effects and per-block identities remain unverified.
 - Five host suites and 40 Studio tests passed. High converted 22 selected programs with zero repairs or failures. Apple Metal compiled 22 pack and four embedded sources for iOS. Rebuild both components together. [Engineering log](docs/agent_logs/2026-12-29_062_gate3_standard.md).
+
+
+## 2026-12-29 · Gate 3 Standard history and quality profiles
+
+Based on the Dec 29 `b396d5d` capture. Plan B retains independent N-1 history, matches geometry jitter to screen space, culls confirmed shadow casters, anchors the cloud layer and updates the live sun path. Universal Studio now specializes the profile and TAA graphs, reduces bloom atlas cost, elides the proven identity and folds presentation into compatible final shaders. Replay validates pulled triangles, exposes face normals and per-vertex light, and tests the eye column against visible fluid and solid surfaces.
+
+Local coverage includes all seven C++ suites, 48 Studio tests, 150 BSL Metal sources across ten graph variants and 20 embedded/fixture shaders. Hardware acceptance remains open for motion, water, atmospheric lighting and GPU time. Dynamic block identity and distinct hand/particle effects require further evidence. See [engineering notes](docs/agent_logs/2026-12-29_064_standard_history_profiles.md).

@@ -1798,6 +1798,8 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
         if (opt.slot < 0 || opt.slot >= 32) continue;
         id val = self.optionValues[opt.optionId] ?: opt.defaultVal;
         _uniformParams[opt.slot] = [val respondsToSelector:@selector(floatValue)] ? [val floatValue] : 0.0f;
+        if (info.formatVersion == 2 && [opt.optionId isEqualToString:@"shadowmapresolution"])
+            _uniformParams[opt.slot] = std::clamp(_uniformParams[opt.slot], 1.f, 2048.f);
     }
 }
 
@@ -2094,7 +2096,7 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
     [ud setObject:profileName forKey:profileKeyForPack(packId)];
     [ud setObject:vals forKey:optionsKeyForPack(packId)];
 
-    if (constantsChanged && dev) {
+    if ((constantsChanged || info.formatVersion == 2) && dev) {
         [self compilePackAsync:info optionValues:vals profileName:profileName device:dev];
     } else {
         os_unfair_lock_lock(&_lock);
@@ -2162,6 +2164,15 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
     if (!isConstant) {
         [self rebuildUniformArrayLocked:info];
     }
+    if (info.formatVersion == 2) {
+        // The CPU builds the light basis and projection from these same values.
+        if ([optionId isEqualToString:@"shadowmapresolution"]) isConstant = YES;
+        MRTXCompiledPack *active = self.compiledPack;
+        if ([active.info.packId isEqualToString:info.packId]) {
+            if ([optionId isEqualToString:@"sunpathrotation"]) active.sunPathRotation = [coerced floatValue];
+            if ([optionId isEqualToString:@"shadowdistance"]) active.shadowDistance = [coerced floatValue];
+        }
+    }
     vals = [self.optionValues copy];
     prof = [self.selectedProfile copy];
     NSString *packId = [info.packId copy];
@@ -2201,6 +2212,20 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                     : nil;
                 NSArray *rawPasses = [manifest isKindOfClass:[NSDictionary class]] && [manifest[@"passes"] isKindOfClass:[NSArray class]]
                     ? manifest[@"passes"] : nil;
+                NSDictionary *variants = rawPasses && [manifest[@"profile_variants"] isKindOfClass:NSDictionary.class]
+                    ? manifest[@"profile_variants"] : nil;
+                if (variants.count) {
+                    NSString *key = profLabel;
+                    NSNumber *preset = info.profiles[key][@"taa"];
+                    NSNumber *taa = optionValues[@"taa"];
+                    if (taa && preset && taa.boolValue != preset.boolValue)
+                        key = [key stringByAppendingFormat:@"/taa=%d", (int)taa.boolValue];
+                    NSDictionary *variant = variants[key];
+                    if ([variant isKindOfClass:NSDictionary.class] && [variant[@"passes"] isKindOfClass:NSArray.class])
+                        rawPasses = variant[@"passes"];
+                    else if (![key isEqual:manifest[@"compiled_profile"]])
+                        rawPasses = nil;
+                }
                 if (!rawPasses.count) {
                     writePackErrorLog(info.packId, @"manifest.json has no passes");
                     [self emitStatus:@"Error: no passes in manifest" compiling:NO hasError:YES];
@@ -2399,6 +2424,14 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                     }
                 }
 
+                if (isUniversalPack) {
+                    if ([optionValues[@"shadowmapresolution"] integerValue] > 0)
+                        shadowResolution = std::min<NSUInteger>(2048, [optionValues[@"shadowmapresolution"] unsignedIntegerValue]);
+                    if ([optionValues[@"shadowdistance"] floatValue] > 0.f)
+                        shadowDistance = [optionValues[@"shadowdistance"] floatValue];
+                    if (optionValues[@"sunpathrotation"])
+                        sunPathRotation = [optionValues[@"sunpathrotation"] floatValue];
+                }
                 // Parse explicit colortexN.clear = false / colortexNClear = false from manifest.json.
                 if ([manifest isKindOfClass:[NSDictionary class]]) {
                     NSDictionary *clearDict = [manifest[@"colortex_clear"] isKindOfClass:[NSDictionary class]]
@@ -2652,7 +2685,8 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                     if (!isFinal && writesColortexPool) {
                         passFmt = formatForTargetSlot(0, 0);
                     } else if (isFinal && ![info.packType isEqualToString:@"native_metal"]) {
-                        passFmt = MTLPixelFormatRGBA16Float;
+                        passFmt = isUniversalPack && [pdDict[@"fused_present"] boolValue]
+                            ? outFmt : MTLPixelFormatRGBA16Float;
                     }
 
                     MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
@@ -2838,6 +2872,7 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                         ? MTLPixelFormatInvalid
                         : (isMRT ? formatForTargetSlot(0, mrtSlots.count ? [mrtSlots[0] integerValue] : 0) : passFmt);
                     cp.isFinal = isFinal;
+                    cp.fusedPresent = isFinal && isUniversalPack && [pdDict[@"fused_present"] boolValue];
                     cp.blendEnabled = blendEnabled;
                     cp.blendSrcRGB = blendSrcRGB;
                     cp.blendDstRGB = blendDstRGB;
@@ -2858,7 +2893,9 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                     cp.readMask = passReads;
                     cp.readsDepth0 = readsDepth0;
                     cp.blendedMask = blendedMask;
-                    cp.usesPool = isUniversalPack && writesColortexPool;
+                    cp.transientOutput = isUniversalPack && writesColortexPool && !cp.isMRT && !isFinal &&
+                        sc < 1.f && [pdDict[@"transient_output"] boolValue];
+                    cp.usesPool = isUniversalPack && writesColortexPool && !cp.transientOutput;
                     if (isGeomStage && [passName.lowercaseString isEqualToString:@"gbuffers_terrain"]) hasTerrain = YES;
                     if (isUniversalPack && !isGeomStage) referencedColortexMask |= flipBuffersMask;
                     cp.pipelineState = pso;
@@ -3101,6 +3138,8 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                 compiled.colortexClearMask = colortexClearMask;
                 compiled.colortexMipmapsMask = colortexMipmapsMask;
                 compiled.shadowResolution = shadowResolution;
+                compiled.shadowsDisabled = isUniversalPack && optionValues[@"shadow"] && ![optionValues[@"shadow"] boolValue];
+                compiled.skipCutoutCasters = isUniversalPack && (shadowResolution <= 1024 || compiled.shadowsDisabled);
                 compiled.cameraRelativeShadow = cameraRelativeShadow;
                 NSDictionary *materials = [manifest[@"renderchunk_materials"] isKindOfClass:NSDictionary.class]
                     ? manifest[@"renderchunk_materials"] : nil;
@@ -3173,6 +3212,13 @@ static NSString *formatTelemetryStatus(MRTXCompiledPack *pack, NSString *profLab
                 os_unfair_lock_lock(&self->_lock);
                 if (myGen == self->_compileGen && [self.selectedPackId isEqualToString:info.packId]) {
                     compiled.compileToken = ++g_compiledPackSeq;
+                    if (isUniversalPack) {
+                        // A live slider can move while a profile is compiling.
+                        if (self.optionValues[@"sunpathrotation"])
+                            compiled.sunPathRotation = [self.optionValues[@"sunpathrotation"] floatValue];
+                        if ([self.optionValues[@"shadowdistance"] floatValue] > 0)
+                            compiled.shadowDistance = [self.optionValues[@"shadowdistance"] floatValue];
+                    }
                     previousPack = self.compiledPack;
                     self.compiledPack = compiled;
                     swapped = YES;
